@@ -44,6 +44,11 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/bitfield.h>
+#include <linux/gfp.h>
+#include <linux/io.h>
+#include <linux/mm.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include <sound/soc.h>
 
 #include "abox-lite-priv.h"
@@ -127,6 +132,26 @@ static bool fix_qch_bus;
 module_param(fix_qch_bus, bool, 0444);
 MODULE_PARM_DESC(fix_qch_bus, "Disable the ACLK and XCLK0-2 Q-channels (keep the bus/DMA master clocks requested) during the run");
 
+static bool diag_cmu;
+module_param(diag_cmu, bool, 0444);
+MODULE_PARM_DESC(diag_cmu, "With diag: also read the CMU_AUD gates, Q-channels and memory power gating of the DMA master path and SYSREG_AUD 0x400/0x404 (reads only)");
+
+static bool fix_qch_acp;
+module_param(fix_qch_acp, bool, 0444);
+MODULE_PARM_DESC(fix_qch_acp, "Disable the ABOX CCLK_ACP Q-channel during the run (abox.c 4.0.1 early cleanup)");
+
+static bool fix_acp_inactive;
+module_param(fix_acp_inactive, bool, 0444);
+MODULE_PARM_DESC(fix_acp_inactive, "Set SYSREG_AUD 0x404 AINACT (ACP inactive) during the run, the vendor's DSP-off value");
+
+static bool fix_buf_window;
+module_param(fix_buf_window, bool, 0444);
+MODULE_PARM_DESC(fix_buf_window, "Place the buffer in 0x80000000-0x9fffffff, the stock IOVA window of the ABOX DMAs");
+
+static bool fix_cmu_qch;
+module_param(fix_cmu_qch, bool, 0444);
+MODULE_PARM_DESC(fix_cmu_qch, "Force CLOCK_REQ on the CMU_AUD Q-channels of the DMA master path during the run (restored after)");
+
 static unsigned int fix_sifs_cnt;
 module_param(fix_sifs_cnt, uint, 0444);
 MODULE_PARM_DESC(fix_sifs_cnt, "SIFS0 count value instead of 0 (767: abox_cmpnt.c set_cnt_val() for 73.728 MHz, 4 x 32 bit, 48 kHz)");
@@ -171,6 +196,13 @@ struct tone {
 	bool routed;
 	bool dma_setup;
 	bool qch_bus;
+	bool qch_acp;
+	bool acp_inactive;
+	struct page *win_page;		/* fix_buf_window */
+	unsigned int win_order;
+	void __iomem *cmu;		/* diag_cmu, fix_cmu_qch */
+	u32 cmu_saved[14];
+	bool cmu_forced;
 };
 
 static struct tone tone;
@@ -217,6 +249,12 @@ static const struct {
 	unsigned int reg;
 	const char *name;
 } tone_diag_regs[] = {
+	{ ABOX_LITE_IP_INDEX, "IP_INDEX" },
+	{ ABOX_LITE_VERSION, "VERSION" },
+	{ ABOX_LITE_SYSTEM_CONFIG0, "SYSTEM_CONFIG0" },
+	{ ABOX_LITE_SYSTEM_CONFIG1, "SYSTEM_CONFIG1" },
+	{ ABOX_LITE_REMAP_MASK, "REMAP_MASK" },
+	{ ABOX_LITE_REMAP_ADDR, "REMAP_ADDR" },
 	{ ABOX_LITE_SYSPOWER_CTRL, "SYSPOWER_CTRL" },
 	{ ABOX_LITE_SYSPOWER_STATUS, "SYSPOWER_STATUS" },
 	{ ABOX_LITE_DYN_CLOCK_OFF, "DYN_CLOCK_OFF" },
@@ -254,6 +292,8 @@ static const struct {
 	{ ABOX_LITE_SIDETONE_CTRL, "SIDETONE_CTRL" },
 };
 
+static void tone_diag_cmu(struct tone *t, const char *when);
+
 /* Read-only register dump of the path (abox_soc_4.h registers) */
 static void tone_diag(struct tone *t, const char *when)
 {
@@ -269,6 +309,136 @@ static void tone_diag(struct tone *t, const char *when)
 			 tone_diag_regs[i].reg, tone_diag_regs[i].name, val,
 			 err ? " (not read)" : "");
 	}
+	tone_diag_cmu(t, when);
+}
+
+/*
+ * CMU_AUD (0x18c00000) registers on the ABOX DMA master path, from the
+ * vendor cmucal-sfr.c (CLK_CON_GAT_CLK_BLK_AUD_UID_*, QCH_CON_*,
+ * MEMPG_CON_*, CLK_CON_MUX/DIV) and the pmucal aud_save list, which reads
+ * every one of them (QCH_CON and MEMPG as SAVE_RESTORE, the DBG_NFO
+ * Q-channel states at QCH_CON + 0x4000 as PMUCAL_READ) before each power
+ * down (flexpmu_cal_local_s5e9925.h:50-269).
+ */
+static const struct {
+	unsigned int off;
+	const char *name;
+} tone_cmu_regs[] = {
+	{ 0x0100, "PLL_CON0_PLL_AUD" },
+	{ 0x0620, "PLL_CON0_MUX_CLKCMU_AUD_CPU_USER" },
+	{ 0x0630, "PLL_CON0_MUX_CLKCMU_AUD_NOC_USER" },
+	{ 0x0800, "CONTROLLER_OPTION" },
+	{ 0x0850, "HCHGEN_CLKMUX" },
+	{ 0x1004, "MUX_CLK_AUD_CPU" },
+	{ 0x100c, "MUX_CLK_AUD_NOC" },
+	{ 0x1804, "DIV_CLK_AUD_CPU_ACP" },
+	{ 0x1828, "DIV_CLK_AUD_NOC" },
+	{ 0x2000, "GAT ABOX ACLK" },
+	{ 0x2044, "GAT ABOX XCLK0" },
+	{ 0x2048, "GAT ABOX XCLK1" },
+	{ 0x204c, "GAT ABOX XCLK2" },
+	{ 0x202c, "GAT ABOX C2A0" },
+	{ 0x2030, "GAT ABOX C2A1" },
+	{ 0x2034, "GAT ABOX CCLK_ASB" },
+	{ 0x20b0, "GAT ABOX ACLK_ASB" },
+	{ 0x2070, "GAT ABOX ACLK_ACP" },
+	{ 0x20b4, "GAT ABOX CCLK_ACP" },
+	{ 0x2064, "GAT AXI_US_32TO128 ACLK" },
+	{ 0x209c, "GAT LH_QDI_SI_D_AUD" },
+	{ 0x2180, "GAT SMMU_AUD CLK_S1" },
+	{ 0x2184, "GAT SMMU_AUD CLK_S2" },
+	{ 0x218c, "GAT TREX_AUD CLK" },
+	{ 0x20b8, "GAT PPMU_AUD ACLK" },
+	{ 0x20d0, "GAT RSTNSYNC CPU_ACLK" },
+	{ 0x21b8, "GAT RSTNSYNC CPU_ACP" },
+	{ 0x20ec, "GAT RSTNSYNC NOCD" },
+	{ 0x3080, "QCH ABOX ACLK" },
+	{ 0x30d4, "QCH ABOX XCLK0" },
+	{ 0x30d8, "QCH ABOX XCLK1" },
+	{ 0x30dc, "QCH ABOX XCLK2" },
+	{ 0x30a4, "QCH ABOX C2A0" },
+	{ 0x30a8, "QCH ABOX C2A1" },
+	{ 0x30ac, "QCH ABOX CCLK_ASB" },
+	{ 0x3160, "QCH ABOX ACLK_ASB" },
+	{ 0x315c, "QCH ABOX ACLK_ACP" },
+	{ 0x3164, "QCH ABOX CCLK_ACP" },
+	{ 0x30c0, "QCH ABOX L2" },
+	{ 0x30f8, "QCH LH_QDI_SI_D_AUD" },
+	{ 0x313c, "QCH SMMU_AUD S1" },
+	{ 0x3140, "QCH SMMU_AUD S2" },
+	{ 0x3148, "QCH TREX_AUD" },
+	{ 0x7080, "DBG_NFO QCH ABOX ACLK" },
+	{ 0x70d4, "DBG_NFO QCH ABOX XCLK0" },
+	{ 0x70d8, "DBG_NFO QCH ABOX XCLK1" },
+	{ 0x70dc, "DBG_NFO QCH ABOX XCLK2" },
+	{ 0x70a4, "DBG_NFO QCH ABOX C2A0" },
+	{ 0x70a8, "DBG_NFO QCH ABOX C2A1" },
+	{ 0x70ac, "DBG_NFO QCH ABOX CCLK_ASB" },
+	{ 0x7160, "DBG_NFO QCH ABOX ACLK_ASB" },
+	{ 0x715c, "DBG_NFO QCH ABOX ACLK_ACP" },
+	{ 0x7164, "DBG_NFO QCH ABOX CCLK_ACP" },
+	{ 0x70b4, "DBG_NFO QCH ABOX CPU0" },
+	{ 0x70c0, "DBG_NFO QCH ABOX L2" },
+	{ 0x70f8, "DBG_NFO QCH LH_QDI_SI_D_AUD" },
+	{ 0x713c, "DBG_NFO QCH SMMU_AUD S1" },
+	{ 0x7140, "DBG_NFO QCH SMMU_AUD S2" },
+	{ 0x7148, "DBG_NFO QCH TREX_AUD" },
+	{ 0x3018, "MEMPG_CON_ABOX_0" },
+	{ 0x301c, "MEMPG_CON_ABOX_1" },
+	{ 0x3020, "MEMPG_CON_ABOX_10" },
+	{ 0x3024, "MEMPG_CON_ABOX_15" },
+	{ 0x3028, "MEMPG_CON_ABOX_16" },
+	{ 0x302c, "MEMPG_CON_ABOX_17" },
+	{ 0x3030, "MEMPG_CON_ABOX_2" },
+	{ 0x3034, "MEMPG_CON_ABOX_3" },
+	{ 0x3038, "MEMPG_CON_ABOX_4" },
+	{ 0x303c, "MEMPG_CON_ABOX_5" },
+	{ 0x3040, "MEMPG_CON_ABOX_6" },
+	{ 0x3044, "MEMPG_CON_ABOX_7" },
+	{ 0x3048, "MEMPG_CON_ABOX_8" },
+	{ 0x304c, "MEMPG_CON_ABOX_9" },
+	{ 0x305c, "MEMPG_CON_SMMU_AUD_12" },
+};
+
+/* The bus-path Q-channels fix_cmu_qch forces (QCH_CON: ENABLE 0, CLOCK_REQ 1) */
+static const unsigned int tone_cmu_qch[] = {
+	0x3080, 0x30d4, 0x30d8, 0x30dc, 0x30a4, 0x30a8, 0x30ac, 0x3160,
+	0x315c, 0x3164, 0x30f8, 0x313c, 0x3140, 0x3148,
+};
+
+static int tone_map_cmu(struct tone *t)
+{
+	struct device_node *np;
+
+	if (t->cmu)
+		return 0;
+	np = of_find_compatible_node(NULL, NULL, "samsung,exynos2200-cmu-aud");
+	if (!np)
+		return -ENODEV;
+	t->cmu = of_iomap(np, 0);
+	of_node_put(np);
+	return t->cmu ? 0 : -ENOMEM;
+}
+
+static void tone_diag_cmu(struct tone *t, const char *when)
+{
+	unsigned int i;
+
+	if (!diag || !diag_cmu || !READ_ONCE(t->abox->powered))
+		return;
+	if (tone_map_cmu(t)) {
+		dev_err(t->dev, "diag: no CMU_AUD node\n");
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(tone_cmu_regs); i++)
+		dev_info(t->dev, "diag %s: CMU_AUD %#06x %-32s %#010x\n", when,
+			 tone_cmu_regs[i].off, tone_cmu_regs[i].name,
+			 readl(t->cmu + tone_cmu_regs[i].off));
+	/* abox_core.c:151 reads 0x400 (core standby), abox.c:2526 reads 0x404 */
+	dev_info(t->dev, "diag %s: SYSREG_AUD 0x400 CA32 standby %#010x\n", when,
+		 abox_lite_sysreg_read(t->abox, 0x400));
+	dev_info(t->dev, "diag %s: SYSREG_AUD 0x404 CA32_CON1     %#010x\n", when,
+		 abox_lite_sysreg_read(t->abox, 0x404));
 }
 
 /* The fix candidates, after stage 4, before RDMA0 starts */
@@ -325,6 +495,43 @@ static void tone_fixes(struct tone *t)
 				 ABOX_LITE_QCH_XCLK(1) | ABOX_LITE_QCH_XCLK(2),
 				 "QCHANNEL_DISABLE bus");
 		t->qch_bus = true;
+	}
+	if (fix_qch_acp) {
+		/* abox.c:3298-3322: 4.0.1 disables the CCLK_ACP Q-channel before the DSP goes down */
+		dev_info(t->dev, "fix: Q-channel CCLK_ACP disabled\n");
+		abox_lite_update(abox, ABOX_LITE_QCHANNEL_DISABLE, ABOX_LITE_QCH_CCLK_ACP,
+				 ABOX_LITE_QCH_CCLK_ACP, "QCHANNEL_DISABLE CCLK_ACP");
+		t->qch_acp = true;
+	}
+	if (fix_acp_inactive) {
+		/* abox.c:2517-2532 abox_control_acp(false): AINACT set, as with the DSP off */
+		u32 v = abox_lite_sysreg_read(abox, 0x404);
+
+		dev_info(t->dev, "fix: SYSREG_AUD 0x404 AINACT set (was %#x)\n", v);
+		abox_lite_sysreg_write(abox, 0x404, v | BIT(16));
+		t->acp_inactive = true;
+	}
+	if (fix_cmu_qch) {
+		unsigned int i;
+
+		if (!tone_map_cmu(t)) {
+			/*
+			 * QCH_CON ENABLE 0, CLOCK_REQ 1: the clock stays requested
+			 * (cmucal-qch.c fields; cal-if ra.c forces CLOCK_REQ the same
+			 * way when a Q-channel vclk is enabled with ENABLE clear).
+			 */
+			for (i = 0; i < ARRAY_SIZE(tone_cmu_qch); i++) {
+				t->cmu_saved[i] = readl(t->cmu + tone_cmu_qch[i]);
+				u32 v = (t->cmu_saved[i] & ~BIT(0)) | BIT(1);
+
+				abox_lite_trace(abox, "write CMU_AUD %#x = %#x",
+						tone_cmu_qch[i], v);
+				writel(v, t->cmu + tone_cmu_qch[i]);
+			}
+			t->cmu_forced = true;
+			dev_info(t->dev, "fix: %zu CMU_AUD Q-channels forced on\n",
+				 ARRAY_SIZE(tone_cmu_qch));
+		}
 	}
 	if (fix_sifs_cnt) {
 		/* abox_cmpnt.c:3264-3307 sifsx_cnt_val(), set_cnt_val() */
@@ -415,14 +622,36 @@ static void tone_undo(struct tone *t)
 				 "QCHANNEL_DISABLE bus");
 	}
 	t->qch_bus = false;
+	if (t->qch_acp && READ_ONCE(t->abox->powered)) {
+		usleep_range(10000, 11000);
+		abox_lite_update(t->abox, ABOX_LITE_QCHANNEL_DISABLE,
+				 ABOX_LITE_QCH_CCLK_ACP, 0, "QCHANNEL_DISABLE CCLK_ACP");
+	}
+	t->qch_acp = false;
+	if (t->acp_inactive && READ_ONCE(t->abox->powered))
+		abox_lite_sysreg_write(t->abox, 0x404,
+				       abox_lite_sysreg_read(t->abox, 0x404) & ~BIT(16));
+	t->acp_inactive = false;
+	if (t->cmu_forced && READ_ONCE(t->abox->powered)) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(tone_cmu_qch); i++)
+			writel(t->cmu_saved[i], t->cmu + tone_cmu_qch[i]);
+	}
+	t->cmu_forced = false;
 	if (t->routed)
 		abox_lite_unroute_playback(t->abox, TONE_RDMA, TONE_SIFS, TONE_UAIF);
 	t->routed = false;
 	if (t->uaif_setup)
 		abox_lite_uaif_teardown(t->uaif);
 	t->uaif_setup = false;
-	if (t->buf)
+	if (t->win_page) {
+		dma_unmap_page(t->dev, t->addr, t->bytes, DMA_TO_DEVICE);
+		__free_pages(t->win_page, t->win_order);
+		t->win_page = NULL;
+	} else if (t->buf) {
 		dma_free_coherent(t->dev, t->bytes, t->buf, t->addr);
+	}
 	t->buf = NULL;
 	if (t->pm)
 		abox_lite_pm_put(t->abox);
@@ -434,6 +663,52 @@ static void tone_undo(struct tone *t)
 		abox_lite_dma_release(t->rdma);
 	t->claimed_dma = false;
 	dev_info(t->dev, "undone: routes idle, UAIF1 off, buffer freed, domain released\n");
+}
+
+/*
+ * fix_buf_window: pages whose physical address lies in 0x80000000-
+ * 0x9fffffff, where every stock ABOX DMA buffer IOVA is (abox.h:38-60:
+ * IOVA_DRAM_FIRMWARE 0x80000000, IOVA_RDMA_BUFFER 0x91000000 + n MiB). With
+ * the SysMMU in bypass (or WS-I's identity table) the bus address is the
+ * physical one. Allocates until a block lands there, then frees the rest.
+ */
+static int tone_alloc_window(struct tone *t)
+{
+	struct page *pages[64];
+	unsigned int i, n = 0;
+	dma_addr_t addr;
+	phys_addr_t pa;
+	struct page *p;
+
+	t->win_order = get_order(t->bytes);
+	for (i = 0; i < ARRAY_SIZE(pages); i++) {
+		p = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, t->win_order);
+		if (!p)
+			break;
+		pa = page_to_phys(p);
+		if (pa >= 0x80000000ULL && pa + t->bytes <= 0xa0000000ULL) {
+			t->win_page = p;
+			break;
+		}
+		pages[n++] = p;
+	}
+	while (n--)
+		__free_pages(pages[n], t->win_order);
+	if (!t->win_page) {
+		dev_err(t->dev, "stage 1: no free block in 0x80000000-0x9fffffff after %u tries\n", i);
+		return -ENOMEM;
+	}
+	addr = dma_map_page(t->dev, t->win_page, 0, t->bytes, DMA_TO_DEVICE);
+	if (dma_mapping_error(t->dev, addr)) {
+		__free_pages(t->win_page, t->win_order);
+		t->win_page = NULL;
+		return -ENOMEM;
+	}
+	t->addr = addr;
+	t->buf = page_address(t->win_page);
+	dev_info(t->dev, "stage 1: window buffer at physical %pa, bus %pad (after %u tries)\n",
+		 &pa, &t->addr, i + 1);
+	return 0;
 }
 
 static int tone_run(struct tone *t)
@@ -478,14 +753,22 @@ static int tone_run(struct tone *t)
 
 	t->period_bytes = TONE_PERIOD_FRAMES * channels * width / 8;
 	t->bytes = t->period_bytes * TONE_PERIODS;
-	t->buf = dma_alloc_coherent(t->dev, t->bytes, &t->addr, GFP_KERNEL);
-	if (!t->buf)
-		return -ENOMEM;
+	if (fix_buf_window) {
+		err = tone_alloc_window(t);
+		if (err)
+			return err;
+	} else {
+		t->buf = dma_alloc_coherent(t->dev, t->bytes, &t->addr, GFP_KERNEL);
+		if (!t->buf)
+			return -ENOMEM;
+	}
 	if (upper_32_bits(t->addr + t->bytes - 1)) {
 		dev_err(t->dev, "stage 1: buffer %pad above 4 GiB\n", &t->addr);
 		return -EINVAL;
 	}
 	tone_fill(t, tone_gain[level_db - 20]);
+	if (t->win_page)
+		dma_sync_single_for_device(t->dev, t->addr, t->bytes, DMA_TO_DEVICE);
 	dev_info(t->dev, "stage 1: buffer %pad, %zu bytes (%u periods of %zu), %u x %u bit, -%u dBFS in slots %#x\n",
 		 &t->addr, t->bytes, TONE_PERIODS, t->period_bytes, channels,
 		 width, level_db, slot_mask);
@@ -577,6 +860,8 @@ static int __init tone_init(void)
 	dev_info(t->dev, "stage 0: diag=%d fix_buf_update=%d fix_sidetone_width=%d fix_spus_flush=%d fix_axcache=%d fix_burst1=%d fix_qch_bus=%d fix_sifs_cnt=%u\n",
 		 diag, fix_buf_update, fix_sidetone_width, fix_spus_flush,
 		 fix_axcache, fix_burst1, fix_qch_bus, fix_sifs_cnt);
+	dev_info(t->dev, "stage 0: diag_cmu=%d fix_qch_acp=%d fix_acp_inactive=%d fix_buf_window=%d fix_cmu_qch=%d\n",
+		 diag_cmu, fix_qch_acp, fix_acp_inactive, fix_buf_window, fix_cmu_qch);
 	if (!stop_after)
 		return 0;
 
@@ -598,6 +883,8 @@ static void __exit tone_exit(void)
 	if (!t->abox)
 		return;
 	tone_undo(t);
+	if (t->cmu)
+		iounmap(t->cmu);
 	put_device(t->dev);
 }
 module_exit(tone_exit);
