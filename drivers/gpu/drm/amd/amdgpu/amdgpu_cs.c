@@ -49,6 +49,31 @@
 #define AMDGPU_GFX_SDMA_IB_PACKET_SIZE_MAX_DW	0xFFFFF
 #define AMDGPU_MM_IB_PACKET_SIZE_MAX_DW	0x7FFFF0
 
+/*
+ * Bring-up aid: name the reason when a command submission is rejected.
+ * -1 (default): on for the Samsung Xclipse 920 only, 0: off, 1: on.
+ */
+static int amdgpu_xclipse_cs_debug = -1;
+module_param_named(xclipse_cs_debug, amdgpu_xclipse_cs_debug, int, 0644);
+MODULE_PARM_DESC(xclipse_cs_debug,
+		 "Log why a command submission is rejected (-1 = auto: Xclipse 920 only, 0 = off, 1 = on)");
+
+static bool amdgpu_cs_debug_on(struct amdgpu_device *adev)
+{
+	if (amdgpu_xclipse_cs_debug < 0)
+		return amdgpu_is_xclipse(adev);
+	return amdgpu_xclipse_cs_debug;
+}
+
+#define amdgpu_cs_reject(adev, r, fmt, ...)					\
+	({									\
+		int __r = (r);							\
+		if (amdgpu_cs_debug_on(adev))					\
+			dev_warn_ratelimited((adev)->dev, "CS rejected (%d): " fmt "\n", \
+					     __r, ##__VA_ARGS__);		\
+		__r;								\
+	})
+
 static u32 amdgpu_cs_ib_packet_size_max_dw(enum amdgpu_ring_type type)
 {
 	switch (type) {
@@ -70,7 +95,7 @@ static int amdgpu_cs_parser_init(struct amdgpu_cs_parser *p,
 	struct amdgpu_fpriv *fpriv = filp->driver_priv;
 
 	if (cs->in.num_chunks == 0)
-		return -EINVAL;
+		return amdgpu_cs_reject(adev, -EINVAL, "no chunks");
 
 	memset(p, 0, sizeof(*p));
 	p->adev = adev;
@@ -78,7 +103,7 @@ static int amdgpu_cs_parser_init(struct amdgpu_cs_parser *p,
 
 	p->ctx = amdgpu_ctx_get(fpriv, cs->in.ctx_id);
 	if (!p->ctx)
-		return -EINVAL;
+		return amdgpu_cs_reject(adev, -EINVAL, "unknown ctx %u", cs->in.ctx_id);
 
 	amdgpu_sync_create(&p->sync);
 	drm_exec_init(&p->exec, DRM_EXEC_INTERRUPTIBLE_WAIT |
@@ -97,7 +122,10 @@ static int amdgpu_cs_job_idx(struct amdgpu_cs_parser *p,
 				  chunk_ib->ip_instance,
 				  chunk_ib->ring, &entity);
 	if (r)
-		return r;
+		return amdgpu_cs_reject(p->adev, r,
+					"no entity for IB ip_type %u ip_instance %u ring %u",
+					chunk_ib->ip_type, chunk_ib->ip_instance,
+					chunk_ib->ring);
 
 	/* Check if we can add this IB to some existing job */
 	for (i = 0; i < p->gang_size; ++i)
@@ -106,7 +134,8 @@ static int amdgpu_cs_job_idx(struct amdgpu_cs_parser *p,
 
 	/* If not increase the gang size if possible */
 	if (i == AMDGPU_CS_GANG_SIZE)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "gang of more than %d entities",
+					AMDGPU_CS_GANG_SIZE);
 
 	p->entities[i] = entity;
 	p->gang_size = i + 1;
@@ -124,7 +153,9 @@ static int amdgpu_cs_p1_ib(struct amdgpu_cs_parser *p,
 		return r;
 
 	if (num_ibs[r] >= amdgpu_ring_max_ibs(chunk_ib->ip_type))
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "more than %u IBs for ip_type %u",
+					amdgpu_ring_max_ibs(chunk_ib->ip_type),
+					chunk_ib->ip_type);
 
 	++(num_ibs[r]);
 	p->gang_leader_idx = r;
@@ -140,17 +171,20 @@ static int amdgpu_cs_p1_user_fence(struct amdgpu_cs_parser *p,
 
 	gobj = drm_gem_object_lookup(p->filp, data->handle);
 	if (gobj == NULL)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "user fence BO %u not found",
+					data->handle);
 
 	p->uf_bo = amdgpu_bo_ref(gem_to_amdgpu_bo(gobj));
 	drm_gem_object_put(gobj);
 
 	size = amdgpu_bo_size(p->uf_bo);
 	if (size != PAGE_SIZE || data->offset > (size - 8))
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL,
+					"user fence BO size %lu (need %lu) or offset %u",
+					size, PAGE_SIZE, data->offset);
 
 	if (amdgpu_ttm_tt_get_usermm(p->uf_bo->tbo.ttm))
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "user fence BO is a userptr");
 
 	*offset = data->offset;
 	return 0;
@@ -229,6 +263,9 @@ static int amdgpu_cs_pass1(struct amdgpu_cs_parser *p,
 
 		/* Assume the worst on the following checks */
 		ret = -EINVAL;
+		if (amdgpu_cs_debug_on(p->adev))
+			dev_dbg(p->adev->dev, "CS chunk %d: id %u, %u dwords\n", i,
+				p->chunks[i].chunk_id, p->chunks[i].length_dw);
 		switch (p->chunks[i].chunk_id) {
 		case AMDGPU_CHUNK_ID_IB:
 			if (size < sizeof(struct drm_amdgpu_cs_chunk_ib))
@@ -280,12 +317,15 @@ static int amdgpu_cs_pass1(struct amdgpu_cs_parser *p,
 			break;
 
 		default:
+			amdgpu_cs_reject(p->adev, ret, "unknown chunk id %u",
+					 p->chunks[i].chunk_id);
 			goto free_partial_kdata;
 		}
 	}
 
 	if (!p->gang_size || (amdgpu_sriov_vf(p->adev) && p->gang_size > 1)) {
-		ret = -EINVAL;
+		ret = amdgpu_cs_reject(p->adev, -EINVAL, "gang size %u (no IB chunk?)",
+				       p->gang_size);
 		goto free_all_kdata;
 	}
 
@@ -367,11 +407,13 @@ static int amdgpu_cs_p2_ib(struct amdgpu_cs_parser *p,
 
 	/* submissions to kernel queues are disabled */
 	if (ring->no_user_submission)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "ring %s takes no user submissions",
+					ring->name);
 
 	/* MM engine doesn't support user fences */
 	if (p->uf_bo && ring->funcs->no_user_fence)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "ring %s takes no user fence",
+					ring->name);
 
 	if (!p->adev->debug_enable_ce_cs &&
 	    chunk_ib->flags & AMDGPU_IB_FLAG_CE) {
@@ -389,12 +431,15 @@ static int amdgpu_cs_p2_ib(struct amdgpu_cs_parser *p,
 		/* Each GFX command submit allows only 1 IB max
 		 * preemptible for CE & DE */
 		if (*ce_preempt > 1 || *de_preempt > 1)
-			return -EINVAL;
+			return amdgpu_cs_reject(p->adev, -EINVAL,
+						"more than one preemptible IB (flags %#x)",
+						chunk_ib->flags);
 	}
 
 	if (chunk_ib->ib_bytes / 4 >
 	    amdgpu_cs_ib_packet_size_max_dw(ring->funcs->type))
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "IB of %u bytes on %s too large",
+					chunk_ib->ib_bytes, ring->name);
 
 	ib = &job->ibs[job->num_ibs++];
 
@@ -433,14 +478,18 @@ static int amdgpu_cs_p2_dependencies(struct amdgpu_cs_parser *p,
 
 		ctx = amdgpu_ctx_get(fpriv, deps[i].ctx_id);
 		if (ctx == NULL)
-			return -EINVAL;
+			return amdgpu_cs_reject(p->adev, -EINVAL, "dependency on unknown ctx %u",
+						deps[i].ctx_id);
 
 		r = amdgpu_ctx_get_entity(ctx, deps[i].ip_type,
 					  deps[i].ip_instance,
 					  deps[i].ring, &entity);
 		if (r) {
 			amdgpu_ctx_put(ctx);
-			return r;
+			return amdgpu_cs_reject(p->adev, r,
+						"dependency on ip_type %u ip_instance %u ring %u",
+						deps[i].ip_type, deps[i].ip_instance,
+						deps[i].ring);
 		}
 
 		fence = amdgpu_ctx_get_fence(ctx, entity, deps[i].handle);
@@ -536,7 +585,7 @@ static int amdgpu_cs_p2_syncobj_out(struct amdgpu_cs_parser *p,
 		sizeof(struct drm_amdgpu_cs_chunk_sem);
 
 	if (p->post_deps)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "second syncobj signal chunk");
 
 	p->post_deps = kmalloc_objs(*p->post_deps, num_deps);
 	p->num_post_deps = 0;
@@ -549,7 +598,8 @@ static int amdgpu_cs_p2_syncobj_out(struct amdgpu_cs_parser *p,
 		p->post_deps[i].syncobj =
 			drm_syncobj_find(p->filp, deps[i].handle);
 		if (!p->post_deps[i].syncobj)
-			return -EINVAL;
+			return amdgpu_cs_reject(p->adev, -EINVAL, "signal syncobj %u not found",
+						deps[i].handle);
 		p->post_deps[i].chain = NULL;
 		p->post_deps[i].point = 0;
 		p->num_post_deps++;
@@ -569,7 +619,7 @@ static int amdgpu_cs_p2_syncobj_timeline_signal(struct amdgpu_cs_parser *p,
 		sizeof(struct drm_amdgpu_cs_chunk_syncobj);
 
 	if (p->post_deps)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "second timeline signal chunk");
 
 	p->post_deps = kmalloc_objs(*p->post_deps, num_deps);
 	p->num_post_deps = 0;
@@ -591,7 +641,9 @@ static int amdgpu_cs_p2_syncobj_timeline_signal(struct amdgpu_cs_parser *p,
 						syncobj_deps[i].handle);
 		if (!dep->syncobj) {
 			dma_fence_chain_free(dep->chain);
-			return -EINVAL;
+			return amdgpu_cs_reject(p->adev, -EINVAL,
+						"timeline signal syncobj %u not found",
+						syncobj_deps[i].handle);
 		}
 		dep->point = syncobj_deps[i].point;
 		p->num_post_deps++;
@@ -606,8 +658,13 @@ static int amdgpu_cs_p2_shadow(struct amdgpu_cs_parser *p,
 	struct drm_amdgpu_cs_chunk_cp_gfx_shadow *shadow = chunk->kdata;
 	int i;
 
+	/*
+	 * Chunk id 0x0a is CP_GFX_SHADOW here; the vendor kernel of the
+	 * Xclipse 920 used it for MEMTRACK_HTILE_WA (UAPI.md S6).
+	 */
 	if (shadow->flags & ~AMDGPU_CS_CHUNK_CP_GFX_SHADOW_FLAGS_INIT_SHADOW)
-		return -EINVAL;
+		return amdgpu_cs_reject(p->adev, -EINVAL, "CP_GFX_SHADOW flags %#llx",
+					(unsigned long long)shadow->flags);
 
 	for (i = 0; i < p->gang_size; ++i) {
 		p->jobs[i]->shadow_va = shadow->shadow_va;
@@ -880,7 +937,8 @@ static int amdgpu_cs_parser_bos(struct amdgpu_cs_parser *p,
 	/* p->bo_list could already be assigned if AMDGPU_CHUNK_ID_BO_HANDLES is present */
 	if (cs->in.bo_list_handle) {
 		if (p->bo_list)
-			return -EINVAL;
+			return amdgpu_cs_reject(p->adev, -EINVAL,
+						"both a BO list handle and a BO_HANDLES chunk");
 
 		list = amdgpu_bo_list_get(fpriv, cs->in.bo_list_handle);
 	} else if (!p->bo_list) {
@@ -1124,12 +1182,14 @@ static int amdgpu_cs_vm_handling(struct amdgpu_cs_parser *p)
 			struct amdgpu_ring *ring = to_amdgpu_ring(sched);
 
 			if (amdgpu_vmid_uses_reserved(vm, ring->vm_hub))
-				return -EINVAL;
+				return amdgpu_cs_reject(adev, -EINVAL,
+							"gang submit with a reserved VMID");
 		}
 	}
 
 	if (!amdgpu_vm_ready(vm))
-		return -EINVAL;
+		return amdgpu_cs_reject(adev, -EINVAL,
+					"VM not ready (evicting, evicted page tables or stopped entity)");
 
 	r = amdgpu_vm_clear_freed(adev, vm, NULL);
 	if (r)
@@ -1447,12 +1507,16 @@ int amdgpu_cs_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	}
 
 	r = amdgpu_cs_pass1(&parser, data);
-	if (r)
+	if (r) {
+		amdgpu_cs_reject(adev, r, "in pass 1 (chunk copy and IB/fence/BO list parsing)");
 		goto error_fini;
+	}
 
 	r = amdgpu_cs_pass2(&parser);
-	if (r)
+	if (r) {
+		amdgpu_cs_reject(adev, r, "in pass 2 (IBs, dependencies, syncobjs, shadow)");
 		goto error_fini;
+	}
 
 	r = amdgpu_cs_parser_bos(&parser, data);
 	if (r) {
@@ -1460,26 +1524,37 @@ int amdgpu_cs_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 			drm_err(dev, "Not enough memory for command submission!\n");
 		else if (r != -ERESTARTSYS && r != -EAGAIN)
 			drm_dbg(dev, "Failed to process the buffer list %d!\n", r);
+		if (r != -ERESTARTSYS && r != -EAGAIN)
+			amdgpu_cs_reject(adev, r, "while validating the buffer list");
 		goto error_fini;
 	}
 
 	r = amdgpu_cs_patch_jobs(&parser);
-	if (r)
+	if (r) {
+		amdgpu_cs_reject(adev, r, "while patching IBs");
 		goto error_fini;
+	}
 
 	r = amdgpu_cs_vm_handling(&parser);
-	if (r)
+	if (r) {
+		if (r != -ERESTARTSYS)
+			amdgpu_cs_reject(adev, r, "in VM handling (BO mappings, page tables)");
 		goto error_fini;
+	}
 
 	r = amdgpu_cs_sync_rings(&parser);
-	if (r)
+	if (r) {
+		amdgpu_cs_reject(adev, r, "while syncing to other rings");
 		goto error_fini;
+	}
 
 	trace_amdgpu_cs_ibs(&parser);
 
 	r = amdgpu_cs_submit(&parser, data);
-	if (r)
+	if (r) {
+		amdgpu_cs_reject(adev, r, "at submit");
 		goto error_fini;
+	}
 
 	amdgpu_cs_parser_fini(&parser);
 	return 0;
