@@ -1810,3 +1810,151 @@
 		status = "disabled";
 	};
 };
+
+/* ---- BEGIN feat/sensors: hall switches ---- */
+
+/*
+ * The two hall switches of the stock hall_ic node (dtbo7.dts 579-597),
+ * read by the vendor drivers/input/misc/hall/hall_ic.c:
+ *   hall          gpios = <&gpa1 3 1>, event 0x15 (Samsung's SW_FLIP):
+ *                 the flip cover's magnet;
+ *   certify_hall  gpios = <&gpa1 1 1>, event 0x1b (Samsung's
+ *                 SW_CERTIFYHALL): the second magnet of Samsung's own
+ *                 covers.
+ * Flag 1 is OF_GPIO_ACTIVE_LOW, and the vendor driver reports
+ * "close" for level ^ active_low (hall_ic_work()), so a low line is a
+ * closed cover. Its interrupt takes both edges and is a wake source
+ * (hall_ic_suspend()); it waits DEFAULT_DEBOUNCE_INTERVAL (50 ms, stock
+ * sets no hall_ic,debounce-interval) and samples twice, 50 ms apart.
+ * The pins are EINT with pull-up and drive 0 (hall_irq and
+ * certify_hall_irq, dtbo7.dts 2436-2441 and 2451-2456).
+ *
+ * The cover switch is reported as SW_LID and the second as
+ * SW_MACHINE_COVER, which nothing in a desktop session acts on.
+ *
+ * Disabled: systemd-logind suspends on SW_LID by default
+ * (HandleLidSwitch=suspend), and suspend is not safe on this phone yet;
+ * a cover closed at boot, or a wrong polarity, would put it to sleep 30 s
+ * after boot. Enable only on a root that ships a logind drop-in with
+ * HandleLidSwitch=ignore (and the Docked and ExternalPower variants).
+ * gpio-keys is built in (CONFIG_KEYBOARD_GPIO=y).
+ */
+/ {
+	hall_keys: gpio-keys-hall {
+		compatible = "gpio-keys";
+		label = "Hall sensors";
+		pinctrl-0 = <&hall_irq &certify_hall_irq>;
+		pinctrl-names = "default";
+		status = "disabled";
+
+		hall-switch {
+			label = "Flip cover";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			gpios = <&gpa1 3 GPIO_ACTIVE_LOW>;
+			debounce-interval = <50>;
+			wakeup-source;
+		};
+
+		certify-hall-switch {
+			label = "Cover authentication";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_MACHINE_COVER>;
+			gpios = <&gpa1 1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <50>;
+			wakeup-source;
+		};
+	};
+};
+
+&pinctrl_alive {
+	/* Stock hall_irq */
+	hall_irq: hall-irq-pins {
+		samsung,pins = "gpa1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	/* Stock certify_hall_irq */
+	certify_hall_irq: certify-hall-irq-pins {
+		samsung,pins = "gpa1-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+/* ---- END feat/sensors: hall switches ---- */
+
+/* ---- BEGIN feat/sensors: rear ambient light sensor ---- */
+
+/*
+ * The rear light and flicker sensor, stock dtbo7.dts fragment@31 (target
+ * hsi2c_28, lines 3876-3896): als_rear@29, compatible "ams,tsl2510",
+ * clock-frequency = <0x61a80> (400 kHz), als_rear,irq-gpio = <&gpa2 7 0>,
+ * vdd_1p8-supply = <&l25_reg>, vbus_1p8-supply = <&l23_reg>. The vendor
+ * driver (drivers/optics/tsl2510.c, tsl2510_setup_irq()) takes the
+ * interrupt on its falling edge; the driver here polls and does not
+ * request it. Stock hsi2c_28 is hsi2c@14F40000, SPI 0xb1, pins gpm4-0 and
+ * gpm4-1, USI offset 0x20 in sysreg_cmgp_usi (base0.dts 4020-4040,
+ * 1244-1250): the tree's hsi2c_28 under usi_cmgp2. The NFC controller
+ * pn547@28 shares the bus in stock (dtbo7.dts 3994-4010) and is not
+ * described here; its pvdd is LDO23M too.
+ *
+ * Nothing probes at boot: the bus appears only once the exynos_usi
+ * module (CONFIG_EXYNOS_USI=m) binds usi_cmgp2, and the sensor driver
+ * is a module (CONFIG_TSL2510=m). Both rails are neither always-on nor
+ * boot-on in stock (dtbo7.dts 2920-2944) and have no other user here.
+ */
+&acpm_ipc {
+	pmic-1 {
+		regulators {
+			/* Stock l23_reg */
+			ldo23m_reg: ldo23 {
+				regulator-name = "vdd_ldo23";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			/* Stock l25_reg */
+			ldo25m_reg: ldo25 {
+				regulator-name = "vdd_ldo25";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+		};
+	};
+};
+
+&usi_cmgp2 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "okay";
+};
+
+&hsi2c_28 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	light-sensor@29 {
+		compatible = "ams,tsl2510";
+		reg = <0x29>;
+		interrupts-extended = <&gpa2 7 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-0 = <&als_rear_int>;
+		pinctrl-names = "default";
+		vdd-supply = <&ldo25m_reg>;
+		vddio-supply = <&ldo23m_reg>;
+	};
+};
+
+&pinctrl_alive {
+	/* Stock als_rear_int_suspend (dtbo7.dts 3865-3870), its state while unused */
+	als_rear_int: als-rear-int-pins {
+		samsung,pins = "gpa2-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+/* ---- END feat/sensors: rear ambient light sensor ---- */
