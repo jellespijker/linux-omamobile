@@ -3464,6 +3464,9 @@ static int amdgpu_device_ip_resume(struct amdgpu_device *adev)
 	r = amdgpu_device_ip_resume_phase1(adev);
 	if (r)
 		return r;
+	/* Samsung Xclipse 920: runtime resume step timing */
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_mark(adev, XCLIPSE_PM_T_PHASE1);
 
 	r = amdgpu_device_fw_loading(adev);
 	if (r)
@@ -3477,6 +3480,8 @@ static int amdgpu_device_ip_resume(struct amdgpu_device *adev)
 		return r;
 
 	amdgpu_fence_driver_hw_init(adev);
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_mark(adev, XCLIPSE_PM_T_PHASE2);
 
 	r = amdgpu_device_ip_resume_phase3(adev);
 
@@ -4763,9 +4768,18 @@ int amdgpu_device_resume(struct drm_device *dev, bool notify_clients)
 	r = amdgpu_device_ip_late_init(adev);
 	if (r)
 		goto exit;
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_mark(adev, XCLIPSE_PM_T_LATE);
 
-	queue_delayed_work(system_dfl_wq, &adev->delayed_init_work,
-			   msecs_to_jiffies(AMDGPU_RESUME_MS));
+	/*
+	 * Samsung Xclipse 920 runtime resume: no IB tests. The vendor queues
+	 * them only at init (sgpu amdgpu_device.c: amdgpu_device_init());
+	 * its amdgpu_device_resume() only flushes them. The GFX resume has
+	 * run each ring's ring test (gfx_v10_0_cp_resume()).
+	 */
+	if (!(amdgpu_is_xclipse(adev) && adev->in_runpm))
+		queue_delayed_work(system_dfl_wq, &adev->delayed_init_work,
+				   msecs_to_jiffies(AMDGPU_RESUME_MS));
 exit:
 	if (amdgpu_sriov_vf(adev)) {
 		amdgpu_virt_init_data_exchange(adev);

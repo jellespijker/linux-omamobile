@@ -143,7 +143,11 @@ struct xclipse_pm {
 	atomic_t domain_offs;		/* GENPD_NOTIFY_OFF seen */
 	int offs_at_suspend;
 	unsigned int suspends, resumes, cold_resumes, busy_refusals, failures;
+	unsigned int job_resumes;
 	s64 last_suspend_us, last_resume_us;
+	/* per-step timestamps of the last resume (xclipse_pm_mark()) */
+	ktime_t t_start, t_mark[XCLIPSE_PM_T_COUNT];
+	s64 last_step_us[XCLIPSE_PM_T_COUNT];
 	int last_error;
 };
 
@@ -441,6 +445,99 @@ static void xclipse_pm_genpd_remove(void *data)
 	pm->genpd_nb_added = false;
 }
 
+/*
+ * Refuse a runtime suspend so that it is tried again: rpm_suspend()
+ * reschedules an autosuspend after -EBUSY only if last_busy has moved.
+ */
+static int xclipse_pm_refuse(struct amdgpu_device *adev)
+{
+	adev->xclipse_pm->busy_refusals++;
+	pm_runtime_mark_last_busy(adev->dev);
+	return -EBUSY;
+}
+
+/**
+ * xclipse_pm_job_get - power reference for a job the scheduler runs
+ * @adev: amdgpu device
+ *
+ * From amdgpu_job_run(). A job can become runnable long after the ioctl
+ * that queued it returned its reference, so it takes one itself and
+ * resumes the GPU if needed (sgpu amdgpu_job.c: amdgpu_job_run(),
+ * pm_runtime_get_sync() ... pm_runtime_put_autosuspend()). The fence it
+ * emits holds its own reference until it signals.
+ *
+ * Returns 1 if a reference is held (xclipse_pm_job_put() drops it), 0 if
+ * runtime PM is off, or a negative error if the GPU could not be resumed.
+ */
+int xclipse_pm_job_get(struct amdgpu_device *adev)
+{
+	struct xclipse_pm *pm = adev->xclipse_pm;
+	bool was_suspended;
+	int r;
+
+	if (!pm || !adev->plat || !adev->plat->runpm)
+		return 0;
+
+	was_suspended = pm_runtime_suspended(adev->dev);
+	r = pm_runtime_resume_and_get(adev->dev);
+	if (r < 0) {
+		dev_err(adev->dev, "xclipse pm: cannot resume the GPU for a job: %d\n",
+			r);
+		return r;
+	}
+	if (was_suspended)
+		pm->job_resumes++;
+	return 1;
+}
+
+void xclipse_pm_job_put(struct amdgpu_device *adev)
+{
+	pm_runtime_put_autosuspend(adev->dev);
+}
+
+/**
+ * xclipse_pm_mark - timestamp a step of the runtime resume
+ * @adev: amdgpu device
+ * @step: the step just finished
+ *
+ * Called from the generic resume path (amdgpu_device.c) as well; a no-op
+ * outside a runtime resume.
+ */
+void xclipse_pm_mark(struct amdgpu_device *adev, enum xclipse_pm_step step)
+{
+	struct xclipse_pm *pm = adev->xclipse_pm;
+
+	if (pm && adev->in_runpm && step < XCLIPSE_PM_T_COUNT)
+		pm->t_mark[step] = ktime_get();
+}
+
+static const char * const xclipse_pm_step_names[XCLIPSE_PM_T_COUNT] = {
+	[XCLIPSE_PM_T_MGCG] = "mgcg",
+	[XCLIPSE_PM_T_BOOT] = "fw-start",
+	[XCLIPSE_PM_T_PHASE1] = "common+gmc+ih",
+	[XCLIPSE_PM_T_PHASE2] = "gfx+fences",
+	[XCLIPSE_PM_T_LATE] = "late-init",
+	[XCLIPSE_PM_T_DONE] = "rest",
+};
+
+/* "step=us ..." of the last resume, each step from the one before */
+static void xclipse_pm_steps(struct xclipse_pm *pm, char *buf, size_t len)
+{
+	ktime_t prev = pm->t_start;
+	size_t n = 0;
+	int i;
+
+	buf[0] = 0;
+	for (i = 0; i < XCLIPSE_PM_T_COUNT; i++) {
+		if (!pm->t_mark[i])
+			continue;
+		pm->last_step_us[i] = ktime_us_delta(pm->t_mark[i], prev);
+		prev = pm->t_mark[i];
+		n += scnprintf(buf + n, len - n, " %s=%lld",
+			       xclipse_pm_step_names[i], pm->last_step_us[i]);
+	}
+}
+
 bool xclipse_pm_runtime_wanted(struct amdgpu_device *adev)
 {
 	return adev->xclipse_pm && xclipse_runpm;
@@ -472,25 +569,29 @@ int xclipse_pm_runtime_suspend(struct amdgpu_device *adev)
 		return -EBUSY;
 
 	/*
-	 * Jobs queued in a scheduler but not yet on a ring hold no fence
-	 * reference yet; the scheduler score counts them (drm_sched
-	 * sched_entity.c: drm_sched_entity_push_job(), sched_main.c:
-	 * drm_sched_job_done()).
+	 * Only work already on a ring keeps the GPU up: wait for its last
+	 * fence, as mainline amdgpu_pmops_runtime_suspend() and the vendor's
+	 * amdgpu_pmops_runtime_suspend() do (sgpu amdgpu_drv.c; its
+	 * amdgpu_pmops_runtime_idle() looks only at displays). Every emitted
+	 * fence also holds a runtime-PM reference until it signals
+	 * (amdgpu_fence_emit()), so this rarely waits.
+	 *
+	 * Jobs still queued in a scheduler are not counted: they take their
+	 * own reference, resuming the GPU if needed, when the scheduler runs
+	 * them (xclipse_pm_job_get(), as sgpu amdgpu_job_run() does with
+	 * pm_runtime_get_sync()). The scheduler's score is no measure of
+	 * queued work: it also counts every entity that is on a run queue
+	 * (sched_rq.c: drm_sched_rq_add_entity()), and an entity stays there
+	 * from its first job until it is destroyed, so a compositor's
+	 * contexts kept it above zero for good.
 	 */
 	for (i = 0; i < AMDGPU_MAX_RINGS; i++) {
 		struct amdgpu_ring *ring = adev->rings[i];
 
 		if (!ring || !ring->sched.ready)
 			continue;
-		if (ring->sched.score && atomic_read(ring->sched.score)) {
-			pm->busy_refusals++;
-			return -EBUSY;
-		}
-		/* as mainline amdgpu_pmops_runtime_suspend() */
-		if (amdgpu_fence_wait_empty(ring)) {
-			pm->busy_refusals++;
-			return -EBUSY;
-		}
+		if (amdgpu_fence_wait_empty(ring))
+			return xclipse_pm_refuse(adev);
 	}
 
 	if (pm->df)
@@ -553,6 +654,7 @@ int xclipse_pm_runtime_resume(struct amdgpu_device *adev)
 	struct drm_device *ddev = adev_to_drm(adev);
 	struct xclipse_pm *pm = adev->xclipse_pm;
 	ktime_t t0 = ktime_get();
+	char steps[160];
 	bool cold;
 	int r, irq;
 
@@ -568,11 +670,15 @@ int xclipse_pm_runtime_resume(struct amdgpu_device *adev)
 	       atomic_read(&pm->domain_offs) != pm->offs_at_suspend;
 
 	adev->no_hw_access = false;
+	memset(pm->t_mark, 0, sizeof(pm->t_mark));
+	pm->t_start = t0;
 
 	r = xclipse_sysreg_mgcg(adev);
+	xclipse_pm_mark(adev, XCLIPSE_PM_T_MGCG);
 	if (!r)
 		r = gfx_v10_0_xclipse_runtime_boot(adev, cold,
 						   XCLIPSE_PM_BOOT_TRIES);
+	xclipse_pm_mark(adev, XCLIPSE_PM_T_BOOT);
 	if (r) {
 		dev_err(adev->dev, "xclipse pm: firmware start after %s power-off failed: %d; the GPU stays off\n",
 			cold ? "a real" : "a software", r);
@@ -587,6 +693,7 @@ int xclipse_pm_runtime_resume(struct amdgpu_device *adev)
 		enable_irq(irq);
 
 	r = amdgpu_device_resume(ddev, false);
+	xclipse_pm_mark(adev, XCLIPSE_PM_T_DONE);
 	adev->in_runpm = false;
 	if (r) {
 		dev_err(adev->dev, "xclipse pm: runtime resume failed: %d\n", r);
@@ -616,15 +723,16 @@ int xclipse_pm_runtime_resume(struct amdgpu_device *adev)
 	if (cold)
 		pm->cold_resumes++;
 	pm->last_resume_us = ktime_us_delta(ktime_get(), t0);
+	xclipse_pm_steps(pm, steps, sizeof(steps));
 	/* the first of each kind is logged, the rest are in debugfs */
 	if (pm->resumes == 1 || (cold && pm->cold_resumes == 1))
-		dev_info(adev->dev, "xclipse pm: runtime resumed (%s) in %lld us, last suspend took %lld us\n",
+		dev_info(adev->dev, "xclipse pm: runtime resumed (%s) in %lld us (us:%s), last suspend took %lld us\n",
 			 cold ? "the domain was off" : "the domain stayed on",
-			 pm->last_resume_us, pm->last_suspend_us);
+			 pm->last_resume_us, steps, pm->last_suspend_us);
 	else
-		dev_dbg(adev->dev, "xclipse pm: runtime resumed (%s) in %lld us\n",
+		dev_dbg(adev->dev, "xclipse pm: runtime resumed (%s) in %lld us (us:%s)\n",
 			cold ? "domain was off" : "domain stayed on",
-			pm->last_resume_us);
+			pm->last_resume_us, steps);
 	return 0;
 }
 
@@ -693,9 +801,15 @@ static int xclipse_pm_show(struct seq_file *m, void *unused)
 	seq_printf(m, "suspends %u, resumes %u (domain really off: %u), refused busy %u, failures %u (last %d)\n",
 		   pm->suspends, pm->resumes, pm->cold_resumes,
 		   pm->busy_refusals, pm->failures, pm->last_error);
-	seq_printf(m, "last suspend %lld us, last resume %lld us, domain off events %d\n",
+	seq_printf(m, "last suspend %lld us, last resume %lld us, domain off events %d, resumes for a queued job %u\n",
 		   pm->last_suspend_us, pm->last_resume_us,
-		   atomic_read(&pm->domain_offs));
+		   atomic_read(&pm->domain_offs), pm->job_resumes);
+	seq_puts(m, "last resume steps (us):");
+	for (i = 0; i < XCLIPSE_PM_T_COUNT; i++)
+		seq_printf(m, " %s=%lld", xclipse_pm_step_names[i],
+			   pm->last_step_us[i]);
+	seq_printf(m, "\nusage count %d\n",
+		   atomic_read(&adev->dev->power.usage_count));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(xclipse_pm);

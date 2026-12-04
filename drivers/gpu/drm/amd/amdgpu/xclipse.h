@@ -99,6 +99,19 @@ int gfx_v10_0_xclipse_runtime_boot(struct amdgpu_device *adev, bool cold,
 
 /* amdgpu_xclipse_pm.c: busy accounting, devfreq, runtime PM (WS-D) */
 struct xclipse_pm;
+/* steps of a runtime resume, timed by xclipse_pm_mark() */
+enum xclipse_pm_step {
+	XCLIPSE_PM_T_MGCG,	/* sysreg MGCG write */
+	XCLIPSE_PM_T_BOOT,	/* firmware start SMC, RLC autoload, ACEM */
+	XCLIPSE_PM_T_PHASE1,	/* COMMON, GMC, IH resume */
+	XCLIPSE_PM_T_PHASE2,	/* GFX resume (CP, rings, ring tests), fences */
+	XCLIPSE_PM_T_LATE,	/* amdgpu_device_ip_late_init() */
+	XCLIPSE_PM_T_DONE,	/* the rest of amdgpu_device_resume() */
+	XCLIPSE_PM_T_COUNT,
+};
+void xclipse_pm_mark(struct amdgpu_device *adev, enum xclipse_pm_step step);
+int xclipse_pm_job_get(struct amdgpu_device *adev);
+void xclipse_pm_job_put(struct amdgpu_device *adev);
 int xclipse_pm_init(struct amdgpu_device *adev);
 void xclipse_pm_fence_emitted(struct amdgpu_ring *ring);
 void xclipse_pm_fence_signaled(struct amdgpu_ring *ring, u32 seq);
