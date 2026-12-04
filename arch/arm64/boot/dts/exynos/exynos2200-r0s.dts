@@ -1982,7 +1982,7 @@
 
 /* ---- END feat/sensors: rear ambient light sensor ---- */
 
-/* ---- BEGIN audio: ABOX, CS35L41 amplifiers, Serial LIF (WS-0) ---- */
+/* ---- BEGIN audio/ws0-contracts: ABOX, Serial LIF, power, clocks (disabled) ---- */
 
 /*
  * ---------------------------------------------------------------------------
@@ -2000,26 +2000,14 @@
  */
 
 /*
- * The two supplies of the audio parts, rails of the main PMIC (S2MPS25):
- * stock l3_reg, LDO3 (DTBO7:2737), the amplifiers' VA, always on in stock
- * because more than the amplifiers hang on it; and stock l26_reg, LDO26
- * (DTBO7:2947), the microphones' bias (the stock card's MICBIAS1-3). Stock
- * allows 1.6-1.9 V on both; 1.8 V is the amplifiers' nominal VA. The driver
- * does not set a voltage, so a rail found at another voltage does not
- * register.
+ * The microphones' bias, stock l26_reg: S2MPS25 LDO26 (DTBO7:2947), the stock
+ * card's MICBIAS1-3. Stock allows 1.6-1.9 V. The driver does not set a
+ * voltage, so a rail found at another voltage does not register. (LDO3, the
+ * amplifiers' VA, and their VP are in exynos2200-r0s-amps.dtsi.)
  */
 &acpm_ipc {
 	pmic-1 {
 		regulators {
-			/* Stock l3_reg */
-			ldo3m_reg: ldo3 {
-				regulator-name = "vdd_ldo3";
-				regulator-min-microvolt = <1800000>;
-				regulator-max-microvolt = <1800000>;
-				regulator-always-on;
-				status = "disabled";
-			};
-
 			/* Stock l26_reg */
 			ldo26m_reg: ldo26 {
 				regulator-name = "vdd_ldo26";
@@ -2028,22 +2016,6 @@
 				status = "disabled";
 			};
 		};
-	};
-};
-
-/ {
-	/*
-	 * The battery rail as the amplifiers' VP, stock vbat (DTBO7:5657:
-	 * regulator-fixed, 4.2 V, boot-on). Nothing switches it.
-	 */
-	vbat_reg: regulator-vbat {
-		compatible = "regulator-fixed";
-		regulator-name = "vbat";
-		regulator-min-microvolt = <4200000>;
-		regulator-max-microvolt = <4200000>;
-		regulator-always-on;
-		regulator-boot-on;
-		status = "disabled";
 	};
 };
 
@@ -2175,6 +2147,9 @@
 		 * 0x3000 + 0x100 n, UAIF 0x0c00 + 0x20 n). UAIF clocks: stock
 		 * bclk/bclk_gate/mux = 0xdf/0xcc/0xd6 (UAIF1) and 0xe6/0xd1/0xd4
 		 * (UAIF6), DIV_CLK_AUD_UAIFn, the BCLKn gate and MUX_CLK_AUD_UAIFn.
+		 * A UAIF names the DMA engine of its fixed route (SPEC ADR-4):
+		 * audio-graph-card2 takes a link's CPU DAI node as its platform,
+		 * so the PCM of that DMA is registered on the UAIF's device.
 		 */
 		abox: abox@18c50000 {
 			compatible = "samsung,exynos2200-abox";
@@ -2217,6 +2192,7 @@
 					 <&cmu_aud CLK_GOUT_AUD_ABOX_BCLK_UAIF1>,
 					 <&cmu_aud CLK_MOUT_AUD_UAIF1>;
 				clock-names = "bclk", "bclk_gate", "mux";
+				samsung,abox-dma = <&abox_rdma0>;
 				pinctrl-0 = <&aud_i2s1_bus>;
 				pinctrl-1 = <&aud_i2s1_idle>;
 				pinctrl-names = "active", "idle";
@@ -2232,6 +2208,7 @@
 					 <&cmu_aud CLK_GOUT_AUD_ABOX_BCLK_UAIF6>,
 					 <&cmu_aud CLK_MOUT_AUD_UAIF6>;
 				clock-names = "bclk", "bclk_gate", "mux";
+				samsung,abox-dma = <&abox_wdma0>;
 				#sound-dai-cells = <0>;
 				status = "disabled";
 			};
@@ -2326,39 +2303,8 @@
 	};
 };
 
-/*
- * The amplifiers' pins (DTBO7:6914-6947): the shared interrupt line gpa1-4
- * (stock spk_amp_int) and the two reset lines gpb3-0 and gpb3-3 (stock
- * cs35l41_r_reset, cs35l41_l_reset), which the driver drives; and UAIF1's
- * pads when stopped (stock aud_i2s1_idle, DT:1810: input, pulled down).
- */
-&pinctrl_alive {
-	/* Stock spk_amp_int */
-	spk_amp_int: spk-amp-int-pins {
-		samsung,pins = "gpa1-4";
-		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
-	};
-};
-
+/* UAIF1's pads when stopped: stock aud_i2s1_idle (DT:1810), input, pulled down */
 &pinctrl_peric0 {
-	/* Stock cs35l41_r_reset */
-	cs35l41_r_reset: cs35l41-r-reset-pins {
-		samsung,pins = "gpb3-0";
-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
-		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
-		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
-	};
-
-	/* Stock cs35l41_l_reset */
-	cs35l41_l_reset: cs35l41-l-reset-pins {
-		samsung,pins = "gpb3-3";
-		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
-		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
-		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
-	};
-
-	/* Stock aud_i2s1_idle */
 	aud_i2s1_idle: aud-i2s1-idle-pins {
 		samsung,pins = "gpb1-0", "gpb1-1", "gpb1-2", "gpb1-3";
 		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
@@ -2366,74 +2312,4 @@
 	};
 };
 
-/*
- * The two CS35L41 amplifiers on hsi2c_21 (stock hsi2c@10970000, DTBO7:6968-
- * 7069), both on UAIF1's TDM bus: 0x40 "cs35l41_r" drives the bottom
- * loudspeaker (stock dsp-part-name "cs35l40-bot", right-channel-amp), 0x41
- * "cs35l41_l" the earpiece (stock "cs35l40-rcv"). Shared active-low
- * interrupt on gpa1-4 (stock interrupt-parent gpa1, pin 4), the amplifiers'
- * GPIO2 as open-drain INTB (stock cirrus,gpio-config2: src-select 2, output
- * enable). Resets gpb3-0 and gpb3-3, released high (stock reset-gpios flag
- * 0 and pin-val 1). VA = LDO3, VP = the battery.
- *
- * Boost (SPEC ADR-2, HW.md 7.3): stock sets only boost-peak-milliamp = 4100
- * and runs the reset loop values COEFF 0x2424 and SLOPE_LBST 0x7500, which
- * the mainline driver writes for 1000 nH and 0-19 uF. The peak current is
- * 2500 mA until speaker protection runs. Stock asp-sdout-hiz = 3 on both.
- * Bring-up runs with the driver's boost_en=0 parameter first; with
- * cirrus,dsp-no-hibernate the boost is not re-armed by a DSP wake-up.
- *
- * The bus runs at 400 kHz for bring-up (stock 1 MHz, clock-frequency =
- * <0xf4240>).
- */
-&hsi2c_21 {
-	clock-frequency = <400000>;
-	pinctrl-0 = <&hsi2c21_bus>, <&spk_amp_int>;
-	pinctrl-names = "default";
-
-	cs35l41_r: amplifier@40 {
-		compatible = "cirrus,cs35l41";
-		reg = <0x40>;
-		interrupts-extended = <&gpa1 4 IRQ_TYPE_LEVEL_LOW>;
-		pinctrl-0 = <&cs35l41_r_reset>;
-		pinctrl-names = "default";
-		reset-gpios = <&gpb3 0 GPIO_ACTIVE_HIGH>;
-		VA-supply = <&ldo3m_reg>;
-		VP-supply = <&vbat_reg>;
-		cirrus,boost-type = <0>;
-		cirrus,boost-peak-milliamp = <2500>;
-		cirrus,boost-ind-nanohenry = <1000>;
-		cirrus,boost-cap-microfarad = <10>;
-		cirrus,asp-sdout-hiz = <3>;
-		cirrus,gpio2-src-select = <2>;
-		cirrus,gpio2-output-enable;
-		cirrus,dsp-no-hibernate;
-		sound-name-prefix = "Right";
-		#sound-dai-cells = <1>;
-		status = "disabled";
-	};
-
-	cs35l41_l: amplifier@41 {
-		compatible = "cirrus,cs35l41";
-		reg = <0x41>;
-		interrupts-extended = <&gpa1 4 IRQ_TYPE_LEVEL_LOW>;
-		pinctrl-0 = <&cs35l41_l_reset>;
-		pinctrl-names = "default";
-		reset-gpios = <&gpb3 3 GPIO_ACTIVE_HIGH>;
-		VA-supply = <&ldo3m_reg>;
-		VP-supply = <&vbat_reg>;
-		cirrus,boost-type = <0>;
-		cirrus,boost-peak-milliamp = <2500>;
-		cirrus,boost-ind-nanohenry = <1000>;
-		cirrus,boost-cap-microfarad = <10>;
-		cirrus,asp-sdout-hiz = <3>;
-		cirrus,gpio2-src-select = <2>;
-		cirrus,gpio2-output-enable;
-		cirrus,dsp-no-hibernate;
-		sound-name-prefix = "Left";
-		#sound-dai-cells = <1>;
-		status = "disabled";
-	};
-};
-
-/* ---- END audio: ABOX, CS35L41 amplifiers, Serial LIF (WS-0) ---- */
+/* ---- END audio/ws0-contracts ---- */

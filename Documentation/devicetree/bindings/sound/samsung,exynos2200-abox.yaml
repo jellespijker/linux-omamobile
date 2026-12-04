@@ -23,6 +23,11 @@ description: |
   0x100, WDMA n at 0x3000 + n * 0x100, UAIF n at 0x0c00 + n * 0x20). Children
   do not map their own registers: they use the parent's.
 
+  A sound card links the UAIF ports to their codecs with audio-graph-card2,
+  which takes a link's CPU DAI node as the link's platform as well. Each UAIF
+  therefore names the DMA engine of its fixed route (samsung,abox-dma), and
+  the PCM of that engine is registered on the UAIF's device.
+
 properties:
   compatible:
     const: samsung,exynos2200-abox
@@ -102,7 +107,6 @@ patternProperties:
     required:
       - compatible
       - reg
-      - "#sound-dai-cells"
 
   "^dai@[0-9a-f]+$":
     type: object
@@ -129,6 +133,16 @@ patternProperties:
           - const: bclk_gate
           - const: mux
 
+      samsung,abox-dma:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          The RDMA (playback) or WDMA (capture) engine of the port's fixed
+          route.
+
+      port:
+        $ref: audio-graph-port.yaml#
+        unevaluatedProperties: false
+
       pinctrl-0: true
       pinctrl-1: true
 
@@ -149,6 +163,7 @@ patternProperties:
       - reg
       - clocks
       - clock-names
+      - samsung,abox-dma
       - "#sound-dai-cells"
 
 required:
@@ -187,7 +202,7 @@ examples:
         ranges;
         dma-ranges;
 
-        dma@18c51000 {
+        abox_rdma0: dma@18c51000 {
             compatible = "samsung,exynos2200-abox-rdma";
             reg = <0x18c51000 0x100>;
             #sound-dai-cells = <0>;
@@ -200,6 +215,7 @@ examples:
                      <&cmu_aud CLK_GOUT_AUD_ABOX_BCLK_UAIF1>,
                      <&cmu_aud CLK_MOUT_AUD_UAIF1>;
             clock-names = "bclk", "bclk_gate", "mux";
+            samsung,abox-dma = <&abox_rdma0>;
             pinctrl-0 = <&aud_i2s1_bus>;
             pinctrl-1 = <&aud_i2s1_idle>;
             pinctrl-names = "active", "idle";

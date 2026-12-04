@@ -4,24 +4,16 @@
  *
  * exynos2200-r0s-gpu.dts plus the audio block: the AUD and VTS power
  * domains, CMU_AUD, ABOX with the DMA engines and serial ports the card
- * uses, the Serial LIF, and the two CS35L41 amplifiers on hsi2c_21. They
- * are in the plain board file, disabled; nothing is described here that is
- * not there. Two nodes stay disabled until the stream that drives them
- * enables them: the audio SysMMU (sysmmu_d_aud) and the ABOX GIC
- * (abox_gic). There is no sound card yet.
+ * uses, the Serial LIF, and the two CS35L41 amplifiers on hsi2c_21
+ * (exynos2200-r0s-amps.dtsi). They are in the plain board file, disabled;
+ * nothing is described here that is not there. Three nodes stay disabled
+ * until the stream that drives them enables them: the audio SysMMU
+ * (sysmmu_d_aud), the ABOX GIC (abox_gic) and the sound card (sound, A3).
  */
 
 #include "exynos2200-r0s-gpu.dts"
 
-&ldo3m_reg {
-	status = "okay";
-};
-
 &ldo26m_reg {
-	status = "okay";
-};
-
-&vbat_reg {
 	status = "okay";
 };
 
