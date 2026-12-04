@@ -59,12 +59,11 @@ static const int amdgpu_platform_window_index[AMDGPU_BUS_WIN_COUNT] = {
 static const struct amdgpu_platform_desc amdgpu_xclipse920_desc = {
 	.name = "xclipse920",
 	/*
-	 * TODO(WS-C): CHIP_XCLIPSE920 (plus whatever flag bits WS-C decides;
-	 * sgpu's DT "flags" = 0x1e carries no AMD_IS_APU) once
-	 * amd_asic_type.h and the asic table know the chip. Until then probe
-	 * stops after power-on.
+	 * No flag bits: sgpu's DT "flags" = 0x1e carries no AMD_IS_APU, and
+	 * user space must not see FUSION (UAPI.md S3.1). The chip code is in
+	 * xclipse.c and behind amdgpu_is_xclipse().
 	 */
-	.asic_flags = AMDGPU_PLATFORM_ASIC_UNSUPPORTED,
+	.asic_flags = CHIP_XCLIPSE920,
 	.vendor = PCI_VENDOR_ID_SAMSUNG,
 	.device = 0x73a0,
 	.subsystem_vendor = PCI_VENDOR_ID_SAMSUNG,
@@ -167,7 +166,7 @@ static int amdgpu_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	if (desc->asic_flags == AMDGPU_PLATFORM_ASIC_UNSUPPORTED) {
-		/* TODO(WS-C): remove once desc->asic_flags names the chip */
+		/* a platform GPU amdgpu has no chip support for stops here */
 		dev_err(dev, "%s: amdgpu has no chip support for it yet, stopping after power-on\n",
 			desc->name);
 		return -ENODEV;
