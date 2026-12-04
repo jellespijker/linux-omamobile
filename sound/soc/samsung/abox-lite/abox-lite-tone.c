@@ -769,8 +769,9 @@ static int tone_alloc_iova(struct tone *t)
 static int tone_run(struct tone *t)
 {
 	struct abox_lite_uaif_cfg cfg = {
+		/* UAIF1 drives BCLK and LRCLK (its own view: BP_FP) */
 		.daifmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF |
-			  SND_SOC_DAIFMT_CBC_CFC,
+			  SND_SOC_DAIFMT_BP_FP,
 		.rate = TONE_RATE,
 		.slots = TONE_SLOTS,
 		.slot_width = TONE_SLOT_WIDTH,
