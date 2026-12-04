@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/samsung/samsung,exynos2200-cpupm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 2200 CPU power-down handshake
+
+maintainers:
+  - Jelle Spijker <spijker.jelle@gmail.com>
+
+description:
+  The EL3 firmware of the Exynos 2200 takes the PSCI CPU_SUSPEND power-down
+  state only after the kernel has written a magic word to a location in the
+  firmware's reserved memory and, around every entry, a power-mode hint to
+  the PMU's CPU_INFORM registers, clearing the core's pending bits in the
+  PMU interrupt generator.
+
+properties:
+  compatible:
+    const: samsung,exynos2200-cpupm
+
+  reg:
+    maxItems: 1
+    description: PMU interrupt generator (PMU_INTR_GEN)
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The PMU, whose CPU_INFORM registers take the hint
+
+  samsung,cpu-state-spare-addr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Physical address of the firmware's CPU_STATE_SPARE word, inside a
+      no-map reserved-memory region
+
+required:
+  - compatible
+  - reg
+  - samsung,pmu-syscon
+  - samsung,cpu-state-spare-addr
+
+additionalProperties: false
+
+examples:
+  - |
+    cpupm@15870000 {
+        compatible = "samsung,exynos2200-cpupm";
+        reg = <0x15870000 0x2000>;
+        samsung,pmu-syscon = <&pmu_system_controller>;
+        samsung,cpu-state-spare-addr = <0xbffff054>;
+    };
