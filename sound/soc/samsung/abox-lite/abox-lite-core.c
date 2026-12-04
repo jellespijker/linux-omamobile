@@ -146,6 +146,26 @@ int abox_lite_read(struct abox_lite *abox, unsigned int reg, u32 *val,
 }
 EXPORT_SYMBOL_NS_GPL(abox_lite_read, ABOX_LITE_NS);
 
+/*
+ * Diagnostic read of any register of the sfr window, bypassing the
+ * register map's read list. Only for registers abox_soc_4.h defines, and
+ * only while the window is powered: the vendor reads the whole window at
+ * these points itself (abox_dbg.c: abox_dbg_dump_simple(), memcpy_fromio
+ * of sfr_base, called on an RDMA disable timeout, abox_rdma.c:1410, and a
+ * SYSPOWER timeout, abox.c:1096).
+ */
+int abox_lite_diag_read(struct abox_lite *abox, unsigned int reg, u32 *val)
+{
+	*val = 0;
+	if (!READ_ONCE(abox->powered))
+		return -EPERM;
+	if (reg & 3 || reg >= abox->sfr_size)
+		return -EINVAL;
+	*val = readl(abox->sfr + reg);
+	return 0;
+}
+EXPORT_SYMBOL_NS_GPL(abox_lite_diag_read, ABOX_LITE_NS);
+
 int abox_lite_write_atomic(struct abox_lite *abox, unsigned int reg, u32 val)
 {
 	return regmap_write(abox->regmap, reg, val);
@@ -221,6 +241,7 @@ static bool abox_lite_is_dma_reg(unsigned int reg, unsigned int base)
 	off = (reg - base) % ABOX_LITE_DMA_BLOCK_SIZE;
 	switch (off) {
 	case ABOX_LITE_DMA_CTRL:
+	case ABOX_LITE_DMA_BUF_CTRL:
 	case ABOX_LITE_DMA_BUF_STR:
 	case ABOX_LITE_DMA_BUF_END:
 	case ABOX_LITE_DMA_BUF_OFFSET:
@@ -268,6 +289,7 @@ static bool abox_lite_writeable(struct device *dev, unsigned int reg)
 	case ABOX_LITE_DYN_CLOCK_OFF2:
 	case ABOX_LITE_QCHANNEL_DISABLE:
 	case ABOX_LITE_SPUS_LATENCY_CTRL0:
+	case ABOX_LITE_SPUS_CTRL_FLUSH:
 	case ABOX_LITE_SIDETONE_CTRL:
 		return true;
 	}
@@ -471,7 +493,8 @@ static int abox_lite_syspower(struct abox_lite *abox, bool on)
 		}
 		udelay(10);
 	}
-	dev_dbg(abox->dev, "SYSPOWER_STATUS %#x\n", val);
+	dev_info(abox->dev, "SYSPOWER_STATUS %#x: %s\n", val,
+		 on ? "granted" : "released");
 	return 0;
 }
 
@@ -1016,6 +1039,7 @@ static int abox_lite_probe(struct platform_device *pdev)
 	sfr = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(sfr))
 		return PTR_ERR(sfr);
+	abox->sfr = sfr;
 	abox->sfr_phys = res->start;
 	abox->sfr_size = resource_size(res);
 

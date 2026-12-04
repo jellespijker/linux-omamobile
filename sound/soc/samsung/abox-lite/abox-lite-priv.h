@@ -29,6 +29,7 @@ struct abox_lite_uaif;
 struct abox_lite {
 	struct device *dev;
 	struct regmap *regmap;
+	void __iomem *sfr;
 	phys_addr_t sfr_phys;
 	resource_size_t sfr_size;
 	void __iomem *sysreg;
@@ -120,6 +121,8 @@ int abox_lite_update(struct abox_lite *abox, unsigned int reg, u32 mask,
 		     u32 val, const char *name);
 int abox_lite_read(struct abox_lite *abox, unsigned int reg, u32 *val,
 		   const char *name);
+/* Read any sfr register while powered, for the A2 diagnostic dump */
+int abox_lite_diag_read(struct abox_lite *abox, unsigned int reg, u32 *val);
 /* Not traced and never sleeping: trigger, pointer and timer paths */
 int abox_lite_write_atomic(struct abox_lite *abox, unsigned int reg, u32 val);
 int abox_lite_read_atomic(struct abox_lite *abox, unsigned int reg, u32 *val);
