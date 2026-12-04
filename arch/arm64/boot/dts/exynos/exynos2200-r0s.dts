@@ -1981,3 +1981,464 @@
 };
 
 /* ---- END feat/sensors: rear ambient light sensor ---- */
+
+/* ---- BEGIN audio/ws0-contracts: ABOX, Serial LIF, power, clocks (disabled) ---- */
+
+/*
+ * ---------------------------------------------------------------------------
+ * Audio: the loudspeaker, the earpiece and the three microphones (contract S1
+ * of device/r0s/audio/SPEC.md in the omamobile repository; HW.md next to it
+ * has the stock values in full). Every node below is disabled here and
+ * enabled in exynos2200-r0s-audio.dts. "DT:n" is a line of the stock SoC
+ * tree (base0.dts), "DTBO7:n" one of the board overlay (dtbo7.dts), "V" the
+ * vendor kernel for s5e9925 (cal-if = drivers/soc/samsung/cal-if/s5e9925,
+ * abox = sound/soc/samsung/abox).
+ *
+ * The ABOX DSP cores and their firmware are not described: the AP programs
+ * the DMA engines, the router and the serial ports itself (SPEC ADR-1).
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * The microphones' bias, stock l26_reg: S2MPS25 LDO26 (DTBO7:2947), the stock
+ * card's MICBIAS1-3. Stock allows 1.6-1.9 V. The driver does not set a
+ * voltage, so a rail found at another voltage does not register. (LDO3, the
+ * amplifiers' VA, and their VP are in exynos2200-r0s-amps.dtsi.)
+ */
+&acpm_ipc {
+	pmic-1 {
+		regulators {
+			/* Stock l26_reg */
+			ldo26m_reg: ldo26 {
+				regulator-name = "vdd_ldo26";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				status = "disabled";
+			};
+		};
+	};
+};
+
+/*
+ * The AUD and VTS blocks' helpers for their power domains (V
+ * cal-if/pmucal/flexpmu_cal_local_s5e9925.h: aud_on/off/cmu_init/save,
+ * vts_on/off/cmu_init), as the HSI1 and G3D ones:
+ *
+ *  - D_TZPC_AUD at 0x18d10000: stock pd_aud need_smc = <0x18d10204> (DT:12073),
+ *    its address plus 0x204 as for HSI1 and G3D; CMU_AUD has its bus clock
+ *    gate (cmucal-sfr.c: CLK_BLK_AUD_UID_D_TZPC_AUD_IPCLKPORT_PCLK, 0x2098);
+ *  - stock pd_vts need_smc = <0x15322000> (DT:12281) does not follow that
+ *    pattern, and what lives there is not known: the node holds the value
+ *    as it is, and the VTS domain passes it with no offset;
+ *  - SYSREG_AUD at 0x18c10000 (stock abox "sysreg", DT:5316) and SYSREG_VTS
+ *    at 0x15310000 (stock vts "sfr", DT:6124): aud_cmu_init writes 0x104
+ *    and 0x108 of the first, vts_cmu_init the same of the second.
+ */
+/ {
+	soc@0 {
+		dtzpc_aud: dtzpc@18d10000 {
+			compatible = "samsung,exynos2200-dtzpc";
+			reg = <0x18d10000 0x1000>;
+			status = "disabled";
+		};
+
+		dtzpc_vts: dtzpc@15322000 {
+			compatible = "samsung,exynos2200-dtzpc";
+			reg = <0x15322000 0x1000>;
+			status = "disabled";
+		};
+
+		syscon_aud: syscon@18c10000 {
+			compatible = "samsung,exynos2200-aud-sysreg", "syscon";
+			reg = <0x18c10000 0x10000>;
+			status = "disabled";
+		};
+
+		syscon_vts: syscon@15310000 {
+			compatible = "samsung,exynos2200-vts-sysreg", "syscon";
+			reg = <0x15310000 0x10000>;
+			status = "disabled";
+		};
+
+		/*
+		 * CMU_AUD, stock pd_aud cmu_id = <0x18c00000> (DT:12074), 0x8000
+		 * long (cmucal-sfr.c: SFR_BLOCK CMU_AUD). Its inputs are
+		 * CMU_TOP's CLKCMU_AUD_AUDIF0/AUDIF1/CPU output muxes and
+		 * CLKCMU_AUD_NOC divider, and CMU_VTS's CLKVTS_AUD_DMIC0/1 gates
+		 * (cmucal-node.c: cmucal_mux_clkcmu_aud_*_user_parents,
+		 * cmucal_mux_clkvts_aud_dmic*_user_parents). The AUD power
+		 * domain also writes its registers around a switch (aud_off,
+		 * aud_cmu_init), hence the syscon.
+		 */
+		cmu_aud: clock-controller@18c00000 {
+			compatible = "samsung,exynos2200-cmu-aud", "syscon";
+			reg = <0x18c00000 0x8000>;
+			#clock-cells = <1>;
+
+			clocks = <&xtcxo>,
+				 <&cmu_top CLK_MOUT_CMU_AUD_AUDIF0>,
+				 <&cmu_top CLK_MOUT_CMU_AUD_AUDIF1>,
+				 <&cmu_top CLK_MOUT_CMU_AUD_CPU>,
+				 <&cmu_top CLK_DOUT_CMU_AUD_NOC>,
+				 <&cmu_vts CLK_GOUT_VTS_AUD_DMIC0>,
+				 <&cmu_vts CLK_GOUT_VTS_AUD_DMIC1>;
+			clock-names = "oscclk", "audif0", "audif1", "cpu", "noc",
+				      "dmic0", "dmic1";
+			power-domains = <&pd_aud>;
+			status = "disabled";
+		};
+
+		/*
+		 * The audio block's SysMMU, stock sysmmu_d_aud (DT:306-320:
+		 * samsung,sysmmu-v8, reg 0x18d50000/0x9000, SPI 0x4d and the
+		 * secure SPI 0x4e, power-domains = <&pd_aud>). Its bus clocks
+		 * are CMU_AUD's SMMU_AUD CLK_S1 and AD_APB_SMMU_AUD PCLKM gates.
+		 * No driver binds it yet and the ABOX node does not reference
+		 * it: DMA runs untranslated (SPEC S9 phase 1). It stays
+		 * disabled until the stream that drives it enables it.
+		 */
+		sysmmu_d_aud: iommu@18d50000 {
+			compatible = "samsung,exynos2200-sysmmu";
+			reg = <0x18d50000 0x9000>;
+			interrupts = <GIC_SPI 77 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&cmu_aud CLK_GOUT_AUD_SMMU_AUD_CLK_S1>,
+				 <&cmu_aud CLK_GOUT_AUD_AD_APB_SMMU_PCLKM>;
+			clock-names = "aclk", "pclk";
+			power-domains = <&pd_aud>;
+			#iommu-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * The ABOX's own GIC-400, stock abox-gic@18cf0000 (DT:5306-5312:
+		 * gicd 0x18cf1000/0x1000, gicc 0x18cf2000/0x1004, SPI 0x4a). Secure
+		 * on this SoC (V abox/abox_util.c: is_secure_gic()). Not an
+		 * interrupt controller here: nothing may wait on it until the
+		 * stream that drives it exists (SPEC S7, A5). It stays disabled
+		 * in the audio variant too.
+		 */
+		abox_gic: interrupt-controller@18cf1000 {
+			compatible = "samsung,exynos2200-abox-gic";
+			reg = <0x18cf1000 0x1000>, <0x18cf2000 0x1004>;
+			reg-names = "gicd", "gicc";
+			interrupts = <GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH 0>;
+			status = "disabled";
+		};
+
+		/*
+		 * ABOX, stock abox@18c50000 (DT:5314-5343). Of its six reg
+		 * entries only "sfr", "sysreg" and "timer" are the AP's; "sram",
+		 * "mailbox_apm" and "cmu_top" are mapped for the DSP only
+		 * (V abox/abox.c:4046-4054). Clocks: stock "audif" is CMU_TOP's
+		 * DIV_CLKCMU_AUD_AUDIF0 (V include/dt-bindings/clock/s5e9925.h:
+		 * 0x8a0), reached here through CMU_AUD's AUDIF0 USER mux; "bus"
+		 * 0xe2 = DOUT_DIV_CLK_AUD_NOC, "cnt" 0xe3 = DOUT_DIV_CLK_AUD_CNT
+		 * (s5e9925.h:63-64). "pll", "pll1", "sclk", "cp_pcmc" and
+		 * "aud_pcmc" serve the DSP and the modem PCM only. The PMU holds
+		 * the ABOX option (silent reset, 0x188c) and pad retention
+		 * (0x18a0 bit 11) bits (V abox/abox.c:68-71). No iommus and no
+		 * memory-region: the AP's buffers are in the 32-bit window of
+		 * soc@0, which the empty dma-ranges passes on to the children.
+		 *
+		 * Children (stock abox-rdma@18c51000 DT:5394, abox-wdma@18c53000
+		 * DT:5540, abox-uaif@18c50c20 DT:5897, abox-uaif@18c50cc0
+		 * DT:5966): their reg is their block's place in "sfr" (V
+		 * abox/abox_soc_4.h, ABOX 4.0.1: RDMA 0x1000 + 0x100 n, WDMA
+		 * 0x3000 + 0x100 n, UAIF 0x0c00 + 0x20 n). UAIF clocks: stock
+		 * bclk/bclk_gate/mux = 0xdf/0xcc/0xd6 (UAIF1) and 0xe6/0xd1/0xd4
+		 * (UAIF6), DIV_CLK_AUD_UAIFn, the BCLKn gate and MUX_CLK_AUD_UAIFn.
+		 * A UAIF names the DMA engine of its fixed route (SPEC ADR-4):
+		 * audio-graph-card2 takes a link's CPU DAI node as its platform,
+		 * so the PCM of that DMA is registered on the UAIF's device.
+		 */
+		abox: abox@18c50000 {
+			compatible = "samsung,exynos2200-abox";
+			reg = <0x18c50000 0x40000>,
+			      <0x18c10000 0x10000>,
+			      <0x18ce0000 0x10000>;
+			reg-names = "sfr", "sysreg", "timer";
+			clocks = <&cmu_aud CLK_MOUT_AUD_AUDIF0_USER>,
+				 <&cmu_aud CLK_DOUT_AUD_NOC>,
+				 <&cmu_aud CLK_DOUT_AUD_CNT>;
+			clock-names = "audif", "bus", "cnt";
+			power-domains = <&pd_aud>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+			samsung,abox-gic = <&abox_gic>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+			dma-ranges;
+			status = "disabled";
+
+			abox_rdma0: dma@18c51000 {
+				compatible = "samsung,exynos2200-abox-rdma";
+				reg = <0x18c51000 0x100>;
+				#sound-dai-cells = <0>;
+				status = "disabled";
+			};
+
+			abox_wdma0: dma@18c53000 {
+				compatible = "samsung,exynos2200-abox-wdma";
+				reg = <0x18c53000 0x80>;
+				#sound-dai-cells = <0>;
+				status = "disabled";
+			};
+
+			/* To the amplifiers on gpb1 (stock aud_i2s1_bus/idle) */
+			abox_uaif1: dai@18c50c20 {
+				compatible = "samsung,exynos2200-abox-uaif";
+				reg = <0x18c50c20 0x20>;
+				clocks = <&cmu_aud CLK_DOUT_AUD_UAIF1>,
+					 <&cmu_aud CLK_GOUT_AUD_ABOX_BCLK_UAIF1>,
+					 <&cmu_aud CLK_MOUT_AUD_UAIF1>;
+				clock-names = "bclk", "bclk_gate", "mux";
+				samsung,abox-dma = <&abox_rdma0>;
+				pinctrl-0 = <&aud_i2s1_bus>;
+				pinctrl-1 = <&aud_i2s1_idle>;
+				pinctrl-names = "active", "idle";
+				#sound-dai-cells = <0>;
+				status = "disabled";
+			};
+
+			/* From the Serial LIF, inside the SoC: no pads */
+			abox_uaif6: dai@18c50cc0 {
+				compatible = "samsung,exynos2200-abox-uaif";
+				reg = <0x18c50cc0 0x20>;
+				clocks = <&cmu_aud CLK_DOUT_AUD_UAIF6>,
+					 <&cmu_aud CLK_GOUT_AUD_ABOX_BCLK_UAIF6>,
+					 <&cmu_aud CLK_MOUT_AUD_UAIF6>;
+				clock-names = "bclk", "bclk_gate", "mux";
+				samsung,abox-dma = <&abox_wdma0>;
+				#sound-dai-cells = <0>;
+				status = "disabled";
+			};
+		};
+
+		/*
+		 * The Serial LIF, stock vts_s_lif@0x18f50000 (DT:6171-6183): in
+		 * pd_aud, its decimators DMIC_AUD0..2 at 0x18f60000/0x18f70000/
+		 * 0x18f80000. Its clocks resolve (V s5e9925.h) to 0x8fc
+		 * UMUX_CLKCMU_VTS_DMIC_USER, 0xc8/0xc9 UMUX_CLKVTS_AUD_DMIC0/1,
+		 * 0x8fd MOUT_CLK_VTS_DMIC_PAD, 0x904/0x905 DOUT_DIV_CLKVTS_AUD_DMIC0/1,
+		 * 0xdc MOUT_CLK_AUD_SERIAL_LIF and 0xe7 DOUT_DIV_CLK_AUD_SERIAL_LIF.
+		 * Stock powers the VTS domain for it through the VTS device
+		 * (V sound/soc/samsung/slif/slif_soc.c:1385-1456); here it is a
+		 * second power domain of its own. The pads are those of the stock
+		 * vts node's dmicN_default states (DT:6129-6131), selected by the
+		 * driver: no default state, so nothing touches them at probe.
+		 */
+		slif: codec@18f50000 {
+			compatible = "samsung,exynos2200-slif";
+			reg = <0x18f50000 0x400>,
+			      <0x18f60000 0x20>,
+			      <0x18f70000 0x20>,
+			      <0x18f80000 0x20>;
+			reg-names = "sfr", "dmic_aud0", "dmic_aud1", "dmic_aud2";
+			clocks = <&cmu_vts CLK_MOUT_CLKCMU_VTS_DMIC_USER>,
+				 <&cmu_aud CLK_MOUT_AUD_DMIC0_USER>,
+				 <&cmu_aud CLK_MOUT_AUD_DMIC1_USER>,
+				 <&cmu_vts CLK_MOUT_CLKVTS_DMIC_PAD>,
+				 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC0>,
+				 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC1>,
+				 <&cmu_aud CLK_MOUT_AUD_SERIAL_LIF>,
+				 <&cmu_aud CLK_DOUT_AUD_SERIAL_LIF>;
+			clock-names = "clk_slif_src", "mux_dmic_aud0",
+				      "mux_dmic_aud1", "mux_dmic_aud", "dmic_aud",
+				      "dmic_aud_div2", "mux_serial_lif",
+				      "serial_lif";
+			power-domains = <&pd_aud>, <&pd_vts>;
+			power-domain-names = "aud", "vts";
+			micbias-supply = <&ldo26m_reg>;
+			pinctrl-0 = <&dmic_bus_clk0>, <&dmic_pdm0_bus>,
+				    <&dmic_bus_clk1>, <&dmic_pdm1_bus>,
+				    <&dmic_bus_clk2>, <&dmic_pdm2_bus>;
+			pinctrl-names = "active";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+	};
+};
+
+/*
+ * The VTS block's clock controller, written by the VTS power domain around
+ * a switch (vts_off, vts_cmu_init), hence the syscon.
+ */
+&cmu_vts {
+	compatible = "samsung,exynos2200-cmu-vts", "syscon";
+};
+
+/*
+ * The AUD and VTS power domains, stock pd_aud@15861880 (DT:12069-12079:
+ * AUD_CONFIGURATION/AUD_STATUS at PMU 0x1880/0x1884, cal_id 0xb1380000) and
+ * pd_vts@15863080 (DT:12277-12287: 0x3080/0x3084, cal_id 0xb1380017). No
+ * parent and no order between them in stock (V exynos-pd.c:496-515);
+ * capture needs both, playback only pd_aud. The AUD S2MPU's fault interrupt
+ * is SPI 0x4f, instance 29 "AUD" of the stock s2mpu node (DT:9547-9558).
+ * Nothing is written until a device in a domain is bound to its driver.
+ */
+&pmu_system_controller {
+	pd_aud: power-domain@1880 {
+		compatible = "samsung,exynos2200-aud-pd";
+		reg = <0x1880 0x20>;
+		#power-domain-cells = <0>;
+		label = "aud";
+		samsung,dtzpc = <&dtzpc_aud>;
+		samsung,cmu-syscon = <&cmu_aud>;
+		samsung,sysreg = <&syscon_aud>;
+		interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-names = "s2mpu-aud";
+		samsung,s2mpu-instances = <29>;
+		status = "disabled";
+	};
+
+	pd_vts: power-domain@3080 {
+		compatible = "samsung,exynos2200-vts-pd";
+		reg = <0x3080 0x20>;
+		#power-domain-cells = <0>;
+		label = "vts";
+		samsung,dtzpc = <&dtzpc_vts>;
+		samsung,cmu-syscon = <&cmu_vts>;
+		samsung,sysreg = <&syscon_vts>;
+		status = "disabled";
+	};
+};
+
+/* UAIF1's pads when stopped: stock aud_i2s1_idle (DT:1810), input, pulled down */
+&pinctrl_peric0 {
+	aud_i2s1_idle: aud-i2s1-idle-pins {
+		samsung,pins = "gpb1-0", "gpb1-1", "gpb1-2", "gpb1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+};
+
+/* ---- END audio/ws0-contracts ---- */
+
+/* ---- BEGIN audio/wsk-amps: CS35L41 speaker amplifiers (disabled) ---- */
+#include "exynos2200-r0s-amps.dtsi"
+/* ---- END audio/wsk-amps ---- */
+
+/* ---- BEGIN audio/ws0-contracts: sound card (disabled until A3) ---- */
+
+/*
+ * The card (SPEC S6), after the amplifiers so it can give them ports.
+ * audio-graph-card2: the one generic card that puts both amplifiers on one
+ * link (simple-audio-card takes one codec per link, simple-card.c
+ * simple_count_noml()), with per-codec TDM masks on their endpoints. It
+ * uses a link's CPU DAI node as the platform: the UAIF registers the PCM of
+ * its samsung,abox-dma engine.
+ *
+ * Speaker link: UAIF1 is clock and frame master, dsp_a, 4 x 32-bit slots at
+ * 48 kHz (stock mixer_paths.xml "UAIF1" 48 kHz/32-bit/4 ch; DTBO7 uaif1 link
+ * with no bitclock-master): BCLK 6.144 MHz, which mclk-fs = 128 also asks of
+ * the amplifiers as their SCLK (stock rainbow_prince.c sets SCLK = BCLK);
+ * the UAIF ignores that sysclk call. Stock slots (mixer_paths.xml 340-343):
+ * left amplifier ASPRX1 = slot 0, right amplifier ASPRX1 = slot 1. The
+ * amplifiers take at most 2 channels.
+ *
+ * Microphone link: the Serial LIF is clock and frame master, dsp_a with an
+ * inverted bit clock, 4 x 16-bit slots (DTBO7 uaif6 link, mixer_paths.xml
+ * "UAIF6").
+ */
+/ {
+	sound: sound {
+		compatible = "audio-graph-card2";
+		label = "Galaxy S22";
+		links = <&uaif1_port>, <&uaif6_port>;
+		widgets = "Speaker", "Speaker",
+			  "Speaker", "Earpiece";
+		routing = "Speaker", "Right SPK",
+			  "Earpiece", "Left SPK";
+		status = "disabled";
+
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* The two amplifiers as one codec side of the speaker link */
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					mamp0_ep: endpoint { remote-endpoint = <&uaif1_ep>; };
+				};
+
+				port@1 {
+					reg = <1>;
+					mamp1_ep: endpoint { remote-endpoint = <&amp_r_ep>; };
+				};
+
+				port@2 {
+					reg = <2>;
+					mamp2_ep: endpoint { remote-endpoint = <&amp_l_ep>; };
+				};
+			};
+		};
+	};
+};
+
+&abox_uaif1 {
+	uaif1_port: port {
+		mclk-fs = <128>;
+
+		uaif1_ep: endpoint {
+			remote-endpoint = <&mamp0_ep>;
+			dai-format = "dsp_a";
+			bitclock-master;
+			frame-master;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+		};
+	};
+};
+
+&cs35l41_r {
+	port {
+		amp_r_ep: endpoint {
+			remote-endpoint = <&mamp1_ep>;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <0 1 0 0>;
+		};
+	};
+};
+
+&cs35l41_l {
+	port {
+		amp_l_ep: endpoint {
+			remote-endpoint = <&mamp2_ep>;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <1 0 0 0>;
+		};
+	};
+};
+
+&abox_uaif6 {
+	uaif6_port: port {
+		uaif6_ep: endpoint {
+			remote-endpoint = <&slif_ep>;
+			dai-format = "dsp_a";
+			bitclock-inversion;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <16>;
+		};
+	};
+};
+
+&slif {
+	port {
+		slif_ep: endpoint {
+			remote-endpoint = <&uaif6_ep>;
+			bitclock-master;
+			frame-master;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <16>;
+		};
+	};
+};
+
+/* ---- END audio/ws0-contracts: sound card ---- */

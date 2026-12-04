@@ -39,7 +39,12 @@ description: |+
 
 properties:
   compatible:
-    const: samsung,exynos-sysmmu
+    oneOf:
+      - const: samsung,exynos-sysmmu
+      - description:
+          The SysMMU v8 of the Exynos2200 audio block. No driver yet; the
+          generic compatible is added once one is known to drive it.
+        const: samsung,exynos2200-sysmmu
 
   reg:
     maxItems: 1
