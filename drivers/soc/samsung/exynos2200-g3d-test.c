@@ -53,9 +53,10 @@
  *    SMC_SAFE_WAIT_US (1000 us).
  *  - gc_ready: the caller says the core was made reachable otherwise (the
  *    firmware SMC of WS-F's test, run before this module).
- *  - dump: read-only registers outside the core: BG3D_PWRCTL CTL1, CTL2,
- *    STATUS and LOCK (GPU_RESET bit 0), the sysreg's first words, and the
- *    clock muxes of CMU_G3DCORE (cmucal-sfr.c).
+ *  - dump: read-only registers outside the core, in two levels (see
+ *    g3d_test_dump()).
+ *  - trace_delay_ms: every access is announced and delayed before it is
+ *    made.
  */
 
 #include <linux/arm-smccc.h>
@@ -128,9 +129,13 @@ static bool gc_ready;
 module_param(gc_ready, bool, 0444);
 MODULE_PARM_DESC(gc_ready, "The GC was made reachable before (firmware SMC): allow the GC read");
 
-static bool dump;
-module_param(dump, bool, 0444);
-MODULE_PARM_DESC(dump, "Log BG3D_PWRCTL, G3D sysreg and CMU_G3DCORE registers (read only)");
+static unsigned int dump;
+module_param(dump, uint, 0444);
+MODULE_PARM_DESC(dump, "Read-only dump: 1 = only what the vendor reads after power-on, 2 = also registers the vendor never reads before the firmware SMC");
+
+static unsigned int trace_delay_ms;
+module_param(trace_delay_ms, uint, 0444);
+MODULE_PARM_DESC(trace_delay_ms, "Log each register or SMC access before making it and wait this long (bring-up)");
 
 static bool keep_on;
 module_param(keep_on, bool, 0444);
@@ -165,31 +170,115 @@ static void __iomem *g3d_test_map(struct platform_device *pdev,
 	return NULL;
 }
 
+/*
+ * Every access of the test goes through these: with trace_delay_ms the line
+ * naming the access is printed, and given time to leave the phone, before it
+ * is made, so a hang is pinned on the last line.
+ */
+static void g3d_test_trace(struct g3d_test *t, const char *what,
+			   phys_addr_t pa, const char *name)
+{
+	if (!trace_delay_ms)
+		return;
+	dev_info(t->dev, "about to %s %pa: %s\n", what, &pa, name);
+	msleep(trace_delay_ms);
+}
+
+static u32 g3d_test_rd(struct g3d_test *t, void __iomem *base,
+		       phys_addr_t base_pa, u32 off, const char *name)
+{
+	phys_addr_t pa = base_pa + off;
+	u32 val;
+
+	g3d_test_trace(t, "read", pa, name);
+	val = readl(base + off);
+	if (trace_delay_ms)
+		dev_info(t->dev, "read %pa: %s = %#x\n", &pa, name, val);
+
+	return val;
+}
+
+static void g3d_test_wr(struct g3d_test *t, void __iomem *base,
+			phys_addr_t base_pa, u32 off, u32 val,
+			const char *name)
+{
+	phys_addr_t pa = base_pa + off;
+
+	g3d_test_trace(t, "write", pa, name);
+	writel(val, base + off);
+	if (trace_delay_ms)
+		dev_info(t->dev, "wrote %pa: %s = %#x\n", &pa, name, val);
+}
+
+#define G3D_RD_PWRCTL(t, off, name)					\
+	g3d_test_rd(t, (t)->pwrctl, G3D_TEST_PWRCTL_PA, off, name)
+#define G3D_RD_SYSREG(t, off, name)					\
+	g3d_test_rd(t, (t)->sysreg, G3D_TEST_SYSREG_PA, off, name)
+#define G3D_RD_CMU(t, off, name)					\
+	g3d_test_rd(t, (t)->cmu, G3D_TEST_CMU_G3DCORE_PA, off, name)
+
+/*
+ * dump=1: only registers the vendor kernel itself reads with the domain on
+ * and before the firmware SMC, all in its power-on sequence
+ * (g3dcore_on_evt1_1 of flexpmu_cal_local_s5e9925.h; the power domain makes
+ * the same reads): BG3D_PWRCTL_CTL2 (COND_WRITE condition) and
+ * BG3D_PWRCTL_STATUS (WAIT), and, read-modify-write, PLL_CON0_PLL_G3D and
+ * G3D_HCHGEN_CLKMUX_CORE of CMU_G3DCORE.
+ *
+ * dump=2 adds registers the vendor never reads before the SMC, each of
+ * which may hang: BG3D_PWRCTL CTL1 and LOCK (never read by sgpu, only
+ * defined in vangogh_lite_reg.h), the G3D sysreg (only written, by
+ * vangogh_lite_gc_set_sysregs()), and the other CMU_G3DCORE registers
+ * (written by the ACPM firmware or saved at power-off only).
+ */
 static void g3d_test_dump(struct g3d_test *t, const char *when)
 {
-	/* CMU_G3DCORE (cmucal-sfr.c): PLL_CON0/1_PLL_G3D, PLL_CON3_PLL_G3D,
-	 * PLL_CON0/1_MUX_CLKCMU_G3D_SWITCH_USER, CLK_CON_MUX_MUX_CLK_G3D_CORE,
-	 * _DDD, _DELAYCHAIN, _DELAYMUX, _STRMUX, _PLL, G3D_HCHGEN_CLKMUX_CORE,
-	 * and the GPU's APB clock gate CLK_BLK_G3DCORE_UID_GPU_IPCLKPORT_PCLK.
-	 */
-	static const u32 cmu_regs[] = {
-		0x100, 0x104, 0x10c, 0x600, 0x604, 0x860, 0x1000, 0x1004,
-		0x1008, 0x100c, 0x1010, 0x1014, 0x2028,
+	static const struct {
+		u32 off;
+		const char *name;
+	} cmu2[] = {
+		{ 0x104, "PLL_CON1_PLL_G3D" },
+		{ 0x10c, "PLL_CON3_PLL_G3D" },
+		{ 0x600, "PLL_CON0_MUX_CLKCMU_G3D_SWITCH_USER" },
+		{ 0x604, "PLL_CON1_MUX_CLKCMU_G3D_SWITCH_USER" },
+		{ 0x1000, "CLK_CON_MUX_MUX_CLK_G3D_CORE" },
+		{ 0x1004, "CLK_CON_MUX_MUX_CLK_G3D_DDD" },
+		{ 0x1008, "CLK_CON_MUX_MUX_CLK_G3D_DELAYCHAIN" },
+		{ 0x100c, "CLK_CON_MUX_MUX_CLK_G3D_DELAYMUX" },
+		{ 0x1010, "CLK_CON_MUX_MUX_CLK_G3D_STRMUX" },
+		{ 0x1014, "CLK_CON_MUX_MUX_CLK_G3D_PLL" },
+		{ 0x2028, "CLK_CON_GAT_CLK_BLK_G3DCORE_UID_GPU_IPCLKPORT_PCLK" },
 	};
 	unsigned int i;
-	u32 lock = readl(t->pwrctl + G3D_TEST_PWRCTL_LOCK);
+	u32 lock;
 
-	dev_info(t->dev, "%s: BG3D_PWRCTL CTL1 %#x CTL2 %#x STATUS %#x LOCK %#x (GPU_RESET %u)\n",
-		 when, readl(t->pwrctl + G3D_TEST_PWRCTL_CTL1),
-		 readl(t->pwrctl + G3D_TEST_PWRCTL_CTL2),
-		 readl(t->pwrctl + G3D_TEST_PWRCTL_STATUS), lock,
-		 lock & 1);
-	dev_info(t->dev, "%s: G3D sysreg 0x0 %#x 0x4 %#x 0x8 %#x 0xc %#x\n",
-		 when, readl(t->sysreg), readl(t->sysreg + 0x4),
-		 readl(t->sysreg + 0x8), readl(t->sysreg + 0xc));
-	for (i = 0; i < ARRAY_SIZE(cmu_regs); i++)
-		dev_info(t->dev, "%s: CMU_G3DCORE %#x = %#x\n", when,
-			 cmu_regs[i], readl(t->cmu + cmu_regs[i]));
+	if (!dump)
+		return;
+
+	dev_info(t->dev, "%s: dump level %u\n", when, dump);
+	dev_info(t->dev, "%s: BG3D_PWRCTL_CTL2 %#x\n", when,
+		 G3D_RD_PWRCTL(t, G3D_TEST_PWRCTL_CTL2, "BG3D_PWRCTL_CTL2"));
+	dev_info(t->dev, "%s: BG3D_PWRCTL_STATUS %#x\n", when,
+		 G3D_RD_PWRCTL(t, G3D_TEST_PWRCTL_STATUS, "BG3D_PWRCTL_STATUS"));
+	dev_info(t->dev, "%s: PLL_CON0_PLL_G3D %#x\n", when,
+		 G3D_RD_CMU(t, 0x100, "PLL_CON0_PLL_G3D"));
+	dev_info(t->dev, "%s: G3D_HCHGEN_CLKMUX_CORE %#x\n", when,
+		 G3D_RD_CMU(t, 0x860, "G3D_HCHGEN_CLKMUX_CORE"));
+
+	if (dump < 2)
+		return;
+
+	dev_info(t->dev, "%s: BG3D_PWRCTL_CTL1 %#x\n", when,
+		 G3D_RD_PWRCTL(t, G3D_TEST_PWRCTL_CTL1, "BG3D_PWRCTL_CTL1"));
+	lock = G3D_RD_PWRCTL(t, G3D_TEST_PWRCTL_LOCK, "BG3D_PWRCTL_LOCK");
+	dev_info(t->dev, "%s: BG3D_PWRCTL_LOCK %#x (GPU_RESET %u)\n", when,
+		 lock, lock & 1);
+	for (i = 0; i < 0x10; i += 4)
+		dev_info(t->dev, "%s: G3D sysreg %#x = %#x\n", when, i,
+			 G3D_RD_SYSREG(t, i, "G3D sysreg"));
+	for (i = 0; i < ARRAY_SIZE(cmu2); i++)
+		dev_info(t->dev, "%s: %s %#x\n", when, cmu2[i].name,
+			 G3D_RD_CMU(t, cmu2[i].off, cmu2[i].name));
 }
 
 /* RSMU_HARD_RESETB_GC through the secure monitor, as sgpu does */
@@ -203,6 +292,8 @@ static long g3d_test_rsmu(struct g3d_test *t, bool write, u32 val)
 	dev_info(t->dev, "SMC %#lx (SFR %s %#x%s)\n", id,
 		 write ? "write" : "read", G3D_TEST_RSMU_HARD_RESETB_PA,
 		 write ? (val ? " = 1" : " = 0") : "");
+	g3d_test_trace(t, write ? "SMC-write" : "SMC-read",
+		       G3D_TEST_RSMU_HARD_RESETB_PA, "RSMU_HARD_RESETB_GC");
 	arm_smccc_smc(G3D_TEST_SMC_CMD_REG, id, val, 0, 0, 0, 0, 0, &res);
 	dev_info(t->dev, "SMC returned %#lx, value %#lx\n", res.a0, res.a2);
 
@@ -218,12 +309,16 @@ static void g3d_test_prepare(struct g3d_test *t, const char *when)
 		g3d_test_dump(t, when);
 
 	if (mgcg) {
-		dev_info(dev, "%s: MGCG: sysreg + 0x8 was %#x, writing %#x\n",
-			 when, readl(t->sysreg + G3D_TEST_SYSREG_MGCG),
-			 G3D_TEST_SYSREG_MGCG_VAL);
-		writel(G3D_TEST_SYSREG_MGCG_VAL, t->sysreg + G3D_TEST_SYSREG_MGCG);
-		dev_info(dev, "%s: MGCG: sysreg + 0x8 now %#x\n", when,
-			 readl(t->sysreg + G3D_TEST_SYSREG_MGCG));
+		/* A plain write, as vangogh_lite_gc_set_sysregs(); no read */
+		dev_info(dev, "%s: MGCG: writing %#x to sysreg + 0x8\n",
+			 when, G3D_TEST_SYSREG_MGCG_VAL);
+		g3d_test_wr(t, t->sysreg, G3D_TEST_SYSREG_PA,
+			    G3D_TEST_SYSREG_MGCG, G3D_TEST_SYSREG_MGCG_VAL,
+			    "G3D sysreg MGCG");
+		if (dump >= 2)
+			dev_info(dev, "%s: MGCG: sysreg + 0x8 now %#x\n", when,
+				 G3D_RD_SYSREG(t, G3D_TEST_SYSREG_MGCG,
+					       "G3D sysreg MGCG"));
 	}
 
 	if (rsmu_read)
@@ -251,7 +346,7 @@ static void g3d_test_read(struct g3d_test *t, const char *when)
 {
 	u32 pwr, rev;
 
-	pwr = readl(t->pwrctl + G3D_TEST_PWRCTL_STATUS);
+	pwr = G3D_RD_PWRCTL(t, G3D_TEST_PWRCTL_STATUS, "BG3D_PWRCTL_STATUS");
 	dev_info(t->dev, "%s: BG3D_PWRCTL_STATUS %#x (on %u, GPU_READY %u)\n",
 		 when, pwr, !!(pwr & G3D_TEST_PWRCTL_ON),
 		 !!(pwr & G3D_TEST_PWRCTL_GPU_READY));
@@ -271,7 +366,8 @@ static void g3d_test_read(struct g3d_test *t, const char *when)
 		return;
 	}
 
-	rev = readl(t->smn + G3D_TEST_GRBM_CHIP_REVISION);
+	rev = g3d_test_rd(t, t->smn, G3D_TEST_SMN_PA,
+			  G3D_TEST_GRBM_CHIP_REVISION, "GRBM_CHIP_REVISION");
 	dev_info(t->dev, "%s: GRBM_CHIP_REVISION %#010x: generation %lu, model %#lx, EVT %lu, minor %lu%s\n",
 		 when, rev, FIELD_GET(GENMASK(31, 24), rev),
 		 FIELD_GET(GENMASK(23, 16), rev), FIELD_GET(GENMASK(15, 8), rev),

@@ -149,6 +149,25 @@ module_param(g3d_off_allowed, bool, 0644);
 MODULE_PARM_DESC(g3d_off_allowed,
 		 "Exynos 2200: let the G3D (GPU) domain be switched off (bring-up)");
 
+/*
+ * Bring-up: with this set, each step of a domain run by exynos_pd_run_ops()
+ * and each firmware call of the G3D domain is logged and then delayed this
+ * many milliseconds before it is made, so that the last line that leaves the
+ * phone names the access that hung.
+ */
+static unsigned int trace_delay_ms;
+module_param(trace_delay_ms, uint, 0644);
+MODULE_PARM_DESC(trace_delay_ms,
+		 "Delay in ms after logging each step, before making it (bring-up)");
+
+static void exynos_pd_trace(void)
+{
+	unsigned int ms = READ_ONCE(trace_delay_ms);
+
+	if (ms)
+		msleep(ms);
+}
+
 /* Read once, as the vendor kernel does at boot */
 static unsigned long s2mpu_pd_bitmap = EXYNOS_HVC_UNK;
 
@@ -297,6 +316,9 @@ static void exynos_pd_s2mpu(struct exynos_pm_domain *pd, bool restore,
 	    !(s2mpu_pd_bitmap & BIT(id)))
 		return;
 
+	dev_info(pd->dev, "S2MPU %s: HVC %#x\n", restore ? "restore" : "backup",
+		 EXYNOS_HVC_BACKUP_RESTORE_S2MPU);
+	exynos_pd_trace();
 	arm_smccc_hvc(EXYNOS_HVC_BACKUP_RESTORE_S2MPU,
 		      restore ? EXYNOS_PD_S2MPU_RESTORE : EXYNOS_PD_S2MPU_BACKUP,
 		      id, 0, 0, 0, 0, 0, &res);
@@ -463,6 +485,7 @@ static int exynos_pd_power_seq(struct exynos_pm_domain *pd, bool power_on)
 
 	if (!power_on) {
 		dev_info(pd->dev, "power off: saving the access controller\n");
+		exynos_pd_trace();
 		err = exynos_pd_access_controller_power_id(pd, false, &id);
 		if (err) {
 			dev_err(pd->dev, "SMC before power-off failed: %d\n",
@@ -503,6 +526,7 @@ static int exynos_pd_power_seq(struct exynos_pm_domain *pd, bool power_on)
 		 EXYNOS_SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
 		 &(phys_addr_t){ pd->ac_pa + cfg->smc_offset },
 		 EXYNOS_RUNTIME_PM_TZPC_GROUP);
+	exynos_pd_trace();
 	err = exynos_pd_access_controller_power_id(pd, true, &id);
 	if (err) {
 		/*
@@ -715,6 +739,13 @@ static int exynos_pd_run_ops(struct exynos_pm_domain *pd, const char *what,
 
 		switch (s->op) {
 		case EXYNOS_PD_SEQ_COND_WRITE:
+			if (trace_delay_ms) {
+				dev_info(pd->dev, "%s %u: %s: about to read %s %#x\n",
+					 what, i, s->name,
+					 exynos_pd_seq_block_names[s->cond_block],
+					 s->cond_reg);
+				exynos_pd_trace();
+			}
 			err = regmap_read(pd->seq_regmap[s->cond_block],
 					  s->cond_reg, &val);
 			if (err)
@@ -731,6 +762,7 @@ static int exynos_pd_run_ops(struct exynos_pm_domain *pd, const char *what,
 		case EXYNOS_PD_SEQ_WRITE:
 			dev_info(pd->dev, "%s %u: %s %pa: bits %#x = %#x\n",
 				 what, i, s->name, &pa, s->mask, s->val);
+			exynos_pd_trace();
 			if (s->mask == U32_MAX)
 				err = regmap_write(map, s->reg, s->val);
 			else
@@ -746,12 +778,14 @@ static int exynos_pd_run_ops(struct exynos_pm_domain *pd, const char *what,
 			dev_info(pd->dev, "%s %u: %s %pa: set bits %#x (write to %#x)\n",
 				 what, i, s->name, &pa, s->val,
 				 s->reg | EXYNOS_PD_SEQ_ATOMIC_SET);
+			exynos_pd_trace();
 			err = regmap_write(map, s->reg | EXYNOS_PD_SEQ_ATOMIC_SET,
 					   s->val);
 			break;
 		case EXYNOS_PD_SEQ_WAIT:
 			dev_info(pd->dev, "%s %u: %s %pa: wait for bits %#x == %#x\n",
 				 what, i, s->name, &pa, s->mask, s->val);
+			exynos_pd_trace();
 			err = regmap_read_poll_timeout(map, s->reg, val,
 						       (val & s->mask) == s->val,
 						       10, EXYNOS_PD_SEQ_WAIT_US);
@@ -945,6 +979,11 @@ static void exynos2200_g3d_save_regs(struct exynos_pm_domain *pd)
 	unsigned int i, val;
 
 	for (i = 0; i < ARRAY_SIZE(exynos2200_g3d_save); i++) {
+		if (trace_delay_ms) {
+			dev_info(pd->dev, "save %u: about to read %s\n", i,
+				 exynos2200_g3d_save[i].name);
+			exynos_pd_trace();
+		}
 		if (regmap_read(map, exynos2200_g3d_save[i].reg, &val)) {
 			pd->saved_valid = false;
 			return;
@@ -981,6 +1020,7 @@ static int exynos2200_g3d_restore_regs(struct exynos_pm_domain *pd)
 		dev_info(pd->dev, "restore %u: %s: bits %#x = %#x\n", i,
 			 exynos2200_g3d_save[i].name,
 			 exynos2200_g3d_save[i].mask, pd->saved[i]);
+		exynos_pd_trace();
 		if (exynos2200_g3d_save[i].mask == U32_MAX)
 			err = regmap_write(map, exynos2200_g3d_save[i].reg,
 					   pd->saved[i]);
@@ -1019,6 +1059,7 @@ static int exynos2200_g3d_power(struct exynos_pm_domain *pd, bool power_on)
 		exynos2200_g3d_save_regs(pd);
 
 		dev_info(pd->dev, "power off: saving the access controller\n");
+		exynos_pd_trace();
 		err = exynos_pd_access_controller_power_id(pd, false, &id);
 		if (err) {
 			dev_err(pd->dev, "SMC before power-off failed: %d\n",
@@ -1049,6 +1090,10 @@ static int exynos2200_g3d_power(struct exynos_pm_domain *pd, bool power_on)
 	 * (__vangogh_lite_ifpo_power_on() in sgpu's vangogh_lite_gc.c). Not
 	 * waited for: the vendor's power domain does not.
 	 */
+	if (trace_delay_ms) {
+		dev_info(pd->dev, "about to read G3DCORE_STATUS and BG3D_PWRCTL_STATUS\n");
+		exynos_pd_trace();
+	}
 	err = regmap_read(pmu, EXYNOS2200_PMU_G3DCORE_STATUS, &status);
 	if (!err)
 		err = regmap_read(g3d, EXYNOS2200_G3D_PWRCTL_STATUS, &pwrctl);
@@ -1071,6 +1116,7 @@ static int exynos2200_g3d_power(struct exynos_pm_domain *pd, bool power_on)
 		 EXYNOS_SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
 		 &(phys_addr_t){ pd->ac_pa + pd->cfg->smc_offset },
 		 EXYNOS_RUNTIME_PM_TZPC_GROUP);
+	exynos_pd_trace();
 	err = exynos_pd_access_controller_power_id(pd, true, &id);
 	if (err) {
 		/*
