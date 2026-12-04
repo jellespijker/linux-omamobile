@@ -4985,6 +4985,21 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		}
 	}
 
+	/*
+	 * Xclipse has no SDMA, so no page-table update rings: page tables are
+	 * written by the CPU only (gmc_v10_0_sw_init() sets both CPU update
+	 * modes; sgpu amdgpu_vm.c, CHIP_VANGOGH_LITE, and amdgpu_device.c,
+	 * vm_pte_num_scheds = 0). Each VM still owns two scheduler entities
+	 * for its bookkeeping (fence context of the VMID owner, ready/stopped
+	 * state, error status), and drm_sched_entity_init() needs at least
+	 * one scheduler. Give them the first compute ring's: in CPU update
+	 * mode no page-table job is ever pushed to these entities.
+	 */
+	if (amdgpu_is_xclipse(adev) && adev->gfx.num_compute_rings) {
+		adev->vm_manager.vm_pte_scheds[0] = &adev->gfx.compute_ring[0].sched;
+		adev->vm_manager.vm_pte_num_scheds = 1;
+	}
+
 	adev->gfx.gfx_supported_reset =
 		amdgpu_get_soft_full_reset_mask(&adev->gfx.gfx_ring[0]);
 	adev->gfx.compute_supported_reset =
