@@ -2226,6 +2226,14 @@
 		 * second power domain of its own. The pads are those of the stock
 		 * vts node's dmicN_default states (DT:6129-6131), selected by the
 		 * driver: no default state, so nothing touches them at probe.
+		 *
+		 * "dmic_pad" (audio/wsm-mic): CMU_VTS's VTS glue gate of the AUD
+		 * DMIC clock (cmucal-sfr.c: CLK_CON_GAT_CLK_BLK_VTS_UID_SS_VTS_GLUE_
+		 * IPCLKPORT_DMIC_AUD_DIV2_CLK, parent DIV_CLKVTS_AUD_DMIC1). Stock
+		 * runs CMU_VTS in hardware auto gating and names no such clock;
+		 * this kernel keeps CMU_VTS's gates under manual control, so the
+		 * SLIF enables it with dmic_aud_div2. Inferred to be the pads'
+		 * microphone clock from its name and parent.
 		 */
 		slif: codec@18f50000 {
 			compatible = "samsung,exynos2200-slif";
@@ -2241,11 +2249,12 @@
 				 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC0>,
 				 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC1>,
 				 <&cmu_aud CLK_MOUT_AUD_SERIAL_LIF>,
-				 <&cmu_aud CLK_DOUT_AUD_SERIAL_LIF>;
+				 <&cmu_aud CLK_DOUT_AUD_SERIAL_LIF>,
+				 <&cmu_vts CLK_GOUT_VTS_GLUE_DMIC_AUD_DIV2>;
 			clock-names = "clk_slif_src", "mux_dmic_aud0",
 				      "mux_dmic_aud1", "mux_dmic_aud", "dmic_aud",
 				      "dmic_aud_div2", "mux_serial_lif",
-				      "serial_lif";
+				      "serial_lif", "dmic_pad";
 			power-domains = <&pd_aud>, <&pd_vts>;
 			power-domain-names = "aud", "vts";
 			micbias-supply = <&ldo26m_reg>;
