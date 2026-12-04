@@ -30,7 +30,7 @@
  *     -> abox_set_calliope_bootargs(), abox_request_dram_on(),
  *        abox_cpu_power(true), abox_cpu_enable(true)   <- never done here
  *
- * This file does 1a and 1b only, in that place of the enable sequence
+ * This file does 1a and 1b only, once per boot, in that place of the enable sequence
  * (after the SFR state is restored, before the DRAM request). It never
  * writes the PMU core power bits (stock samsung,pmu_power 0x36c0, 0x3700,
  * 0x3880 bit 0, abox_core.c abox_core_power()), never writes bootargs, never
@@ -75,10 +75,17 @@
 
 #include "abox-lite-priv.h"
 
-static bool fw_verify;
+/*
+ * On by default since A3 run 2230: without the hand-off the AUD stage-2
+ * MPU allows the ABOX DMA's reads but not its writes (WDMA0: "S2MPU
+ * s2mpu-aud fault: write ... (permission)"). Without the image in
+ * /lib/firmware this is logged once and the enable goes on: playback
+ * still works, capture writes fault.
+ */
+static bool fw_verify = true;
 module_param(fw_verify, bool, 0644);
 MODULE_PARM_DESC(fw_verify,
-		 "At the next enable, hand calliope_sram.bin to the hypervisor for the AUD S2MPU (default off; the DSP is never started)");
+		 "Once per boot, hand calliope_sram.bin to the hypervisor so the AUD S2MPU allows ABOX DMA writes (default on; the image never runs)");
 
 static unsigned int fw_stop_after = 4;
 module_param(fw_stop_after, uint, 0644);
@@ -139,6 +146,8 @@ enum abox_lite_fw_state {
 };
 
 static DEFINE_MUTEX(abox_lite_fw_lock);
+/* request_firmware failed once: not asked again in this module's life */
+static bool abox_lite_fw_missing;
 static enum abox_lite_fw_state abox_lite_fw_state;
 static unsigned long abox_lite_fw_verify_ret;
 static unsigned long abox_lite_fw_stage2_ret;
@@ -322,6 +331,9 @@ void abox_lite_fw_enable(struct abox_lite *abox)
 
 	mutex_lock(&abox_lite_fw_lock);
 
+	if (abox_lite_fw_missing)
+		goto out;
+
 	if (abox_lite_fw_state != ABOX_LITE_FW_NONE) {
 		if (abox_lite_fw_state == ABOX_LITE_FW_VERIFIED && stop >= 4) {
 			dev_info(dev,
@@ -349,8 +361,9 @@ void abox_lite_fw_enable(struct abox_lite *abox)
 	/* Stage 1: abox_core.c abox_core_load_firmware(): request_firmware_direct() */
 	err = request_firmware_direct(&fw, ABOX_LITE_FW_NAME, dev);
 	if (err) {
-		dev_err(dev, "fw: stage 1: cannot load %s: %d (copy it to /lib/firmware; r0s-audio-fw-extract.sh)\n",
+		dev_err(dev, "fw: stage 1: cannot load %s: %d (copy it to /lib/firmware; r0s-audio-fw-extract.sh); not trying again: playback works, capture DMA writes will fault at the AUD S2MPU\n",
 			ABOX_LITE_FW_NAME, err);
+		abox_lite_fw_missing = true;
 		goto out;
 	}
 	sha256(fw->data, fw->size, digest);
@@ -417,10 +430,21 @@ out:
  * Stock DT abox@18c50000 reg "sram" = <0x02100000 0x40000>, mapped by
  * abox.c samsung_abox_probe() (devm_get_request_ioremap(pdev, "sram", ...)).
  */
-/* For abox-lite-cpu.c: the firmware hand-off owns SRAM 0 */
-bool abox_lite_fw_requested(void)
+/* For abox-lite-cpu.c: the state of this boot's hand-off, for its log */
+const char *abox_lite_fw_status(void)
 {
-	return READ_ONCE(fw_verify);
+	if (abox_lite_fw_missing)
+		return "no image";
+	if (!READ_ONCE(fw_verify) && abox_lite_fw_state == ABOX_LITE_FW_NONE)
+		return "off";
+	return abox_lite_fw_state_name(abox_lite_fw_state);
+}
+
+bool abox_lite_fw_verified(void)
+{
+	return abox_lite_fw_state == ABOX_LITE_FW_VERIFIED ||
+	       abox_lite_fw_state == ABOX_LITE_FW_STAGE2_DONE ||
+	       abox_lite_fw_state == ABOX_LITE_FW_STAGE2_FAILED;
 }
 
 int abox_lite_fw_probe(struct abox_lite *abox, struct platform_device *pdev)

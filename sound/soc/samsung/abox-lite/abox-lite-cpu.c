@@ -52,10 +52,11 @@
  * :181-182 do; the normal abox_disable() leaves the cores to the domain).
  *
  * Nothing else of the vendor's start: no GIC, no IPC, no bootargs, no
- * calliope_dram.bin, no CPU gear (ACPM DVFS) request. Use it without
- * fw_verify: the hypervisor's verify writes calliope_sram.bin over SRAM 0
- * and may protect it afterwards, and this file would then overwrite the
- * vector of a verified image.
+ * calliope_dram.bin, no CPU gear (ACPM DVFS) request. With fw_verify
+ * (abox-lite-fw.c, once per boot, before this) the verified image is in
+ * SRAM; the loop overwrites its reset vectors only, after the verify, as
+ * the vendor writes its bootargs into SRAM after the verify, so the image
+ * never runs.
  */
 
 #include <linux/delay.h>
@@ -174,13 +175,18 @@ void abox_lite_cpu_enable(struct abox_lite *abox)
 
 	if (!READ_ONCE(cpu_park))
 		return;
-	if (abox_lite_fw_requested()) {
-		/* The verify image sits at SRAM 0; never run it, never overwrite it */
-		dev_warn(abox->dev, "cpu: fw_verify is set: cores not parked, DMA will stall\n");
-		return;
-	}
 
-	dev_info(abox->dev, "cpu: parking the ABOX cores (cpu_stop_after=%u)\n", stop);
+	dev_info(abox->dev, "cpu: parking the ABOX cores (cpu_stop_after=%u, firmware hand-off: %s)\n",
+		 stop, abox_lite_fw_status());
+	/*
+	 * After a verify the AP writes over the verified image, as the vendor
+	 * does with the bootargs (abox.c abox_enable() ->
+	 * abox_set_calliope_bootargs(), memcpy_toio(sram_base + offset), after
+	 * abox_download_firmware()). If the hypervisor protects SRAM now, the
+	 * next line is the last one before the fault.
+	 */
+	if (abox_lite_fw_verified())
+		dev_info(abox->dev, "cpu: AP write to SRAM 0 after the hypervisor verify: next, the WFI loop over the reset vectors\n");
 	abox_lite_cpu_witness(abox, "before");
 	if (abox_lite_cpu_write_loop(abox) || stop < 2)
 		return;
