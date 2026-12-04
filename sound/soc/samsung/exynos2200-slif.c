@@ -142,6 +142,21 @@ static unsigned int dump_ms = 20;
 module_param(dump_ms, uint, 0644);
 MODULE_PARM_DESC(dump_ms, "Log the registers this long and 8x this long after stage 7; 0: never");
 
+/*
+ * Experiments, all 0 by default because the vendor's AUD path never sets
+ * them: bits ORed into CONFIG_MASTER (0x104) and CTRL (0x100) at stage 6/7.
+ * The vendor's VTS-side Serial LIF reference (V vts/vts.c, the commented
+ * writes to sfr_slif_vts) uses CONFIG_MASTER 0x00102009, i.e. WS_MODE
+ * (bit 20) set, and CTRL 0x1111.
+ */
+static unsigned int config_master_or;
+module_param(config_master_or, uint, 0644);
+MODULE_PARM_DESC(config_master_or, "Experiment: OR into CONFIG_MASTER (e.g. 0x100000 WS_MODE, 0x10000 BCLK_SEL)");
+
+static unsigned int ctrl_or;
+module_param(ctrl_or, uint, 0644);
+MODULE_PARM_DESC(ctrl_or, "Experiment: OR into CTRL at stage 7 (e.g. 0x10 SLAVE_IF_EN)");
+
 static bool test_micbias = true;
 module_param(test_micbias, bool, 0644);
 MODULE_PARM_DESC(test_micbias, "debugfs test: switch the microphone bias on at stage 4");
@@ -159,6 +174,7 @@ MODULE_PARM_DESC(test_micbias, "debugfs test: switch the microphone bias on at s
 #define SLIF_CONFIG_DONE		0x10c
 #define  SLIF_CONFIG_DONE_ALL		BIT(0)
 #define  SLIF_CONFIG_DONE_MASTER	BIT(4)
+#define SLIF_SAMPLE_PCNT		0x110
 #define SLIF_INPUT_EN			0x114
 #define  SLIF_INPUT_EN_DMIC		GENMASK(2, 0)	/* EN0..EN2 */
 #define SLIF_VOL_SET(n)			(0x118 + 4 * (n))
@@ -893,7 +909,10 @@ static void slif_set_fmt_master(struct slif *slif)
 	default:	/* NB_NF, IB_NF: both 0 */
 		break;
 	}
-	slif_sfr_write(slif, SFR_CONFIG_MASTER, ctrl);
+	if (config_master_or && slif->stage < SLIF_STAGE_CONFIG)
+		dev_info(slif->dev, "experiment: CONFIG_MASTER |= 0x%x\n",
+			 config_master_or);
+	slif_sfr_write(slif, SFR_CONFIG_MASTER, ctrl | config_master_or);
 }
 
 /* vts_set_sel_pad() */
@@ -950,9 +969,11 @@ static int slif_start(struct slif *slif, enum slif_stage last)
 				    DMIC_AUD_ENABLE, DMIC_AUD_ENABLE_ON);
 		slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC,
 				SLIF_INPUT_EN_DMIC);
+		if (ctrl_or)
+			dev_info(slif->dev, "experiment: CTRL |= 0x%x\n", ctrl_or);
 		slif_sfr_update(slif, SFR_CTRL,
-				SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN,
-				SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN);
+				SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN | ctrl_or,
+				SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN | ctrl_or);
 		slif_stage_done(slif, SLIF_STAGE_RUN);
 		if (dump_ms) {
 			slif->dumps = 0;
@@ -978,8 +999,7 @@ static void slif_stop(struct slif *slif)
 		       SYSREG_AUD_SLIF, SYSREG_AUD_SLIF_VAL);
 	/* No pad retention change and no DMIC_AUD write when disabling */
 	slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC, 0);
-	slif_sfr_update(slif, SFR_CTRL,
-			SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN, 0);
+	slif_sfr_update(slif, SFR_CTRL, ~0u, 0);
 	cancel_delayed_work(&slif->dump_work);
 	slif->stage = SLIF_STAGE_PARAMS;
 	dev_info(slif->dev, "stopped\n");
@@ -1436,6 +1456,7 @@ static void slif_out(struct slif_out *o, const char *fmt, ...)
  */
 static const u16 slif_cmu_aud_regs[] = {
 	0x0640, 0x0650,		/* PLL_CON0 MUX_CLKVTS_AUD_DMIC0/1_USER */
+	0x0660,			/* PLL_CON0 MUX_CLK_AUD_RCO_USER (core clock) */
 	0x1018, 0x101c,		/* MUX_CLK_AUD_SERIAL_LIF, _CORE */
 	0x1038,			/* MUX_CLK_AUD_UAIF6 */
 	0x1838, 0x183c,		/* DIV_CLK_AUD_SERIAL_LIF, _CORE */
@@ -1445,6 +1466,19 @@ static const u16 slif_cmu_aud_regs[] = {
 	0x309c,			/* QCH_CON_ABOX_QCH_BCLK6 */
 	0x30e8, 0x30ec, 0x30f0,	/* QCH_CON_DMIC_AUD0..2_QCH_PCLK */
 	0x3120, 0x3124, 0x317c,	/* QCH_CON_SERIAL_LIF_QCH_ACLK, PCLK, CCLK */
+};
+
+/*
+ * CMU_AUD gate controls (CG_VAL bit 21, MANUAL bit 20; cmucal-sfr.c) of the
+ * Serial LIF, its reset synchronisers and UAIF6's bit clock. The vendor does
+ * not read these; they sit in the same powered CMU as the Q-channels above.
+ */
+static const u16 slif_cmu_aud_gates[] = {
+	0x2028,			/* ABOX BCLK_UAIF6 */
+	0x2118, 0x2158,		/* RSTNSYNC (SR) CLK_AUD_UAIF6 */
+	0x20f8, 0x20fc,		/* RSTNSYNC CLK_AUD_SERIAL_LIF_CORE, SERIAL_LIF */
+	0x2138, 0x213c,		/* RSTNSYNC_SR CLK_AUD_SERIAL_LIF_CORE, SERIAL_LIF */
+	0x215c, 0x2160, 0x2164, 0x2168,	/* SERIAL_LIF ACLK, BCLK, CCLK, PCLK */
 };
 
 /* slif_check_reg() reads these of SYSREG_AUD */
@@ -1506,6 +1540,34 @@ static void slif_dump(struct slif *slif, struct slif_out *o)
 				slif_out(o, "CMU_AUD+0x%04x: 0x%08x\n", off, val);
 			}
 		}
+
+	if (slif->cmu_aud)
+		for (d = 0; d < ARRAY_SIZE(slif_cmu_aud_gates); d++) {
+			off = slif_cmu_aud_gates[d];
+			slif_announce(slif, "read CMU_AUD+0x%04x", off);
+			if (!regmap_read(slif->cmu_aud, off, &val))
+				slif_out(o, "CMU_AUD+0x%04x: 0x%08x (gate)\n", off, val);
+		}
+
+	/*
+	 * Does the master FIFO move at the frame rate (20.8 us)? Four reads of
+	 * MSIF_FIFO00 and SAMPLE_PCNT 50 us apart.
+	 */
+	if (read_fifo && slif->stage == SLIF_STAGE_RUN) {
+		u32 f[4], c[4];
+
+		slif_announce(slif, "read SLIF+0x200 and +0x110 four times");
+
+		for (d = 0; d < 4; d++) {
+			f[d] = readl(slif->sfr_base + SLIF_MSIF_FIFO(0));
+			c[d] = readl(slif->sfr_base + SLIF_SAMPLE_PCNT);
+			udelay(50);
+		}
+		slif_out(o, "MSIF_FIFO00 every 50 us: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 f[0], f[1], f[2], f[3]);
+		slif_out(o, "SAMPLE_PCNT every 50 us: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 c[0], c[1], c[2], c[3]);
+	}
 
 	/* The clock framework's view: rates and parents */
 	for (d = 0; d < CLK_NUM; d++) {
