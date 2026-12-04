@@ -22,7 +22,13 @@ struct device_node;
  * @max_khz:	highest rate of the domain, in kHz.
  * @first_khz:	rate of the first level of the table, in kHz.
  * @last_khz:	rate of the last level of the table, in kHz.
+ * @nr_levels:	number of levels read into @levels_khz: @num_lv, or fewer
+ *		if the table has more than ACPM_DVFS_MAX_LEVELS.
+ * @levels_khz:	the rate of each level, in kHz, in the table's order
+ *		(highest first in the firmwares seen so far).
  */
+#define ACPM_DVFS_MAX_LEVELS	32
+
 struct acpm_dvfs_domain_info {
 	u32 domain_id;
 	u32 num_lv;
@@ -31,6 +37,8 @@ struct acpm_dvfs_domain_info {
 	u32 max_khz;
 	u32 first_khz;
 	u32 last_khz;
+	u32 nr_levels;
+	u32 levels_khz[ACPM_DVFS_MAX_LEVELS];
 };
 
 struct acpm_dvfs_ops {

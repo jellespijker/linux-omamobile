@@ -10,6 +10,7 @@
 // based power domain support is included.
 
 #include <linux/arm-smccc.h>
+#include <linux/bitfield.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -21,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
+#include <linux/io.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 
@@ -137,6 +139,16 @@ module_param(s2mpu_faults, bool, 0444);
 MODULE_PARM_DESC(s2mpu_faults,
 		 "Report the faults of the S2MPU instances a domain lists in its interrupts");
 
+/*
+ * Bring-up, Exynos 2200 G3D: the domain is never switched off unless this is
+ * set, so that nothing switches it off by itself (genpd turns unused domains
+ * off at the end of boot) before the power-off has been tried by hand.
+ */
+static bool g3d_off_allowed;
+module_param(g3d_off_allowed, bool, 0644);
+MODULE_PARM_DESC(g3d_off_allowed,
+		 "Exynos 2200: let the G3D (GPU) domain be switched off (bring-up)");
+
 /* Read once, as the vendor kernel does at boot */
 static unsigned long s2mpu_pd_bitmap = EXYNOS_HVC_UNK;
 
@@ -144,15 +156,54 @@ static unsigned long s2mpu_pd_bitmap = EXYNOS_HVC_UNK;
 enum exynos_pd_seq_block {
 	EXYNOS_PD_SEQ_CMU,
 	EXYNOS_PD_SEQ_SYSREG,
+	EXYNOS_PD_SEQ_PMU,
+	EXYNOS_PD_SEQ_G3D,
 	EXYNOS_PD_SEQ_NUM_BLOCKS,
 };
+
+static const char * const exynos_pd_seq_block_names[] = {
+	[EXYNOS_PD_SEQ_CMU] = "CMU",
+	[EXYNOS_PD_SEQ_SYSREG] = "sysreg",
+	[EXYNOS_PD_SEQ_PMU] = "PMU",
+	[EXYNOS_PD_SEQ_G3D] = "G3D",
+};
+
+/*
+ * What a step of a sequence does, as the access types of the vendor kernel's
+ * pmucal_rae_handle_seq() (drivers/soc/samsung/cal-if/pmucal/pmucal_rae.c):
+ * WRITE sets the bits of mask to val (a plain write if mask is all ones);
+ * WAIT polls until the bits of mask equal val, for up to 200000 times 1 us
+ * (pmucal_rae_wait()); COND_WRITE is a WRITE done only if the bits cond_mask
+ * of cond_reg equal cond_val; SET_ATOMIC writes val to the PMU register's
+ * "set bits" alias, reg | 0xc000 (pmucal_set_bit_atomic(), registers below
+ * 0x4000 only); DELAY waits val microseconds.
+ */
+enum exynos_pd_seq_op {
+	EXYNOS_PD_SEQ_WRITE,
+	EXYNOS_PD_SEQ_WAIT,
+	EXYNOS_PD_SEQ_COND_WRITE,
+	EXYNOS_PD_SEQ_SET_ATOMIC,
+	EXYNOS_PD_SEQ_DELAY,
+};
+
+#define EXYNOS_PD_SEQ_ATOMIC_SET		0xc000
+#define EXYNOS_PD_SEQ_WAIT_US			200000
 
 struct exynos_pd_seq {
 	enum exynos_pd_seq_block block;
 	u32 reg;
 	u32 mask;
 	u32 val;
+	/* Only in the sequences run by exynos_pd_run_ops() */
+	enum exynos_pd_seq_op op;
+	const char *name;
+	enum exynos_pd_seq_block cond_block;
+	u32 cond_reg;
+	u32 cond_mask;
+	u32 cond_val;
 };
+
+struct exynos_pm_domain;
 
 struct exynos_pm_domain_config {
 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
@@ -172,6 +223,9 @@ struct exynos_pm_domain_config {
 	unsigned int num_on_seq;
 	const struct exynos_pd_seq *off_seq;
 	unsigned int num_off_seq;
+	/* A domain with a power sequence of its own, and what it needs */
+	int (*power)(struct exynos_pm_domain *pd, bool power_on);
+	int (*probe)(struct exynos_pm_domain *pd);
 };
 
 /*
@@ -187,6 +241,14 @@ struct exynos_pm_domain {
 	u32 status_reg;
 	phys_addr_t ac_pa;
 	struct regmap *seq_regmap[EXYNOS_PD_SEQ_NUM_BLOCKS];
+	/* Physical base of each block, for the log */
+	phys_addr_t seq_pa[EXYNOS_PD_SEQ_NUM_BLOCKS];
+	/* Off when the driver found it: the first power-on initialises it */
+	bool first_on;
+	/* Exynos 2200 G3D */
+	bool evt11;
+	bool saved_valid;
+	u32 saved[3];
 };
 
 static int exynos_pd_access_controller_power_id(struct exynos_pm_domain *pd,
@@ -303,25 +365,28 @@ static void exynos_pd_s2mpu_faults_init(struct exynos_pm_domain *pd)
 	struct arm_smccc_res res;
 	int i, n, irq, err;
 
-	if (!s2mpu_faults || !ninst || info)
+	if (!s2mpu_faults || !ninst)
 		return;
 
 	n = of_property_count_u32_elems(np, "samsung,s2mpu-instances");
 	if (n <= 0)
 		return;
 
-	info = kcalloc(ninst, sizeof(*info), GFP_KERNEL);
-	if (!info)
-		return;
+	/* One buffer for all instances, given once; each domain its interrupts */
+	if (!info) {
+		info = kcalloc(ninst, sizeof(*info), GFP_KERNEL);
+		if (!info)
+			return;
 
-	arm_smccc_hvc(EXYNOS_HVC_INIT_S2MPUFD, virt_to_phys(info), ninst,
-		      sizeof(*info), 0, 0, 0, 0, &res);
-	if (res.a0) {
-		dev_warn(dev, "S2MPU fault reporting refused by the hypervisor: %#lx\n",
-			 res.a0);
-		kfree(info);
-		info = NULL;
-		return;
+		arm_smccc_hvc(EXYNOS_HVC_INIT_S2MPUFD, virt_to_phys(info),
+			      ninst, sizeof(*info), 0, 0, 0, 0, &res);
+		if (res.a0) {
+			dev_warn(dev, "S2MPU fault reporting refused by the hypervisor: %#lx\n",
+				 res.a0);
+			kfree(info);
+			info = NULL;
+			return;
+		}
 	}
 
 	for (i = 0; i < n; i++) {
@@ -466,6 +531,9 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
 	u32 timeout, pwr;
 	int err;
+
+	if (pd->cfg->power)
+		return pd->cfg->power(pd, power_on);
 
 	if (pd->cfg->on_seq)
 		return exynos_pd_power_seq(pd, power_on);
@@ -630,6 +698,521 @@ static const struct exynos_pm_domain_config exynos2200_hsi1_cfg = {
 	.num_off_seq		= ARRAY_SIZE(exynos2200_hsi1_off_seq),
 };
 
+/*
+ * Run a sequence of the vendor kernel's kind (see enum exynos_pd_seq_op),
+ * logging each step before it is made. Stops at the first step that fails.
+ */
+static int exynos_pd_run_ops(struct exynos_pm_domain *pd, const char *what,
+			     const struct exynos_pd_seq *seq, unsigned int num)
+{
+	unsigned int i, val;
+	int err = 0;
+
+	for (i = 0; i < num; i++) {
+		const struct exynos_pd_seq *s = &seq[i];
+		struct regmap *map = pd->seq_regmap[s->block];
+		phys_addr_t pa = pd->seq_pa[s->block] + s->reg;
+
+		switch (s->op) {
+		case EXYNOS_PD_SEQ_COND_WRITE:
+			err = regmap_read(pd->seq_regmap[s->cond_block],
+					  s->cond_reg, &val);
+			if (err)
+				break;
+			if ((val & s->cond_mask) != s->cond_val) {
+				dev_info(pd->dev, "%s %u: %s %pa: skipped, %s %#x is %#x, not bits %#x = %#x\n",
+					 what, i, s->name, &pa,
+					 exynos_pd_seq_block_names[s->cond_block],
+					 s->cond_reg, val, s->cond_mask,
+					 s->cond_val);
+				break;
+			}
+			fallthrough;
+		case EXYNOS_PD_SEQ_WRITE:
+			dev_info(pd->dev, "%s %u: %s %pa: bits %#x = %#x\n",
+				 what, i, s->name, &pa, s->mask, s->val);
+			if (s->mask == U32_MAX)
+				err = regmap_write(map, s->reg, s->val);
+			else
+				err = regmap_update_bits(map, s->reg, s->mask,
+							 s->val);
+			break;
+		case EXYNOS_PD_SEQ_SET_ATOMIC:
+			if (WARN_ON(s->block != EXYNOS_PD_SEQ_PMU ||
+				    s->reg >= 0x4000)) {
+				err = -EINVAL;
+				break;
+			}
+			dev_info(pd->dev, "%s %u: %s %pa: set bits %#x (write to %#x)\n",
+				 what, i, s->name, &pa, s->val,
+				 s->reg | EXYNOS_PD_SEQ_ATOMIC_SET);
+			err = regmap_write(map, s->reg | EXYNOS_PD_SEQ_ATOMIC_SET,
+					   s->val);
+			break;
+		case EXYNOS_PD_SEQ_WAIT:
+			dev_info(pd->dev, "%s %u: %s %pa: wait for bits %#x == %#x\n",
+				 what, i, s->name, &pa, s->mask, s->val);
+			err = regmap_read_poll_timeout(map, s->reg, val,
+						       (val & s->mask) == s->val,
+						       10, EXYNOS_PD_SEQ_WAIT_US);
+			if (err == -ETIMEDOUT)
+				dev_err(pd->dev, "%s %u: %s %pa: timed out at %#x\n",
+					what, i, s->name, &pa, val);
+			break;
+		case EXYNOS_PD_SEQ_DELAY:
+			dev_info(pd->dev, "%s %u: delay %u us\n", what, i,
+				 s->val);
+			fsleep(s->val);
+			break;
+		}
+
+		if (err) {
+			dev_err(pd->dev, "%s %u: %s failed: %d\n", what, i,
+				s->name, err);
+			return err;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Exynos 2200 (s5e9925), the GPU's core domain G3DCORE: stock
+ * pd_g3dcore@15862280, cal_id = <0xb138000a> (PD_G3DCORE of the vendor
+ * kernel's pmucal list), need_smc = <0x16c10204>, cmu_id = <0x16c30000>.
+ *
+ * Every register and value is from the vendor kernel for this SoC
+ * (GPL-2.0), drivers/soc/samsung/cal-if/s5e9925/pmucal/
+ * flexpmu_cal_local_s5e9925.h, and the order of the steps is that of
+ * pmucal_local_enable() and pmucal_local_disable()
+ * (drivers/soc/samsung/cal-if/pmucal/pmucal_local.c, with
+ * CONFIG_PMUCAL_CMU_INIT=y as in s5e9925_defconfig):
+ *
+ *  on:  the "on" sequence; the firmware call that restores the block's
+ *       TrustZone access controller and the hypervisor call that restores
+ *       its S2MPU (exynos_pd_tz_restore() in exynos-pd/exynos-pd_el3.c);
+ *       then, at the first power-on of a domain that was off when the
+ *       driver started, the "cmu_init" sequence, else the restore of the
+ *       three CMU registers saved at the last power-off.
+ *  off: the save of those registers; the firmware and hypervisor calls that
+ *       save the access controller and the S2MPU (exynos_pd_tz_save());
+ *       then the "off" sequence.
+ *
+ * The chip's revision picks the sequences: with a non-zero main and sub
+ * revision (EVT1.1) the vendor kernel replaces g3dcore_on and g3dcore_off
+ * with g3dcore_on_evt1_1 and g3dcore_off_evt1_1 (s5e9925_cal_data_init() in
+ * drivers/soc/samsung/cal-if/s5e9925/cal_data.c). Only those are here: the
+ * EVT1.0 g3dcore_on holds the GPU's SRAM through the debug core
+ * (PMUCAL_GPUSRAMHOLD, adv_tracer_ipc_ramhold_ctrl() in
+ * drivers/soc/samsung/debug/exynos-adv-tracer.c), which this kernel cannot
+ * do, so an older chip is refused. In the EVT1.1 sequences the PMU's
+ * G3DCORE_CONFIGURATION is never written: the GPU's own power controller
+ * (BG3D_PWRCTL, the stock sgpu node's "gpu_pm" window) asks the PMU, and the
+ * off sequence waits for G3DCORE_STATUS to follow.
+ *
+ * The block registers (the base addresses of the steps in
+ * flexpmu_cal_local_s5e9925.h) are reached through two syscons:
+ * "samsung,cmu-syscon", CMU_G3DCORE at 0x16c30000 (the stock cmu_id), and
+ * "samsung,sysreg", one syscon over the G3D block from 0x16c00000 that holds
+ * the "dd" registers at 0x16c60000, "STR_MUX_CTRL" at 0x16c80000 and
+ * BG3D_PWRCTL at 0x16cd0000. The access controller is D_TZPC_G3D at
+ * 0x16c10000 ("samsung,dtzpc"), need_smc minus the same 0x204 as HSI1's.
+ */
+#define EXYNOS2200_G3D_DD		0x60000
+#define EXYNOS2200_G3D_STR		0x80000
+#define EXYNOS2200_G3D_PWRCTL		0xd0000
+#define EXYNOS2200_G3D_SYSCON_SIZE	0xe0000
+
+/* CMU_G3DCORE */
+#define EXYNOS2200_G3D_PLL_CON0		0x0100
+#define EXYNOS2200_G3D_PLL_CON1		0x0104
+#define EXYNOS2200_G3D_HCHGEN_CLKMUX	0x0860
+#define EXYNOS2200_G3D_DELAYMUX		0x100c
+#define EXYNOS2200_G3D_DD_DUMP_CONFIG	(EXYNOS2200_G3D_DD + 0x0700)
+#define EXYNOS2200_G3D_STR_MUX_CTRL	(EXYNOS2200_G3D_STR + 0x0000)
+#define EXYNOS2200_G3D_PWRCTL_CTL2	(EXYNOS2200_G3D_PWRCTL + 0x0004)
+#define EXYNOS2200_G3D_PWRCTL_STATUS	(EXYNOS2200_G3D_PWRCTL + 0x0008)
+/* BG3D_PWRCTL_STATUS_GPU_READY_MASK of sgpu's vangogh_lite_reg.h */
+#define EXYNOS2200_G3D_PWRCTL_GPU_READY	BIT(31)
+
+/* PMU, from 0x15860000 */
+#define EXYNOS2200_PMU_PGS_G3DRET	0x0764
+#define EXYNOS2200_PMU_VGPIO_TX_MONITOR	0x0a10
+#define EXYNOS2200_PMU_G3DCORE_STATUS	0x2284
+#define EXYNOS2200_PMU_SPARE_CTRL	0x3c14
+#define EXYNOS2200_PMU_V_PWREN		0x3ef0
+
+/* Chip-id block at 0x10000000 (exynos-chipid_v2.c, exynos-soc.h) */
+#define EXYNOS2200_CHIPID_PRO_ID	0x0
+#define EXYNOS2200_CHIPID_PRO_MASK	0xfffff000	/* EXYNOS_SOC_MASK */
+#define EXYNOS2200_CHIPID_S5E9925	0xe9925000	/* S5E9925_SOC_ID */
+#define EXYNOS2200_CHIPID_REV		0x10
+#define EXYNOS2200_CHIPID_MAIN_REV	GENMASK(23, 20)
+#define EXYNOS2200_CHIPID_SUB_REV	GENMASK(19, 16)
+
+#define G3D_SEQ(_op, _name, _blk, _reg, _mask, _val)			\
+	{								\
+		.block = EXYNOS_PD_SEQ_##_blk, .reg = (_reg),		\
+		.mask = (_mask), .val = (_val),				\
+		.op = EXYNOS_PD_SEQ_##_op, .name = (_name),		\
+	}
+
+#define G3D_SEQ_COND(_name, _blk, _reg, _mask, _val,			\
+		     _cblk, _creg, _cmask, _cval)			\
+	{								\
+		.block = EXYNOS_PD_SEQ_##_blk, .reg = (_reg),		\
+		.mask = (_mask), .val = (_val),				\
+		.op = EXYNOS_PD_SEQ_COND_WRITE, .name = (_name),	\
+		.cond_block = EXYNOS_PD_SEQ_##_cblk, .cond_reg = (_creg), \
+		.cond_mask = (_cmask), .cond_val = (_cval),		\
+	}
+
+/* g3dcore_on_evt1_1 */
+static const struct exynos_pd_seq exynos2200_g3d_on_seq[] = {
+	G3D_SEQ(WRITE, "PLL_CON0_PLL_G3D", CMU, EXYNOS2200_G3D_PLL_CON0,
+		BIT(4), 0),
+	G3D_SEQ(WRITE, "PLL_CON1_PLL_G3D", CMU, EXYNOS2200_G3D_PLL_CON1,
+		U32_MAX, 0x38000002),
+	G3D_SEQ(SET_ATOMIC, "PMU_ALIVE/V_PWREN", PMU, EXYNOS2200_PMU_V_PWREN,
+		U32_MAX, 0xa),
+	G3D_SEQ(WAIT, "PMU_ALIVE/VGPIO_TX_MONITOR", PMU,
+		EXYNOS2200_PMU_VGPIO_TX_MONITOR, BIT(7), BIT(7)),
+	G3D_SEQ(DELAY, "delay", PMU, 0, 0, 0x3c),
+	G3D_SEQ_COND("BG3D_PWRCTL_CTL2", G3D, EXYNOS2200_G3D_PWRCTL_CTL2,
+		     0x3f, 0x12, G3D, EXYNOS2200_G3D_PWRCTL_CTL2, BIT(5), 0),
+	G3D_SEQ_COND("BG3D_PWRCTL_CTL2", G3D, EXYNOS2200_G3D_PWRCTL_CTL2,
+		     0x3f, 0x2a, G3D, EXYNOS2200_G3D_PWRCTL_CTL2, BIT(5),
+		     BIT(5)),
+	G3D_SEQ(WAIT, "BG3D_PWRCTL_STATUS", G3D, EXYNOS2200_G3D_PWRCTL_STATUS,
+		BIT(1), BIT(1)),
+	G3D_SEQ(WRITE, "dd_dump_config", G3D, EXYNOS2200_G3D_DD_DUMP_CONFIG,
+		BIT(0), BIT(0)),
+	G3D_SEQ(WRITE, "STR_MUX_CTRL_CORE_STR_MUX_CTRL", G3D,
+		EXYNOS2200_G3D_STR_MUX_CTRL, BIT(0), BIT(0)),
+	G3D_SEQ(WRITE, "G3D_HCHGEN_CLKMUX_CORE", CMU,
+		EXYNOS2200_G3D_HCHGEN_CLKMUX, BIT(0), BIT(0)),
+};
+
+/* g3dcore_cmu_init */
+static const struct exynos_pd_seq exynos2200_g3d_cmu_init_seq[] = {
+	G3D_SEQ(SET_ATOMIC, "SPARE_CTRL", PMU, EXYNOS2200_PMU_SPARE_CTRL,
+		U32_MAX, 0x7),
+	G3D_SEQ(WAIT, "SPARE_CTRL", PMU, EXYNOS2200_PMU_SPARE_CTRL,
+		BIT(7), 0),
+	G3D_SEQ(WRITE, "dd_dump_config", G3D, EXYNOS2200_G3D_DD_DUMP_CONFIG,
+		BIT(0), BIT(0)),
+};
+
+/* g3dcore_off_evt1_1 */
+static const struct exynos_pd_seq exynos2200_g3d_off_seq[] = {
+	G3D_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_G3D_DELAYMUX", CMU,
+		EXYNOS2200_G3D_DELAYMUX, BIT(0), 0),
+	G3D_SEQ(WRITE, "G3D_HCHGEN_CLKMUX_CORE", CMU,
+		EXYNOS2200_G3D_HCHGEN_CLKMUX, BIT(0), 0),
+	G3D_SEQ(WRITE, "STR_MUX_CTRL_CORE_STR_MUX_CTRL", G3D,
+		EXYNOS2200_G3D_STR_MUX_CTRL, BIT(0), 0),
+	G3D_SEQ_COND("PGS_G3DRET", PMU, EXYNOS2200_PMU_PGS_G3DRET,
+		     0x3 << 19, 0x3 << 19,
+		     PMU, EXYNOS2200_PMU_G3DCORE_STATUS, BIT(0), 0),
+	G3D_SEQ(WRITE, "BG3D_PWRCTL_CTL2", G3D, EXYNOS2200_G3D_PWRCTL_CTL2,
+		0x3f, 0x10),
+	G3D_SEQ(WAIT, "BG3D_PWRCTL_STATUS", G3D, EXYNOS2200_G3D_PWRCTL_STATUS,
+		0x3, 0),
+	G3D_SEQ(WAIT, "G3DCORE_STATUS", PMU, EXYNOS2200_PMU_G3DCORE_STATUS,
+		BIT(0), 0),
+};
+
+/*
+ * g3dcore_save: the whole of CLK_CON_MUX_MUX_CLK_G3D_DELAYMUX, bit 4 of
+ * PLL_CON0_PLL_G3D (the PLL's mux) and the whole of PLL_CON1_PLL_G3D. They
+ * are read before power-off (pmucal_rae_save_seq()) and written back after
+ * power-on, with a wait for bit 16 of PLL_CON0_PLL_G3D (the mux busy) to
+ * clear before PLL_CON1 (pmucal_rae_restore_seq()).
+ */
+static const struct {
+	const char *name;
+	u32 reg;
+	u32 mask;
+} exynos2200_g3d_save[] = {
+	{ "CLK_CON_MUX_MUX_CLK_G3D_DELAYMUX", EXYNOS2200_G3D_DELAYMUX, U32_MAX },
+	{ "PLL_CON0_PLL_G3D", EXYNOS2200_G3D_PLL_CON0, BIT(4) },
+	{ "PLL_CON1_PLL_G3D", EXYNOS2200_G3D_PLL_CON1, U32_MAX },
+};
+
+static void exynos2200_g3d_save_regs(struct exynos_pm_domain *pd)
+{
+	struct regmap *map = pd->seq_regmap[EXYNOS_PD_SEQ_CMU];
+	unsigned int i, val;
+
+	for (i = 0; i < ARRAY_SIZE(exynos2200_g3d_save); i++) {
+		if (regmap_read(map, exynos2200_g3d_save[i].reg, &val)) {
+			pd->saved_valid = false;
+			return;
+		}
+		pd->saved[i] = val & exynos2200_g3d_save[i].mask;
+		dev_info(pd->dev, "save %u: %s = %#x\n", i,
+			 exynos2200_g3d_save[i].name, pd->saved[i]);
+	}
+	pd->saved_valid = true;
+}
+
+static int exynos2200_g3d_restore_regs(struct exynos_pm_domain *pd)
+{
+	static const struct exynos_pd_seq mux_wait[] = {
+		G3D_SEQ(WAIT, "PLL_CON0_PLL_G3D", CMU, EXYNOS2200_G3D_PLL_CON0,
+			BIT(16), 0),
+	};
+	struct regmap *map = pd->seq_regmap[EXYNOS_PD_SEQ_CMU];
+	unsigned int i;
+	int err;
+
+	for (i = 0; i < ARRAY_SIZE(exynos2200_g3d_save); i++) {
+		/* The vendor kernel's wait is the third step, always made */
+		if (i == 2) {
+			err = exynos_pd_run_ops(pd, "restore", mux_wait,
+						ARRAY_SIZE(mux_wait));
+			if (err)
+				return err;
+		}
+
+		if (!pd->saved_valid)
+			continue;
+
+		dev_info(pd->dev, "restore %u: %s: bits %#x = %#x\n", i,
+			 exynos2200_g3d_save[i].name,
+			 exynos2200_g3d_save[i].mask, pd->saved[i]);
+		if (exynos2200_g3d_save[i].mask == U32_MAX)
+			err = regmap_write(map, exynos2200_g3d_save[i].reg,
+					   pd->saved[i]);
+		else
+			err = regmap_update_bits(map,
+						 exynos2200_g3d_save[i].reg,
+						 exynos2200_g3d_save[i].mask,
+						 pd->saved[i]);
+		if (err)
+			return err;
+	}
+	pd->saved_valid = false;
+
+	return 0;
+}
+
+static int exynos2200_g3d_power(struct exynos_pm_domain *pd, bool power_on)
+{
+	struct regmap *pmu = pd->seq_regmap[EXYNOS_PD_SEQ_PMU];
+	struct regmap *g3d = pd->seq_regmap[EXYNOS_PD_SEQ_G3D];
+	unsigned long id = 0;
+	unsigned int status, pwrctl;
+	int err;
+
+	if (!pd->evt11) {
+		dev_err(pd->dev, "not a known EVT1.1 Exynos 2200 (see probe): refused\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (!power_on) {
+		if (!g3d_off_allowed) {
+			dev_info(pd->dev, "power-off refused: g3d_off_allowed is not set\n");
+			return -EBUSY;
+		}
+
+		exynos2200_g3d_save_regs(pd);
+
+		dev_info(pd->dev, "power off: saving the access controller\n");
+		err = exynos_pd_access_controller_power_id(pd, false, &id);
+		if (err) {
+			dev_err(pd->dev, "SMC before power-off failed: %d\n",
+				err);
+			return err;
+		}
+		exynos_pd_s2mpu(pd, false, id);
+
+		err = exynos_pd_run_ops(pd, "off", exynos2200_g3d_off_seq,
+					ARRAY_SIZE(exynos2200_g3d_off_seq));
+		if (err)
+			return err;
+
+		dev_info(pd->dev, "power off\n");
+		return 0;
+	}
+
+	err = exynos_pd_run_ops(pd, "on", exynos2200_g3d_on_seq,
+				ARRAY_SIZE(exynos2200_g3d_on_seq));
+	if (err)
+		return err;
+
+	/*
+	 * Read only: what the vendor kernel reads after a power-on
+	 * (cal_pd_status() in exynos_pd_power_on_post(), drivers/soc/samsung/
+	 * exynos-pd/exynos-pd.c), and the power controller's GPU_READY, which
+	 * the vendor GPU driver polls after its own power-on
+	 * (__vangogh_lite_ifpo_power_on() in sgpu's vangogh_lite_gc.c). Not
+	 * waited for: the vendor's power domain does not.
+	 */
+	err = regmap_read(pmu, EXYNOS2200_PMU_G3DCORE_STATUS, &status);
+	if (!err)
+		err = regmap_read(g3d, EXYNOS2200_G3D_PWRCTL_STATUS, &pwrctl);
+	if (err)
+		return err;
+	dev_info(pd->dev, "G3DCORE_STATUS %#x, BG3D_PWRCTL_STATUS %#x (GPU_READY %u)\n",
+		 status, pwrctl,
+		 !!(pwrctl & EXYNOS2200_G3D_PWRCTL_GPU_READY));
+	if (!(status & BIT(0))) {
+		dev_err(pd->dev, "the PMU says the domain is off; refused\n");
+		return -EIO;
+	}
+
+	if (seq_stop_after == 1) {
+		dev_info(pd->dev, "stopping after the power-on sequence as asked\n");
+		return -ECANCELED;
+	}
+
+	dev_info(pd->dev, "restoring the access controller (SMC %#x, %d, %pa, %d)\n",
+		 EXYNOS_SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
+		 &(phys_addr_t){ pd->ac_pa + pd->cfg->smc_offset },
+		 EXYNOS_RUNTIME_PM_TZPC_GROUP);
+	err = exynos_pd_access_controller_power_id(pd, true, &id);
+	if (err) {
+		/*
+		 * As the vendor kernel: an error, and nothing more is done.
+		 * The block's registers past the access controller must not be
+		 * touched; the domain is left on.
+		 */
+		dev_err(pd->dev, "SMC after power-on failed: %d; domain left on, refused\n",
+			err);
+		return -EIO;
+	}
+
+	exynos_pd_s2mpu(pd, true, id);
+
+	if (seq_stop_after == 2) {
+		dev_info(pd->dev, "stopping after the SMC as asked\n");
+		return -ECANCELED;
+	}
+
+	if (pd->first_on) {
+		err = exynos_pd_run_ops(pd, "cmu_init",
+					exynos2200_g3d_cmu_init_seq,
+					ARRAY_SIZE(exynos2200_g3d_cmu_init_seq));
+		if (err)
+			return err;
+		pd->first_on = false;
+	} else {
+		err = exynos2200_g3d_restore_regs(pd);
+		if (err)
+			return err;
+	}
+
+	dev_info(pd->dev, "power on\n");
+	return 0;
+}
+
+/* A syscon of the domain's node, and its physical base for the log */
+static int exynos2200_g3d_syscon(struct exynos_pm_domain *pd,
+				 enum exynos_pd_seq_block block,
+				 const char *prop, resource_size_t min_size)
+{
+	struct device *dev = pd->dev;
+	struct device_node *np;
+	struct resource res;
+	struct regmap *map;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, prop, 0);
+	if (!np)
+		return dev_err_probe(dev, -EINVAL, "missing %s\n", prop);
+
+	ret = of_address_to_resource(np, 0, &res);
+	if (!ret && resource_size(&res) < min_size)
+		ret = -EINVAL;
+	map = ret ? NULL : syscon_node_to_regmap(np);
+	of_node_put(np);
+	if (ret)
+		return dev_err_probe(dev, ret, "%s: bad or too small\n", prop);
+	if (IS_ERR(map))
+		return dev_err_probe(dev, PTR_ERR(map), "%s: no regmap\n", prop);
+
+	pd->seq_regmap[block] = map;
+	pd->seq_pa[block] = res.start;
+
+	return 0;
+}
+
+/*
+ * Mappings and reads only: the PMU (the parent's regmap), CMU_G3DCORE, the
+ * G3D block's syscon, and the chip's product id and revision.
+ */
+static int exynos2200_g3d_probe(struct exynos_pm_domain *pd)
+{
+	struct device *dev = pd->dev;
+	struct device_node *np;
+	void __iomem *chipid;
+	u32 pro_id, rev, main_rev, sub_rev;
+	int ret;
+
+	pd->seq_regmap[EXYNOS_PD_SEQ_PMU] = pd->regmap;
+
+	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_CMU, "samsung,cmu-syscon",
+				    EXYNOS2200_G3D_DELAYMUX + 4);
+	if (ret)
+		return ret;
+
+	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_G3D, "samsung,sysreg",
+				    EXYNOS2200_G3D_SYSCON_SIZE);
+	if (ret)
+		return ret;
+
+	if (!of_property_present(dev->of_node, "samsung,dtzpc"))
+		return dev_err_probe(dev, -EINVAL, "missing samsung,dtzpc\n");
+
+	/*
+	 * The product id and revision as the vendor kernel reads them
+	 * (drv_data_s5e9925 and exynos_chipid_get_chipid_info() in
+	 * drivers/soc/samsung/exynos-chipid_v2.c: PRO_ID at 0x0, masked with
+	 * EXYNOS_SOC_MASK, must be S5E9925_SOC_ID; main revision in bits 23:20
+	 * and sub revision in bits 19:16 of 0x10), from the always-on chip-id
+	 * block at 0x10000000, read here because the chip-id driver may not
+	 * have probed yet. Only a known chip whose revision selects the EVT1.1
+	 * sequences in s5e9925_cal_data_init() is accepted.
+	 */
+	np = of_find_compatible_node(NULL, NULL, "samsung,exynos2200-chipid");
+	chipid = np ? of_iomap(np, 0) : NULL;
+	of_node_put(np);
+	if (!chipid)
+		return dev_err_probe(dev, -ENODEV, "no chip-id registers\n");
+	pro_id = readl(chipid + EXYNOS2200_CHIPID_PRO_ID);
+	rev = readl(chipid + EXYNOS2200_CHIPID_REV);
+	iounmap(chipid);
+
+	main_rev = FIELD_GET(EXYNOS2200_CHIPID_MAIN_REV, rev);
+	sub_rev = FIELD_GET(EXYNOS2200_CHIPID_SUB_REV, rev);
+	if ((pro_id & EXYNOS2200_CHIPID_PRO_MASK) != EXYNOS2200_CHIPID_S5E9925) {
+		pd->evt11 = false;
+		dev_err(dev, "product id %#x is not an Exynos 2200: power-on refused\n",
+			pro_id);
+	} else {
+		pd->evt11 = main_rev && sub_rev;
+		dev_info(dev, "product id %#x, revision EVT%u.%u (%#x): %s\n",
+			 pro_id, main_rev, sub_rev, rev,
+			 pd->evt11 ? "EVT1.1 sequences" :
+			 "EVT1.0 sequences needed, not supported: power-on refused");
+	}
+
+	return 0;
+}
+
+static const struct exynos_pm_domain_config exynos2200_g3d_cfg = {
+	.local_pwr_cfg		= BIT(0),
+	.smc_offset		= 0x0204,
+	.use_parent_regmap	= true,
+	.status_timeout_us	= 200000,
+	.no_smc_at_probe	= true,
+	.s2mpu			= true,
+	.s2mpu_instances	= 50,
+	.power			= exynos2200_g3d_power,
+	.probe			= exynos2200_g3d_probe,
+};
+
 static const struct of_device_id exynos_pm_domain_of_match[] = {
 	{
 		.compatible = "google,gs101-pd",
@@ -637,6 +1220,9 @@ static const struct of_device_id exynos_pm_domain_of_match[] = {
 	}, {
 		.compatible = "samsung,exynos2200-hsi1-pd",
 		.data = &exynos2200_hsi1_cfg,
+	}, {
+		.compatible = "samsung,exynos2200-g3d-pd",
+		.data = &exynos2200_g3d_cfg,
 	}, {
 		.compatible = "samsung,exynos4210-pd",
 		.data = &exynos4210_cfg,
@@ -743,6 +1329,7 @@ static int exynos_pd_probe(struct platform_device *pdev)
 					     "failed to acquire PMU regmap\n");
 
 		pd->configuration_reg = res->start - pres->start;
+		pd->seq_pa[EXYNOS_PD_SEQ_PMU] = pres->start;
 		pd->status_reg = res->start - pres->start;
 	} else {
 		void __iomem *base;
@@ -791,6 +1378,11 @@ static int exynos_pd_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -EINVAL,
 					     "missing samsung,dtzpc\n");
 	}
+	if (pd->cfg->probe) {
+		ret = pd->cfg->probe(pd);
+		if (ret)
+			return ret;
+	}
 	pd->configuration_reg += 0;
 	pd->status_reg += 4;
 
@@ -822,6 +1414,10 @@ static int exynos_pd_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to read status\n");
 
 	on = val & pd->cfg->local_pwr_cfg;
+	pd->first_on = !on;
+	if (pd->cfg->power)
+		dev_info(dev, "%s at probe (status %#x)\n", on ? "on" : "off",
+			 val);
 
 	if (pd->cfg->s2mpu && s2mpu_pd_bitmap == EXYNOS_HVC_UNK) {
 		struct arm_smccc_res res;
