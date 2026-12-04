@@ -106,7 +106,7 @@ MODULE_PARM_DESC(timeout_us, "Stage 5 RLC autoload poll, in us (default 100000, 
 
 static unsigned int mmio_index;
 module_param(mmio_index, uint, 0444);
-MODULE_PARM_DESC(mmio_index, "reg entry of the GC window, 0x16e00000 (default 0)");
+MODULE_PARM_DESC(mmio_index, "reg entry of the GC window 0x16e00000 when there is no reg-names \"smn\" (default 0)");
 
 struct xclipse_fwtest {
 	struct device *dev;
@@ -173,6 +173,7 @@ static int xclipse_fwtest_run(struct xclipse_fwtest *t)
 	struct device *dev = t->dev;
 	enum xclipse_fw_auth how;
 	const struct firmware *fw;
+	u32 rev;
 	int r;
 
 	if (!strcmp(auth, "hvc"))
@@ -229,7 +230,16 @@ static int xclipse_fwtest_run(struct xclipse_fwtest *t)
 	/* Stage 3: first GPU register reads */
 	xclipse_trace(dev, "about to read GRBM_CHIP_REVISION (%#llx, first GPU access)",
 		      (u64)t->mmio_phys + XCLIPSE_GRBM_CHIP_REVISION);
-	xclipse_print_chip_rev(dev, readl(t->mmio + XCLIPSE_GRBM_CHIP_REVISION));
+	rev = readl(t->mmio + XCLIPSE_GRBM_CHIP_REVISION);
+	xclipse_print_chip_rev(dev, rev);
+	/*
+	 * Only one image exists (no EVT variants are ever requested by the
+	 * vendor driver), so the revision selects nothing; a mismatch with the
+	 * image's chip-rev field (inferred meaning) is reported, not acted on.
+	 */
+	if (rev != t->info.chip_rev)
+		dev_warn(dev, "GRBM_CHIP_REVISION %#x differs from the image's chip-rev field %#x\n",
+			 rev, t->info.chip_rev);
 	xclipse_trace(dev, "about to read RLC_RLCS_BOOTLOAD_STATUS and CP_STAT");
 	dev_info(dev, "before boot: RLC_RLCS_BOOTLOAD_STATUS %#x CP_STAT %#x\n",
 		 readl(t->mmio + XCLIPSE_RLC_RLCS_BOOTLOAD_STATUS),
@@ -276,9 +286,12 @@ static int xclipse_fwtest_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	t->dev = dev;
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, mmio_index);
+	/* WS-0 binding: reg-names "smn" (the GC window), else mmio_index */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "smn");
 	if (!res)
-		return dev_err_probe(dev, -EINVAL, "no reg entry %u\n", mmio_index);
+		res = platform_get_resource(pdev, IORESOURCE_MEM, mmio_index);
+	if (!res)
+		return dev_err_probe(dev, -EINVAL, "no reg entry \"smn\" or %u\n", mmio_index);
 	if (res->start != XCLIPSE_GC_MMIO_PHYS)
 		return dev_err_probe(dev, -EINVAL, "reg entry %u is %pR, not the GC window %#x\n",
 				     mmio_index, res, XCLIPSE_GC_MMIO_PHYS);

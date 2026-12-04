@@ -326,6 +326,7 @@ int xclipse_fw_authenticate(struct device *dev,
 	arm_smccc_hvc(XCLIPSE_HVC_VERIFY_SUBSYSTEM_FW,
 		      ((u64)XCLIPSE_S2MPU_FW_ID << 32) | XCLIPSE_S2MPU_G3D_TMR,
 		      info->base, info->bin_size, info->mem_size, 0, 0, 0, &res);
+	dev_info(dev, "xclipse fw: HVC verify returned %#lx\n", res.a0);
 	if (res.a0) {
 		dev_err(dev, "xclipse fw: signature check failed: %#lx (%s)\n",
 			res.a0, xclipse_fw_s2mpu_err(res.a0));
@@ -337,6 +338,7 @@ int xclipse_fw_authenticate(struct device *dev,
 		 XCLIPSE_HVC_REQUEST_FW_STAGE2_AP, XCLIPSE_S2MPU_G3D_TMR);
 	arm_smccc_hvc(XCLIPSE_HVC_REQUEST_FW_STAGE2_AP, XCLIPSE_S2MPU_G3D_TMR,
 		      0, 0, 0, 0, 0, 0, &res);
+	dev_info(dev, "xclipse fw: HVC stage-2 returned %#lx\n", res.a0);
 	if (res.a0) {
 		dev_err(dev, "xclipse fw: stage-2 access request failed: %#lx (%s)\n",
 			res.a0, xclipse_fw_s2mpu_err(res.a0));
@@ -451,6 +453,11 @@ int xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
 }
 
 #ifndef XCLIPSE_FW_STANDALONE
+static char *xclipse_fw_auth = "hvc";
+module_param(xclipse_fw_auth, charp, 0444);
+MODULE_PARM_DESC(xclipse_fw_auth,
+		 "Xclipse 920 TMR hand-off: hvc (stock: HVC 0xc6000110 verify + 0xc6000111 stage-2, default) or smc (SMC 0x82000520(0x10000, base, size), the vendor's non-S2MPU path)");
+
 /**
  * xclipse_fw_load - S4: place the signed image in the TMR and have it verified
  * @adev: amdgpu device on the Xclipse platform device; GPU powered
@@ -484,7 +491,15 @@ int xclipse_fw_load(struct amdgpu_device *adev)
 	if (r)
 		return r;
 
-	r = xclipse_fw_authenticate(adev->dev, &info, XCLIPSE_FW_AUTH_HVC);
+	if (adev->rmmio)
+		dev_info(adev->dev, "xclipse fw: GRBM_CHIP_REVISION %#x (image chip-rev field %#x)\n",
+			 readl(adev->rmmio + XCLIPSE_GRBM_CHIP_REVISION),
+			 info.chip_rev);
+
+	if (!strcmp(xclipse_fw_auth, "smc"))
+		r = xclipse_fw_authenticate(adev->dev, &info, XCLIPSE_FW_AUTH_SMC);
+	else
+		r = xclipse_fw_authenticate(adev->dev, &info, XCLIPSE_FW_AUTH_HVC);
 	if (r)
 		return r;
 
