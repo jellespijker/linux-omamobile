@@ -255,6 +255,11 @@ struct exynos_pm_domain_config {
 	unsigned int status_timeout_us;
 	/* No test call into the firmware at probe: the domain may be off */
 	bool no_smc_at_probe;
+	/*
+	 * Register the domain with genpd as off whatever the PMU says, so
+	 * that the first consumer runs the whole power-on sequence (CHUB)
+	 */
+	bool init_off;
 	/* The block's bus masters are behind an S2MPU the hypervisor owns */
 	bool s2mpu;
 	/* How many S2MPU instances the hypervisor has, for fault reporting */
@@ -1916,6 +1921,292 @@ static const struct exynos_pm_domain_config exynos2200_vts_cfg = {
 	.probe			= exynos2200_pmucal_probe,
 };
 
+/*
+ * Exynos 2200 (s5e9925), the sensor hub block CHUB with its CPU held in
+ * reset: CMU_CHUB (0x14800000), its serial blocks (USI_CHUB0-3,
+ * SPI_I2C_CHUB0/1, I2C_CHUB, I3C_CHUB at 0x1495xxxx-0x149cxxxx), GPIO_CHUB
+ * (0x149d0000) and SYSREG_CHUB (0x149e0000). The stock tree has no
+ * power-domain node for it: the vendor nanohub driver switches it on
+ * itself before it starts the hub. The motion and environment sensors are
+ * on CHUB's own pads and serial blocks, not on CMGP (the hub firmware's
+ * USI/I2C channel tables; device/r0s/tests/sensors-s1.sh), so an AP that
+ * wants to talk to them with the hub stopped needs this domain.
+ *
+ * Every register and value is from the vendor kernel for this SoC
+ * (GPL-2.0), drivers/soc/samsung/cal-if/s5e9925/pmucal/:
+ *
+ *  on:  flexpmu_cal_local_s5e9925.h chub_on (CHUB_CONFIGURATION,
+ *       CHUB_STATUS), then the rest of pmucal_chub_s5e9925.h
+ *       chub_reset_release_config: CHUB_OPTION bit 2 cleared (the block's
+ *       reset, not the CPU's) and CHUB_OUT bit 11 set (as AUD_OUT bit 11:
+ *       the pads' retention released). Never chub_reset_release
+ *       (CHUB_CPU_CONFIGURATION 0x3840): the hub's CPU stays in reset.
+ *       Then the access controller: the vendor nanohub driver's
+ *       contexthub_set_baaw() (chub_bootup.c) calls
+ *       exynos_smc(SMC_CMD_CONN_IF 0x82000710, EXYNOS_CHUB 2 << 32 |
+ *       EXYNOS_SET_CONN_TZPC 0, 0, 0) right after
+ *       chub_reset_release_config, before it touches the block (it is
+ *       not the PREPARE_PD_ONOFF call of the other domains, and there is
+ *       no S2MPU call: the hypervisor's CHUB entry is the hub's own bus
+ *       master, which stays stopped). Then chub_cmu_init at the first
+ *       power-on, else the restore of chub_save.
+ *  off: chub_save (without its PMUCAL_READ entries), then
+ *       pmucal_chub_s5e9925.h chub_reset_assert's CHUB_OPTION bit 2, then
+ *       flexpmu chub_off. Refused unless chub_off_allowed is set.
+ *
+ * Bring-up: the domain is registered as off and every power-on is refused
+ * until chub_on_allowed is set, so that its consumers (pinctrl_chub, the
+ * CHUB serial blocks) defer at boot and nothing touches CHUB before the
+ * staged test asks for it. A power-on is also refused while the CHUB/VTS
+ * bus domain is off (PMU CHUBVTS_STATUS 0x2184, flexpmu chubvts_status)
+ * or the hub's CPU runs (CHUB_CPU_STATUS 0x3844 bit 0): that hub owns the
+ * buses. seq_stop_after (1: after the PMU, 2: after the SMC) and
+ * trace_delay_ms apply as for G3D.
+ */
+static bool chub_on_allowed;
+module_param(chub_on_allowed, bool, 0644);
+MODULE_PARM_DESC(chub_on_allowed,
+		 "Exynos 2200: let the CHUB (sensor hub) domain be switched on (bring-up)");
+
+static bool chub_off_allowed;
+module_param(chub_off_allowed, bool, 0644);
+MODULE_PARM_DESC(chub_off_allowed,
+		 "Exynos 2200: let the CHUB (sensor hub) domain be switched off (bring-up)");
+
+#define EXYNOS2200_SMC_CMD_CONN_IF		0x82000710
+#define EXYNOS2200_CONN_IF_CHUB			2ULL
+#define EXYNOS2200_CONN_IF_SET_TZPC		0
+
+#define EXYNOS2200_PMU_CHUBVTS_STATUS		0x2184
+#define EXYNOS2200_PMU_CHUB_CPU_STATUS		0x3844
+
+/* chub_on, then chub_reset_release_config's last two steps */
+static const struct exynos_pd_seq exynos2200_chub_on_seq[] = {
+	PD_SEQ(WRITE, "CHUB_CONFIGURATION", PMU, 0x1b00, BIT(0), 0x1),
+	PD_SEQ(WAIT, "CHUB_STATUS", PMU, 0x1b04, BIT(0), 0x1),
+	PD_SEQ(WRITE, "CHUB_OPTION", PMU, 0x1b0c, BIT(2), 0x0),
+	PD_SEQ(WRITE, "CHUB_OUT", PMU, 0x1b20, BIT(11), BIT(11)),
+};
+
+/* chub_cmu_init */
+static const struct exynos_pd_seq exynos2200_chub_cmu_init_seq[] = {
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CHUB_TIMER", CMU, 0x1000, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_NOC", CMU, 0x1004, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_I2C", CMU, 0x1008, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_SPI_I2C0", CMU, 0x100c, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_SPI_I2C1", CMU, 0x1010, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_SPI_MS_CTRL", CMU, 0x1014, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_USI0", CMU, 0x1018, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_USI1", CMU, 0x101c, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_USI2", CMU, 0x1020, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_CHUB_USI3", CMU, 0x1024, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_I2C", CMU, 0x1804, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_NOC", CMU, 0x1808, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_SPI_I2C0", CMU, 0x180c, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_SPI_I2C1", CMU, 0x1810, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_SPI_MS_CTRL", CMU, 0x1814, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_USI0", CMU, 0x1818, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_USI1", CMU, 0x181c, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_USI2", CMU, 0x1820, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CHUB_USI3", CMU, 0x1824, 0x1f, 0x0),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_CHUB_NOC_USER", CMU, 0x0600, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_CHUB_PERI_USER", CMU, 0x0610, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_CHUB_RCO_USER", CMU, 0x0620, BIT(4), 0x10),
+	PD_SEQ(WRITE, "CHUB_CMU_CHUB_CONTROLLER_OPTION", CMU, 0x0800, 0xff000000, 0xf1000000),
+	PD_SEQ(WRITE, "BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104, U32_MAX, 0xffffffff),
+	PD_SEQ(WRITE, "MEMCLK", SYSREG, 0x0108, BIT(0), 0x0),
+};
+
+/* chub_save, without the PMUCAL_READ entries */
+static const struct exynos_pd_seq exynos2200_chub_save_seq[] = {
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_I2C", CMU, 0x1804),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_NOC", CMU, 0x1808),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_SPI_I2C0", CMU, 0x180c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_SPI_I2C1", CMU, 0x1810),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_SPI_MS_CTRL", CMU, 0x1814),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_USI0", CMU, 0x1818),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_USI1", CMU, 0x181c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_USI2", CMU, 0x1820),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CHUB_USI3", CMU, 0x1824),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_CHUB_NOC_USER", CMU, 0x0600),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_CHUB_PERI_USER", CMU, 0x0610),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_CHUB_RCO_USER", CMU, 0x0620),
+	PD_SAVE("QCH_CON_MAILBOX_CHUB_ABOX_QCH", CMU, 0x3018),
+	PD_SAVE("QCH_CON_APBIF_CHUB_COMBINE_WAKEUP_SRC_QCH", CMU, 0x302c),
+	PD_SAVE("QCH_CON_APBIF_GPIO_CHUB_QCH", CMU, 0x3030),
+	PD_SAVE("QCH_CON_CHUB_CMU_CHUB_QCH", CMU, 0x3048),
+	PD_SAVE("QCH_CON_CM4_CHUB_QCH_CPU", CMU, 0x304c),
+	PD_SAVE("QCH_CON_I2C_CHUB_QCH", CMU, 0x305c),
+	PD_SAVE("QCH_CON_I3C_CHUB_QCH_P", CMU, 0x3060),
+	PD_SAVE("QCH_CON_I3C_CHUB_QCH_S", CMU, 0x3064),
+	PD_SAVE("QCH_CON_MAILBOX_CHUB_DNC_QCH", CMU, 0x306c),
+	PD_SAVE("QCH_CON_PWM_CHUB_QCH", CMU, 0x3070),
+	PD_SAVE("QCH_CON_LH_AXI_MI_IP_VC2CHUB_QCH", CMU, 0x3078),
+	PD_SAVE("QCH_CON_LH_AXI_SI_ID_CHUB2VC_QCH", CMU, 0x3080),
+	PD_SAVE("QCH_CON_SPI_I2C_CHUB0_QCH", CMU, 0x3084),
+	PD_SAVE("QCH_CON_SPI_I2C_CHUB1_QCH", CMU, 0x3088),
+	PD_SAVE("QCH_CON_SPI_MULTI_SLV_Q_CTRL_CHUB_QCH", CMU, 0x308c),
+	PD_SAVE("QCH_CON_SYSREG_CHUB_QCH", CMU, 0x3094),
+	PD_SAVE("QCH_CON_SYSREG_COMBINE_CHUB2APM_QCH", CMU, 0x3098),
+	PD_SAVE("QCH_CON_SYSREG_COMBINE_CHUB2AP_QCH", CMU, 0x309c),
+	PD_SAVE("QCH_CON_TIMER_CHUB_QCH", CMU, 0x30a0),
+	PD_SAVE("QCH_CON_USI_CHUB0_QCH", CMU, 0x30a4),
+	PD_SAVE("QCH_CON_USI_CHUB1_QCH", CMU, 0x30a8),
+	PD_SAVE("QCH_CON_USI_CHUB2_QCH", CMU, 0x30ac),
+	PD_SAVE("QCH_CON_USI_CHUB3_QCH", CMU, 0x30b0),
+	PD_SAVE("QCH_CON_WDT_CHUB_QCH", CMU, 0x30b4),
+	PD_SAVE("CHUB_CMU_CHUB_CONTROLLER_OPTION", CMU, 0x0800),
+	PD_SAVE("BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104),
+	PD_SAVE("MEMCLK", SYSREG, 0x0108),
+};
+
+/*
+ * chub_off with chub_reset_assert's CHUB_OPTION bit 2 before the PMU
+ * steps (the CMU is written while the block is still out of reset)
+ */
+static const struct exynos_pd_seq exynos2200_chub_off_seq[] = {
+	PD_SEQ(WRITE, "CHUB_CMU_CHUB_CONTROLLER_OPTION", CMU, 0x0800, BIT(24), 0x0),
+	PD_SEQ(WRITE, "CHUB_OPTION", PMU, 0x1b0c, BIT(2), BIT(2)),
+	PD_SEQ(WRITE, "CHUB_CONFIGURATION", PMU, 0x1b00, BIT(0), 0x0),
+	PD_SEQ(WAIT, "CHUB_STATUS", PMU, 0x1b04, BIT(0), 0x0),
+};
+
+/* Highest offsets used: CMU_CHUB 0x30b4, SYSREG_CHUB 0x108 */
+static const struct exynos_pd_pmucal exynos2200_chub_pmucal =
+	EXYNOS_PD_PMUCAL(exynos2200_chub, 0x30b8, 0x10c);
+
+static int exynos2200_chub_power(struct exynos_pm_domain *pd, bool power_on)
+{
+	const struct exynos_pd_pmucal *p = pd->cfg->pmucal;
+	struct arm_smccc_res res;
+	unsigned int bus, cpu;
+	int err;
+
+	if (!power_on) {
+		if (!chub_off_allowed) {
+			dev_info(pd->dev, "power-off refused: chub_off_allowed is not set\n");
+			return -EBUSY;
+		}
+
+		exynos2200_pmucal_save(pd);
+
+		err = exynos_pd_run_ops(pd, "off", p->off, p->num_off);
+		if (err)
+			return err;
+
+		dev_info(pd->dev, "power off\n");
+		return 0;
+	}
+
+	if (!chub_on_allowed) {
+		dev_info(pd->dev, "power-on refused: chub_on_allowed is not set\n");
+		return -EAGAIN;
+	}
+
+	/* The PMU is always reachable */
+	err = regmap_read(pd->regmap, EXYNOS2200_PMU_CHUBVTS_STATUS, &bus);
+	if (!err)
+		err = regmap_read(pd->regmap, EXYNOS2200_PMU_CHUB_CPU_STATUS,
+				  &cpu);
+	if (err)
+		return err;
+
+	dev_info(pd->dev, "CHUBVTS_STATUS %#x, CHUB_CPU_STATUS %#x\n", bus, cpu);
+	if (!(bus & BIT(0))) {
+		dev_err(pd->dev, "power-on refused: the CHUB/VTS bus domain is off\n");
+		return -ENODEV;
+	}
+	if (cpu & BIT(0)) {
+		dev_err(pd->dev, "power-on refused: the hub's CPU runs and owns the buses\n");
+		return -EBUSY;
+	}
+
+	err = exynos_pd_run_ops(pd, "on", p->on, p->num_on);
+	if (err)
+		return err;
+
+	if (seq_stop_after == 1) {
+		dev_info(pd->dev, "stopping after the PMU as asked\n");
+		return -ECANCELED;
+	}
+
+	dev_info(pd->dev, "setting the access controller (SMC %#x, %#llx, 0, 0)\n",
+		 EXYNOS2200_SMC_CMD_CONN_IF,
+		 EXYNOS2200_CONN_IF_CHUB << 32 | EXYNOS2200_CONN_IF_SET_TZPC);
+	exynos_pd_trace();
+	arm_smccc_smc(EXYNOS2200_SMC_CMD_CONN_IF,
+		      EXYNOS2200_CONN_IF_CHUB << 32 | EXYNOS2200_CONN_IF_SET_TZPC,
+		      0, 0, 0, 0, 0, 0, &res);
+	dev_info(pd->dev, "SMC returned %#lx\n", res.a0);
+	if (res.a0) {
+		/*
+		 * The block's registers must not be touched without it; the
+		 * domain is left on (the PMU's side is harmless) and refused.
+		 */
+		dev_err(pd->dev, "access controller SMC failed: %#lx; refused\n",
+			res.a0);
+		return -EIO;
+	}
+
+	if (seq_stop_after == 2) {
+		dev_info(pd->dev, "stopping after the SMC as asked\n");
+		return -ECANCELED;
+	}
+
+	if (pd->first_on) {
+		err = exynos_pd_run_ops(pd, "cmu_init", p->cmu_init,
+					p->num_cmu_init);
+		if (err)
+			return err;
+		pd->first_on = false;
+	} else {
+		err = exynos2200_pmucal_restore(pd);
+		if (err)
+			return err;
+	}
+
+	dev_info(pd->dev, "power on\n");
+	return 0;
+}
+
+/* Mappings only, as exynos2200_pmucal_probe(), with no access controller */
+static int exynos2200_chub_probe(struct exynos_pm_domain *pd)
+{
+	const struct exynos_pd_pmucal *p = pd->cfg->pmucal;
+	struct device *dev = pd->dev;
+	int ret;
+
+	pd->seq_regmap[EXYNOS_PD_SEQ_PMU] = pd->regmap;
+
+	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_CMU, "samsung,cmu-syscon",
+				    p->cmu_size);
+	if (ret)
+		return ret;
+
+	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_SYSREG, "samsung,sysreg",
+				    p->sysreg_size);
+	if (ret)
+		return ret;
+
+	pd->save_buf = devm_kcalloc(dev, p->num_save, sizeof(*pd->save_buf),
+				    GFP_KERNEL);
+	if (!pd->save_buf)
+		return -ENOMEM;
+
+	return 0;
+}
+
+static const struct exynos_pm_domain_config exynos2200_chub_cfg = {
+	.local_pwr_cfg		= BIT(0),
+	.use_parent_regmap	= true,
+	.status_timeout_us	= 200000,
+	.no_smc_at_probe	= true,
+	.init_off		= true,
+	.pmucal			= &exynos2200_chub_pmucal,
+	.power			= exynos2200_chub_power,
+	.probe			= exynos2200_chub_probe,
+};
+
 static const struct of_device_id exynos_pm_domain_of_match[] = {
 	{
 		.compatible = "google,gs101-pd",
@@ -1932,6 +2223,9 @@ static const struct of_device_id exynos_pm_domain_of_match[] = {
 	}, {
 		.compatible = "samsung,exynos2200-vts-pd",
 		.data = &exynos2200_vts_cfg,
+	}, {
+		.compatible = "samsung,exynos2200-chub-pd",
+		.data = &exynos2200_chub_cfg,
 	}, {
 		.compatible = "samsung,exynos4210-pd",
 		.data = &exynos4210_cfg,
@@ -2127,6 +2421,10 @@ static int exynos_pd_probe(struct platform_device *pdev)
 	if (pd->cfg->power)
 		dev_info(dev, "%s at probe (status %#x)\n", on ? "on" : "off",
 			 val);
+	if (pd->cfg->init_off) {
+		on = 0;
+		pd->first_on = true;
+	}
 
 	if (pd->cfg->s2mpu && s2mpu_pd_bitmap == EXYNOS_HVC_UNK) {
 		struct arm_smccc_res res;
