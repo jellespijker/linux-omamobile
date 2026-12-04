@@ -100,6 +100,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -490,19 +491,91 @@ static void slif_clk_disable(struct slif *slif, enum slif_clk_id id)
 	clk_disable_unprepare(slif->clks[id]);
 }
 
+/*
+ * The vendor's clk_set_rate() on a mux is cal-if's ra_set_mux_rate()
+ * (drivers/soc/samsung/cal-if/ra.c): it selects the parent whose rate equals
+ * the request, else the nearest one. This kernel registers most of these
+ * muxes with CLK_SET_RATE_NO_REPARENT, where clk_set_rate() leaves the parent
+ * alone: the CMU_AUD DMIC0/1 USER muxes stayed on OSC (76.8 MHz, aud_cmu_init
+ * PLL_CON0 0x640/0x650 bit 4 = 0) and the decimators never saw the VTS DMIC
+ * clock. So pick the parent the same way, then set the rate.
+ */
+static int slif_mux_select(struct slif *slif, enum slif_clk_id id,
+			   unsigned long rate)
+{
+	struct clk_hw *hw = __clk_get_hw(slif->clks[id]);
+	struct clk_hw *parent, *best = NULL;
+	unsigned long prate, diff, best_diff = ULONG_MAX;
+	unsigned int i, n = clk_hw_get_num_parents(hw);
+	struct clk *pclk;
+	int ret;
+
+	for (i = 0; i < n; i++) {
+		parent = clk_hw_get_parent_by_index(hw, i);
+		if (!parent)
+			continue;
+		prate = clk_hw_get_rate(parent);
+		diff = prate > rate ? prate - rate : rate - prate;
+		if (diff < best_diff) {
+			best_diff = diff;
+			best = parent;
+		}
+		if (!diff)
+			break;
+	}
+	if (!best || best == clk_hw_get_parent(hw))
+		return 0;
+
+	slif_announce(slif, "clock %s: parent %s", slif_clk_names[id],
+		      clk_hw_get_name(best));
+	pclk = clk_hw_get_clk(best, "slif");
+	if (IS_ERR(pclk))
+		return PTR_ERR(pclk);
+	ret = clk_set_parent(slif->clks[id], pclk);
+	clk_put(pclk);
+	dev_info(slif->dev, "clock %s: parent %s (%lu Hz)%s\n", slif_clk_names[id],
+		 clk_hw_get_name(best), clk_hw_get_rate(best),
+		 ret ? ": set_parent failed" : "");
+	return ret;
+}
+
+static bool slif_clk_is_mux(enum slif_clk_id id)
+{
+	switch (id) {
+	case CLK_SLIF_SRC:
+	case CLK_MUX_DMIC_AUD0:
+	case CLK_MUX_DMIC_AUD1:
+	case CLK_MUX_DMIC_AUD:
+	case CLK_MUX_SERIAL_LIF:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int slif_clk_set_rate(struct slif *slif, enum slif_clk_id id,
 			     unsigned long rate)
 {
+	unsigned long got;
 	int ret;
+
+	if (slif_clk_is_mux(id)) {
+		ret = slif_mux_select(slif, id, rate);
+		if (ret)
+			return ret;
+	}
 
 	slif_announce(slif, "clock %s: set rate %lu", slif_clk_names[id], rate);
 	ret = clk_set_rate(slif->clks[id], rate);
+	got = clk_get_rate(slif->clks[id]);
 	dev_info(slif->dev, "clock %s: asked %lu Hz, now %lu Hz%s\n",
-		 slif_clk_names[id], rate, clk_get_rate(slif->clks[id]),
-		 ret ? " (set_rate failed)" : "");
+		 slif_clk_names[id], rate, got, ret ? " (set_rate failed)" : "");
 	if (ret)
 		dev_err(slif->dev, "clock %s: set_rate failed: %d\n",
 			slif_clk_names[id], ret);
+	else if ((got > rate ? got - rate : rate - got) > rate / 1000)
+		dev_warn(slif->dev, "clock %s: off by more than 0.1%%\n",
+			 slif_clk_names[id]);
 	return ret;
 }
 
@@ -936,6 +1009,9 @@ static int slif_dai_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
+	dev_info(slif->dev, "format 0x%x: dsp_a, %s bit clock, SLIF clock provider\n",
+		 fmt, (fmt & SND_SOC_DAIFMT_INV_MASK) == SND_SOC_DAIFMT_IB_NF ?
+		 "inverted" : "normal");
 	guard(mutex)(&slif->lock);
 	slif->fmt = fmt;
 	return 0;
@@ -1286,7 +1362,9 @@ DEFINE_DEBUGFS_ATTRIBUTE(slif_test_fops, slif_test_get, slif_test_set, "%llu\n")
 static int slif_regs_show(struct seq_file *m, void *unused)
 {
 	struct slif *slif = m->private;
+	struct regulator *reg;
 	unsigned int off, d;
+	int ret;
 
 	guard(mutex)(&slif->lock);
 	seq_printf(m, "stage %d (%s)\n", slif->stage, slif_stage_names[slif->stage]);
@@ -1314,11 +1392,28 @@ static int slif_regs_show(struct seq_file *m, void *unused)
 				   slif_readl(slif, slif->sfr_base, "SLIF",
 					      SLIF_MSIF_FIFO(off)));
 
-	if (slif->stage >= SLIF_STAGE_PARAMS)
-		for (d = 0; d < CLK_NUM; d++)
-			if (slif->clks[d])
-				seq_printf(m, "clock %s: %lu Hz\n", slif_clk_names[d],
-					   clk_get_rate(slif->clks[d]));
+	/* The clock framework's view: rates and parents, no CMU reads */
+	for (d = 0; d < CLK_NUM; d++) {
+		struct clk_hw *hw;
+
+		if (!slif->clks[d])
+			continue;
+		hw = __clk_get_hw(slif->clks[d]);
+		seq_printf(m, "clock %s: %lu Hz, parent %s\n", slif_clk_names[d],
+			   clk_get_rate(slif->clks[d]),
+			   clk_hw_get_parent(hw) ?
+			   clk_hw_get_name(clk_hw_get_parent(hw)) : "none");
+	}
+
+	reg = regulator_get(slif->dev, "micbias");
+	if (!IS_ERR(reg)) {
+		ret = regulator_is_enabled(reg);
+		seq_printf(m, "micbias: %s\n", ret > 0 ? "on" : ret ? "error" : "off");
+		regulator_put(reg);
+	}
+
+	seq_printf(m, "format 0x%x, %u TDM slots, %s\n", slif->fmt, slif->slots,
+		   slif->card_open ? "card stream" : "self test");
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(slif_regs);
