@@ -5693,12 +5693,25 @@ module_param(xclipse_boot_tries, uint, 0444);
 MODULE_PARM_DESC(xclipse_boot_tries,
 		 "Xclipse 920: attempts of the RLC start SMC; >1 adds the vendor's GC reset hold between attempts (default 1, vendor 10)");
 
-static int gfx_v10_0_xclipse_fw_boot(struct amdgpu_device *adev)
+/*
+ * @tries: 0 for the bring-up default (amdgpu.xclipse_boot_tries); runtime
+ * resume passes the vendor's 10. @cold: the power domain was really off, so
+ * the GC is in reset and is not read on an ALREADY_DONE answer
+ * (xclipse_fw_smc_boot_cold()).
+ */
+static int gfx_v10_0_xclipse_fw_boot(struct amdgpu_device *adev, bool cold,
+				     unsigned int tries)
 {
 #if IS_ENABLED(CONFIG_DRM_AMDGPU_XCLIPSE_FW)
+	if (!tries)
+		tries = xclipse_boot_tries;
+	tries = clamp(tries, 1U, 10U);
+	if (cold)
+		return xclipse_fw_smc_boot_cold(adev->dev, adev->rmmio,
+						adev->rmmio_base, tries,
+						adev->usec_timeout);
 	return xclipse_fw_smc_boot(adev->dev, adev->rmmio, adev->rmmio_base,
-				   clamp(xclipse_boot_tries, 1U, 10U),
-				   adev->usec_timeout);
+				   tries, adev->usec_timeout);
 #else
 	return -ENODEV;
 #endif
@@ -5767,12 +5780,13 @@ void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev)
 	gfx_v10_0_cp_enable(adev, false);
 }
 
-static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev)
+static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev, bool cold,
+				      unsigned int tries)
 {
 	unsigned int i;
 	int r;
 
-	r = gfx_v10_0_xclipse_fw_boot(adev);
+	r = gfx_v10_0_xclipse_fw_boot(adev, cold, tries);
 	if (r) {
 		dev_err(adev->dev, "xclipse: RLC did not start: %d\n", r);
 		return r;
@@ -5801,6 +5815,13 @@ static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev)
 		 adev->gfx.me_fw_version, adev->gfx.mec_fw_version);
 
 	return 0;
+}
+
+/* runtime resume (amdgpu_xclipse_pm.c), before the IP blocks resume */
+int gfx_v10_0_xclipse_runtime_boot(struct amdgpu_device *adev, bool cold,
+				   unsigned int tries)
+{
+	return gfx_v10_0_xclipse_rlc_boot(adev, cold, tries);
 }
 
 static int gfx_v10_0_rlc_resume(struct amdgpu_device *adev)
@@ -7941,13 +7962,15 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
 		 */
 		/*
 		 * First init: the RLC was started in early_init, before any
-		 * other GC access (vendor order). Resume and reset start it
-		 * again here. TODO(WS-D): on resume the GMC and IH blocks are
-		 * resumed before this and touch the GC first; the start must
-		 * move ahead of them, as sgpu's amdgpu_device_resume() does.
+		 * other GC access (vendor order). Runtime resume starts it
+		 * before any IP block resumes (xclipse_pm_runtime_resume(), as
+		 * sgpu's amdgpu_device_resume() runs amdgpu_device_fw_loading()
+		 * first), so only a reset, or a resume that did not come
+		 * through there, starts it here.
 		 */
-		if (adev->in_suspend || amdgpu_in_reset(adev)) {
-			r = gfx_v10_0_xclipse_rlc_boot(adev);
+		if (amdgpu_in_reset(adev) ||
+		    (adev->in_suspend && !adev->in_runpm)) {
+			r = gfx_v10_0_xclipse_rlc_boot(adev, false, 0);
 			if (r)
 				return r;
 		}
@@ -8342,7 +8365,7 @@ static int gfx_v10_0_xclipse_early_init(struct amdgpu_device *adev)
 	 * hw_init on. GFX is the last block, so this runs after every other
 	 * early_init.
 	 */
-	r = gfx_v10_0_xclipse_rlc_boot(adev);
+	r = gfx_v10_0_xclipse_rlc_boot(adev, false, 0);
 	if (r)
 		return r;
 
@@ -10375,6 +10398,13 @@ static int gfx_v10_0_late_init(struct amdgpu_ip_block *ip_block)
 	if (!amdgpu_is_xclipse(adev))
 		return 0;
 
+	/*
+	 * Runtime resume: the clock is set up and amdgpu_device_resume() runs
+	 * the IB tests itself (delayed_init_work, flushed)
+	 */
+	if (adev->in_suspend)
+		return 0;
+
 	/* G3D clock, where sgpu sets its boot level (xclipse_clk_init()) */
 	xclipse_clk_init(adev);
 
@@ -10384,7 +10414,17 @@ static int gfx_v10_0_late_init(struct amdgpu_ip_block *ip_block)
 		return r;
 	}
 
-	return xclipse_stage_done(adev, XCLIPSE_STAGE_TESTS);
+	r = xclipse_stage_done(adev, XCLIPSE_STAGE_TESTS);
+	if (r)
+		return r;
+
+	/*
+	 * G3D clock scaling, from where sgpu starts it (amdgpu_device_init()
+	 * -> sgpu_devfreq_init(), after the IP blocks are up); after the IB
+	 * tests so that the clock self-check above runs at a fixed rate
+	 */
+	xclipse_pm_devfreq_init(adev);
+	return 0;
 }
 
 static const struct amd_ip_funcs gfx_v10_0_ip_funcs = {

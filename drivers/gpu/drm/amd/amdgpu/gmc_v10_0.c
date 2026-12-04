@@ -253,6 +253,14 @@ static void gmc_v10_0_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
 	/* Xclipse has no MMHUB (sgpu gmc_v10_0.c: gmc_v10_0_flush_gpu_tlb()) */
 	if (amdgpu_is_xclipse(adev) && vmhub != AMDGPU_GFXHUB(0))
 		return;
+	/*
+	 * Xclipse runtime-suspended (amdgpu_xclipse_pm.c): the core is off
+	 * and every register access is skipped, so the ack below would be
+	 * polled for usec_timeout. The GART is flushed when it is enabled
+	 * again on resume (gmc_v10_0_hw_init()).
+	 */
+	if (amdgpu_is_xclipse(adev) && adev->no_hw_access)
+		return;
 
 	sem = hub->vm_inv_eng0_sem + hub->eng_distance * eng;
 	req = hub->vm_inv_eng0_req + hub->eng_distance * eng;

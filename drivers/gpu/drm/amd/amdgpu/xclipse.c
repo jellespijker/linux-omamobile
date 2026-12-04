@@ -254,7 +254,7 @@ static const struct amdgpu_nbio_funcs xclipse_nbio_funcs = {
 #define XCLIPSE_SYSREG_MGCG		0x8
 #define XCLIPSE_SYSREG_MGCG_VAL		0x6
 
-static int xclipse_sysreg_mgcg(struct amdgpu_device *adev)
+int xclipse_sysreg_mgcg(struct amdgpu_device *adev)
 {
 	resource_size_t base, size;
 	void __iomem *sysreg;
@@ -269,8 +269,13 @@ static int xclipse_sysreg_mgcg(struct amdgpu_device *adev)
 	sysreg = ioremap(base, size);
 	if (!sysreg)
 		return -ENOMEM;
-	dev_info(adev->dev, "xclipse: MGCG: writing %#x to sysreg %pa + %#x\n",
-		 XCLIPSE_SYSREG_MGCG_VAL, &base, XCLIPSE_SYSREG_MGCG);
+	/* once at probe; again on every runtime resume (amdgpu_xclipse_pm.c) */
+	if (adev->in_suspend)
+		dev_dbg(adev->dev, "xclipse: MGCG: writing %#x to sysreg %pa + %#x\n",
+			XCLIPSE_SYSREG_MGCG_VAL, &base, XCLIPSE_SYSREG_MGCG);
+	else
+		dev_info(adev->dev, "xclipse: MGCG: writing %#x to sysreg %pa + %#x\n",
+			 XCLIPSE_SYSREG_MGCG_VAL, &base, XCLIPSE_SYSREG_MGCG);
 	writel(XCLIPSE_SYSREG_MGCG_VAL, sysreg + XCLIPSE_SYSREG_MGCG);
 	iounmap(sysreg);
 	return 0;
@@ -497,6 +502,12 @@ static int xclipse_set_gpu_khz(struct amdgpu_device *adev, unsigned int khz)
 	return r;
 }
 
+struct clk *xclipse_clk_get(void)
+{
+	return xclipse_clk;
+}
+
+/* once, from the first GFX late_init (not on runtime resume) */
 void xclipse_clk_init(struct amdgpu_device *adev)
 {
 	s64 before, after;
@@ -575,7 +586,7 @@ static ssize_t xclipse_gpu_khz_write(struct file *file, const char __user *buf,
 
 	up_write(&adev->reset_domain->sem);
 out_pm:
-	pm_runtime_put(adev->dev);
+	pm_runtime_put_autosuspend(adev->dev);
 	return r ? r : len;
 }
 
@@ -598,6 +609,7 @@ void xclipse_debugfs_init(struct amdgpu_device *adev)
 			    &xclipse_gpu_khz_fops);
 #endif
 	xclipse_ih_debugfs_init(adev);
+	xclipse_pm_debugfs_init(adev);
 }
 
 /**
@@ -653,6 +665,11 @@ int xclipse_set_ip_blocks(struct amdgpu_device *adev)
 	adev->firmware.load_type = AMDGPU_FW_LOAD_RLC_BACKDOOR_AUTO;
 
 	xclipse_gc_info_init(adev);
+
+	/* power management state; the fence hooks use it from the first job */
+	r = xclipse_pm_init(adev);
+	if (r)
+		return r;
 
 	/* first access after power-on, before anything else (see above) */
 	r = xclipse_sysreg_mgcg(adev);

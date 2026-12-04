@@ -4452,6 +4452,10 @@ static int amdgpu_device_evict_resources(struct amdgpu_device *adev)
 	if (!adev->in_s4 && (adev->flags & AMD_IS_APU))
 		return 0;
 
+	/* Samsung Xclipse 920: no VRAM and no VRAM manager (amdgpu_ttm.c) */
+	if (amdgpu_is_xclipse(adev))
+		return 0;
+
 	/* No need to evict when going to S5 through S4 callbacks */
 	if (system_state == SYSTEM_POWER_OFF)
 		return 0;
@@ -4804,7 +4808,9 @@ exit:
 #endif
 	}
 
-	amdgpu_vram_mgr_clear_reset_blocks(adev);
+	/* Samsung Xclipse 920: no VRAM manager to clear (amdgpu_ttm.c) */
+	if (!amdgpu_is_xclipse(adev))
+		amdgpu_vram_mgr_clear_reset_blocks(adev);
 	adev->in_suspend = false;
 
 	if (amdgpu_acpi_smart_shift_update(adev, AMDGPU_SS_DEV_D0))

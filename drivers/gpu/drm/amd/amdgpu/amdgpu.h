@@ -625,6 +625,8 @@ struct amdgpu_device {
 	struct pci_dev			*pdev;
 	/* Set only on a platform device (amdgpu_platform.c) */
 	struct amdgpu_bus_platform	*plat;
+	/* Samsung Xclipse 920 power management (amdgpu_xclipse_pm.c) */
+	struct xclipse_pm		*xclipse_pm;
 	/* The two ends of the physical PCIe link outside the device. */
 	struct pci_dev			*link_dev;
 	struct pci_dev			*link_partner;

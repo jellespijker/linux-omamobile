@@ -21,6 +21,8 @@
 
 struct amdgpu_device;
 struct amdgpu_ip_block_version;
+struct amdgpu_ring;
+struct clk;
 
 /* GC version reported to the driver and to user space (UAPI.md S3.2) */
 #define XCLIPSE_GC_IP_VERSION		IP_VERSION(10, 3, 1)
@@ -68,7 +70,6 @@ extern const struct amdgpu_ip_block_version xclipse_ih_ip_block;
 void xclipse_ih_debugfs_init(struct amdgpu_device *adev);
 
 /* amdgpu_job.c timeout handler: true if handled (no GPU reset exists) */
-struct amdgpu_ring;
 struct amdgpu_job;
 bool xclipse_job_timedout(struct amdgpu_ring *ring, struct amdgpu_job *job);
 
@@ -79,6 +80,30 @@ s64 gfx_v10_0_xclipse_time_ib(struct amdgpu_device *adev, unsigned int n);
 
 /* G3D clock: boot level and the debugfs knob */
 void xclipse_clk_init(struct amdgpu_device *adev);
+struct clk *xclipse_clk_get(void);
 void xclipse_debugfs_init(struct amdgpu_device *adev);
+
+/* xclipse.c: MGCG setting in the G3D sysreg, first write after power-on */
+int xclipse_sysreg_mgcg(struct amdgpu_device *adev);
+
+/*
+ * gfx_v10_0.c: firmware start SMC and the settings after it, on runtime
+ * resume. @cold: the power domain was really off, so the GC is in reset
+ * and must not be read before the SMC has started it.
+ */
+int gfx_v10_0_xclipse_runtime_boot(struct amdgpu_device *adev, bool cold,
+				   unsigned int tries);
+
+/* amdgpu_xclipse_pm.c: busy accounting, devfreq, runtime PM (WS-D) */
+struct xclipse_pm;
+int xclipse_pm_init(struct amdgpu_device *adev);
+void xclipse_pm_fence_emitted(struct amdgpu_ring *ring);
+void xclipse_pm_fence_signaled(struct amdgpu_ring *ring, u32 seq);
+void xclipse_pm_devfreq_init(struct amdgpu_device *adev);
+void xclipse_pm_debugfs_init(struct amdgpu_device *adev);
+bool xclipse_pm_runtime_wanted(struct amdgpu_device *adev);
+unsigned int xclipse_pm_runtime_delay_ms(void);
+int xclipse_pm_runtime_suspend(struct amdgpu_device *adev);
+int xclipse_pm_runtime_resume(struct amdgpu_device *adev);
 
 #endif /* __XCLIPSE_H__ */

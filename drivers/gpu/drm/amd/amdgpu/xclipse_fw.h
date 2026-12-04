@@ -109,6 +109,9 @@ int xclipse_fw_authenticate(struct device *dev,
 int xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
 			phys_addr_t mmio_phys, unsigned int tries,
 			unsigned int timeout_us);
+int xclipse_fw_smc_boot_cold(struct device *dev, void __iomem *mmio,
+			     phys_addr_t mmio_phys, unsigned int tries,
+			     unsigned int timeout_us);
 int xclipse_fw_wait_autoload(struct device *dev, void __iomem *mmio,
 			     unsigned int timeout_us);
 

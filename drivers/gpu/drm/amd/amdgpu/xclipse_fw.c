@@ -395,9 +395,9 @@ int xclipse_fw_wait_autoload(struct device *dev, void __iomem *mmio,
  * exynos_smc(SMC_CMD_REG, SMC_REG_ID_SFR_W(rmmio_base +
  * RSMU_HARD_RESETB_GC_OFFSET), 0, 0) and the SMC is repeated 1 ms later.
  */
-int xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
-			phys_addr_t mmio_phys, unsigned int tries,
-			unsigned int timeout_us)
+static int __xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
+				 phys_addr_t mmio_phys, unsigned int tries,
+				 unsigned int timeout_us, bool cold)
 {
 	struct arm_smccc_res res;
 	unsigned int attempt;
@@ -415,6 +415,15 @@ int xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
 
 		if (r == 0) {
 			r = xclipse_fw_wait_autoload(dev, mmio, timeout_us);
+		} else if (r == XCLIPSE_SMC_ALREADY_DONE && cold) {
+			/*
+			 * The domain was off, so the GC may still be in
+			 * reset, where a read of its window hangs the bus
+			 * (M0): treat it as a failed attempt instead of
+			 * reading RLC_RLCS_BOOTLOAD_STATUS.
+			 */
+			dev_warn(dev, "xclipse fw: ALREADY_DONE after a power-off; not reading the GC, retrying\n");
+			r = -EBUSY;
 		} else if (r == XCLIPSE_SMC_ALREADY_DONE) {
 			status = readl(mmio + XCLIPSE_RLC_RLCS_BOOTLOAD_STATUS);
 			dev_info(dev, "xclipse fw: ALREADY_DONE, RLC_RLCS_BOOTLOAD_STATUS %#x\n",
@@ -450,6 +459,38 @@ int xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
 	}
 
 	return r < 0 ? r : -EIO;
+}
+
+int xclipse_fw_smc_boot(struct device *dev, void __iomem *mmio,
+			phys_addr_t mmio_phys, unsigned int tries,
+			unsigned int timeout_us)
+{
+	return __xclipse_fw_smc_boot(dev, mmio, mmio_phys, tries, timeout_us,
+				     false);
+}
+
+/**
+ * xclipse_fw_smc_boot_cold - xclipse_fw_smc_boot() after a power-off
+ * @dev: for messages; must be powered
+ * @mmio: GC register window
+ * @mmio_phys: its physical address, for the reset-hold write
+ * @tries: as xclipse_fw_smc_boot()
+ * @timeout_us: as xclipse_fw_smc_boot()
+ *
+ * The vendor makes the same start SMC on every runtime resume, without a
+ * new hypervisor verify (sgpu amdgpu_device_resume() ->
+ * amdgpu_device_fw_loading() -> gfx_v10_0_fw_init()), and reads
+ * RLC_RLCS_BOOTLOAD_STATUS when the secure monitor answers ALREADY_DONE.
+ * After a real power-off the GC is in reset until the SMC starts it, so
+ * here ALREADY_DONE is a failed attempt: hold the reset (the vendor's
+ * retry) and ask again, without reading the GC.
+ */
+int xclipse_fw_smc_boot_cold(struct device *dev, void __iomem *mmio,
+			     phys_addr_t mmio_phys, unsigned int tries,
+			     unsigned int timeout_us)
+{
+	return __xclipse_fw_smc_boot(dev, mmio, mmio_phys, tries, timeout_us,
+				     true);
 }
 
 #ifndef XCLIPSE_FW_STANDALONE

@@ -26,6 +26,7 @@
 
 #include "amdgpu.h"
 #include "amdgpu_bus.h"
+#include "xclipse.h"
 
 static const struct {
 	const char *name;
@@ -109,6 +110,22 @@ static int amdgpu_platform_get_windows(struct platform_device *pdev,
 	return 0;
 }
 
+static void amdgpu_platform_plat_release(struct device *dev, void *res)
+{
+}
+
+/*
+ * The bus data of a bound device, or NULL. It is released after the power
+ * reference (registered before it), so it is valid in every runtime PM
+ * callback; plat->adev only while plat->runpm is set.
+ */
+static struct amdgpu_bus_platform *amdgpu_platform_of(struct device *dev)
+{
+	return devres_find(dev, amdgpu_platform_plat_release, NULL, NULL);
+}
+
+static void amdgpu_platform_runpm_start(struct amdgpu_device *adev);
+
 static void amdgpu_platform_pm_put(void *data)
 {
 	pm_runtime_put_sync(data);
@@ -127,9 +144,16 @@ static int amdgpu_platform_probe(struct platform_device *pdev)
 	if (!desc)
 		return -ENODEV;
 
-	plat = devm_kzalloc(dev, sizeof(*plat), GFP_KERNEL);
+	/*
+	 * A devres of its own, so the runtime PM callbacks find it without
+	 * the drvdata, which points at a drm device that may already be gone
+	 * when devres drops the power reference (see amdgpu_platform_of()).
+	 */
+	plat = devres_alloc(amdgpu_platform_plat_release, sizeof(*plat),
+			    GFP_KERNEL);
 	if (!plat)
 		return -ENOMEM;
+	devres_add(dev, plat);
 
 	plat->pdev = pdev;
 	plat->desc = desc;
@@ -145,8 +169,9 @@ static int amdgpu_platform_probe(struct platform_device *pdev)
 	/*
 	 * The power domain (pd_g3dcore) and its SMC sequence are the genpd
 	 * driver's business; the GPU only asks for power (SPEC S2). Hold a
-	 * reference for as long as the driver is bound: amdgpu has no runtime
-	 * PM mode for this chip yet (TODO(WS-D): idle power-off).
+	 * reference for as long as the driver is bound, unless the chip
+	 * supports runtime PM and it is asked for: then the reference is
+	 * dropped once probe has finished (amdgpu_platform_runpm_start()).
 	 */
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
@@ -185,23 +210,100 @@ static int amdgpu_platform_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, ddev);
 
-	return amdgpu_drv_probe_common(adev, desc->asic_flags);
+	ret = amdgpu_drv_probe_common(adev, desc->asic_flags);
+	if (ret)
+		return ret;
+
+	amdgpu_platform_runpm_start(adev);
+	return 0;
 }
+
+/*
+ * Runtime PM, Samsung Xclipse 920 only and opt-in (amdgpu.xclipse_runpm;
+ * amdgpu_xclipse_pm.c). The probe's power reference is dropped with
+ * autosuspend; amdgpu's ioctls, file opens and every emitted fence take
+ * their own references (amdgpu_drm_ioctl(), amdgpu_fence_emit()).
+ */
+static void amdgpu_platform_runpm_start(struct amdgpu_device *adev)
+{
+	struct device *dev = adev->dev;
+
+	if (!amdgpu_is_xclipse(adev) || !xclipse_pm_runtime_wanted(adev))
+		return;
+
+	adev->plat->adev = adev;
+	adev->plat->runpm = true;
+	pm_runtime_set_autosuspend_delay(dev, xclipse_pm_runtime_delay_ms());
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	dev_info(dev, "runtime PM on: suspend after %u ms idle\n",
+		 xclipse_pm_runtime_delay_ms());
+}
+
+/* Take the probe's reference back, powering the GPU for teardown */
+static void amdgpu_platform_runpm_stop(struct amdgpu_device *adev)
+{
+	struct device *dev = adev->dev;
+
+	if (!adev->plat->runpm)
+		return;
+
+	pm_runtime_get_sync(dev);
+	pm_runtime_dont_use_autosuspend(dev);
+}
+
+static int amdgpu_platform_runtime_suspend(struct device *dev)
+{
+	struct amdgpu_bus_platform *plat = amdgpu_platform_of(dev);
+
+	/* before probe has finished, or after remove: power only */
+	if (!plat || !plat->runpm)
+		return 0;
+
+	return xclipse_pm_runtime_suspend(plat->adev);
+}
+
+static int amdgpu_platform_runtime_resume(struct device *dev)
+{
+	struct amdgpu_bus_platform *plat = amdgpu_platform_of(dev);
+
+	if (!plat || !plat->runpm)
+		return 0;
+
+	return xclipse_pm_runtime_resume(plat->adev);
+}
+
+static const struct dev_pm_ops amdgpu_platform_pm_ops = {
+	RUNTIME_PM_OPS(amdgpu_platform_runtime_suspend,
+		       amdgpu_platform_runtime_resume, NULL)
+};
 
 static void amdgpu_platform_remove(struct platform_device *pdev)
 {
 	struct drm_device *ddev = platform_get_drvdata(pdev);
+	struct amdgpu_device *adev = drm_to_adev(ddev);
 
+	amdgpu_platform_runpm_stop(adev);
 	/* Power is dropped by devres after the drm device is released */
-	amdgpu_drv_remove_common(drm_to_adev(ddev));
+	amdgpu_drv_remove_common(adev);
+	adev->plat->runpm = false;
+	adev->plat->adev = NULL;
 }
 
 static void amdgpu_platform_shutdown(struct platform_device *pdev)
 {
 	struct drm_device *ddev = platform_get_drvdata(pdev);
+	struct amdgpu_device *adev;
 
-	if (ddev)
-		amdgpu_drv_shutdown_common(drm_to_adev(ddev));
+	if (!ddev)
+		return;
+
+	adev = drm_to_adev(ddev);
+	/* the hardware is touched below: it must be powered */
+	if (adev->plat->runpm)
+		pm_runtime_get_sync(&pdev->dev);
+	amdgpu_drv_shutdown_common(adev);
 }
 
 static struct platform_driver amdgpu_platform_driver = {
@@ -211,7 +313,8 @@ static struct platform_driver amdgpu_platform_driver = {
 	.driver = {
 		.name = "amdgpu-platform",
 		.of_match_table = amdgpu_platform_of_match,
-		/* TODO(WS-D): system sleep and runtime PM callbacks */
+		/* TODO: system sleep (s2idle) callbacks */
+		.pm = pm_ptr(&amdgpu_platform_pm_ops),
 	},
 };
 
