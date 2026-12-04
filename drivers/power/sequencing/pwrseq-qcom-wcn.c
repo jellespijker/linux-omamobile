@@ -17,6 +17,35 @@
 #include <linux/string.h>
 #include <linux/types.h>
 
+/*
+ * Bring-up (Galaxy S22, QCA6490 = WCN6855 behind one supply switch). The
+ * defaults keep the driver's behaviour.
+ *
+ * verbose: log every switch of the supplies, BT_EN and WLAN_EN, with how
+ * long BT_EN was low, so a log shows whether a Bluetooth power-on was a
+ * cold start (supplies off before it) or only a BT_EN pulse.
+ *
+ * bt_off_ms: hold BT_EN low at least this long before raising it, in place
+ * of the board's value (150 ms on WCN6855: 50 ms plus the 100 ms the
+ * vendor's btpower.c adds when WLAN_EN is low); -1 keeps the board's.
+ *
+ * wlan_en_for_bt: raise WLAN_EN with BT_EN even when no Wi-Fi consumer has
+ * asked for it, as on stock, where the Wi-Fi driver has WLAN_EN up before
+ * Bluetooth starts and btpower.c then raises BT_EN without its extra wait.
+ * WLAN_EN stays up until both are off.
+ */
+static bool verbose;
+module_param(verbose, bool, 0644);
+MODULE_PARM_DESC(verbose, "log every supply and enable switch (bring-up)");
+
+static int bt_off_ms = -1;
+module_param(bt_off_ms, int, 0644);
+MODULE_PARM_DESC(bt_off_ms, "minimum BT_EN low time in ms, -1 for the board's value (bring-up)");
+
+static bool wlan_en_for_bt;
+module_param(wlan_en_for_bt, bool, 0644);
+MODULE_PARM_DESC(wlan_en_for_bt, "raise WLAN_EN together with BT_EN (bring-up)");
+
 struct pwrseq_qcom_wcn_pdata {
 	const char *const *vregs;
 	size_t num_vregs;
@@ -30,6 +59,7 @@ struct pwrseq_qcom_wcn_pdata {
 
 struct pwrseq_qcom_wcn_ctx {
 	struct pwrseq_device *pwrseq;
+	struct device *dev;
 	struct device_node *of_node;
 	const struct pwrseq_qcom_wcn_pdata *pdata;
 	struct regulator_bulk_data *regs;
@@ -40,6 +70,11 @@ struct pwrseq_qcom_wcn_ctx {
 	struct clk *clk;
 	unsigned long last_gpio_enable_jf;
 	unsigned long last_bt_disable_jf;
+	unsigned long last_vregs_disable_jf;
+	bool vregs_were_off;
+	bool wlan_on;		/* the wlan target asked for WLAN_EN */
+	bool bt_on;
+	bool wlan_en_by_bt;	/* WLAN_EN is up for wlan_en_for_bt */
 };
 
 static void pwrseq_qcom_wcn_ensure_gpio_delay(struct pwrseq_qcom_wcn_ctx *ctx)
@@ -80,15 +115,28 @@ static const struct pwrseq_unit_data pwrseq_qcom_wcn_vddio_unit_data = {
 static int pwrseq_qcom_wcn_vregs_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret;
 
-	return regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	ret = regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	if (verbose)
+		dev_info(ctx->dev, "r0s: supplies on (%d), off for %u ms before\n",
+			 ret, jiffies_to_msecs(jiffies - ctx->last_vregs_disable_jf));
+	ctx->vregs_were_off = true;
+
+	return ret;
 }
 
 static int pwrseq_qcom_wcn_vregs_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret;
 
-	return regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
+	ret = regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
+	ctx->last_vregs_disable_jf = jiffies;
+	if (verbose)
+		dev_info(ctx->dev, "r0s: supplies off (%d)\n", ret);
+
+	return ret;
 }
 
 static const struct pwrseq_unit_data pwrseq_qcom_wcn_vregs_unit_data = {
@@ -168,19 +216,42 @@ static const struct pwrseq_unit_data *pwrseq_qcom_wcn6855_unit_deps[] = {
 static int pwrseq_qcom_wcn_bt_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	unsigned int min_off_ms = ctx->pdata->bt_off_delay_ms;
+	unsigned int off_ms;
+
+	if (bt_off_ms >= 0)
+		min_off_ms = bt_off_ms;
 
 	/* Keep BT_EN low long enough for the Bluetooth part to reset */
-	if (ctx->pdata->bt_off_delay_ms) {
-		unsigned int off_ms = jiffies_to_msecs(jiffies -
-						       ctx->last_bt_disable_jf);
+	off_ms = jiffies_to_msecs(jiffies - ctx->last_bt_disable_jf);
+	if (min_off_ms && off_ms < min_off_ms) {
+		msleep(min_off_ms - off_ms);
+		off_ms = min_off_ms;
+	}
 
-		if (off_ms < ctx->pdata->bt_off_delay_ms)
-			msleep(ctx->pdata->bt_off_delay_ms - off_ms);
+	if (wlan_en_for_bt && ctx->wlan_gpio && !ctx->wlan_on &&
+	    !ctx->wlan_en_by_bt) {
+		pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
+		gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
+		ctx->last_gpio_enable_jf = jiffies;
+		ctx->wlan_en_by_bt = true;
+		if (verbose)
+			dev_info(ctx->dev, "r0s: WLAN_EN 1 for Bluetooth (wlan_en_for_bt)\n");
 	}
 
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->bt_gpio, 1);
 	ctx->last_gpio_enable_jf = jiffies;
+	ctx->bt_on = true;
+
+	if (verbose)
+		dev_info(ctx->dev,
+			 "r0s: BT_EN 1 after %u ms low; WLAN_EN %d; %s start\n",
+			 off_ms,
+			 ctx->wlan_gpio ? gpiod_get_value_cansleep(ctx->wlan_gpio) : -1,
+			 ctx->vregs_were_off ? "cold (supplies were off)" :
+			 "warm (supplies stayed on)");
+	ctx->vregs_were_off = false;
 
 	return 0;
 }
@@ -191,6 +262,16 @@ static int pwrseq_qcom_wcn_bt_disable(struct pwrseq_device *pwrseq)
 
 	gpiod_set_value_cansleep(ctx->bt_gpio, 0);
 	ctx->last_bt_disable_jf = jiffies;
+	ctx->bt_on = false;
+
+	if (ctx->wlan_en_by_bt && !ctx->wlan_on) {
+		gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
+		ctx->wlan_en_by_bt = false;
+	}
+
+	if (verbose)
+		dev_info(ctx->dev, "r0s: BT_EN 0; WLAN_EN %d\n",
+			 ctx->wlan_gpio ? gpiod_get_value_cansleep(ctx->wlan_gpio) : -1);
 
 	return 0;
 }
@@ -213,9 +294,23 @@ static int pwrseq_qcom_wcn_wlan_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
+	ctx->wlan_on = true;
+	ctx->vregs_were_off = false;
+	if (ctx->wlan_en_by_bt) {
+		/* Already up for Bluetooth; Wi-Fi owns it from now on */
+		ctx->wlan_en_by_bt = false;
+		if (verbose)
+			dev_info(ctx->dev, "r0s: WLAN_EN already 1 (Bluetooth)\n");
+		return 0;
+	}
+
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
 	ctx->last_gpio_enable_jf = jiffies;
+
+	if (verbose)
+		dev_info(ctx->dev, "r0s: WLAN_EN 1; BT_EN %d\n",
+			 ctx->bt_gpio ? gpiod_get_value_cansleep(ctx->bt_gpio) : -1);
 
 	return 0;
 }
@@ -224,7 +319,19 @@ static int pwrseq_qcom_wcn_wlan_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
+	ctx->wlan_on = false;
+	if (wlan_en_for_bt && ctx->bt_on) {
+		/* Bluetooth still runs with it up */
+		ctx->wlan_en_by_bt = true;
+		if (verbose)
+			dev_info(ctx->dev, "r0s: WLAN_EN kept 1 for Bluetooth\n");
+		return 0;
+	}
+
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
+
+	if (verbose)
+		dev_info(ctx->dev, "r0s: WLAN_EN 0\n");
 
 	return 0;
 }
@@ -485,6 +592,7 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	if (!ctx)
 		return -ENOMEM;
 
+	ctx->dev = dev;
 	ctx->of_node = dev->of_node;
 
 	ctx->pdata = device_get_match_data(dev);
@@ -512,6 +620,7 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	}
 
 	ctx->last_bt_disable_jf = jiffies;
+	ctx->last_vregs_disable_jf = jiffies;
 	ctx->bt_gpio = devm_gpiod_get_optional(dev, "bt-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->bt_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->bt_gpio),

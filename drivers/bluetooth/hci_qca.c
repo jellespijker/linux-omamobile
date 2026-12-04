@@ -73,6 +73,29 @@ module_param(baud_change_delay_ms, uint, 0644);
 MODULE_PARM_DESC(baud_change_delay_ms,
 		 "Extra wait after the change to the operating baud rate, in ms (bring-up)");
 
+/*
+ * Bring-up (Galaxy S22): switch the controller off through its power
+ * sequencer before the first power-on of a setup and keep it off for this
+ * long, so the version query and the first patch segment reach a
+ * controller that has just come out of a cold start. With the Wi-Fi half
+ * off too, the sequencer also drops the chip's one supply switch
+ * (vreg_wlan); with Wi-Fi up only BT_EN goes low. 0 leaves it out.
+ */
+static unsigned int cold_cycle_ms;
+module_param(cold_cycle_ms, uint, 0644);
+MODULE_PARM_DESC(cold_cycle_ms,
+		 "Power the controller off for this long before the first power-on of a setup, in ms (bring-up)");
+
+/*
+ * Bring-up: during that off time, send the version query once with a short
+ * timeout. A controller that answers was not switched off: the power
+ * control does not reach it.
+ */
+static bool cold_cycle_probe;
+module_param(cold_cycle_probe, bool, 0644);
+MODULE_PARM_DESC(cold_cycle_probe,
+		 "Send one version query while the controller is off and report whether it answers, about 2 s (bring-up)");
+
 /* Controller dump header */
 #define QCA_SSR_DUMP_HANDLE		0x0108
 #define QCA_DUMP_PACKET_SIZE		255
@@ -1924,6 +1947,51 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+static void qca_cold_cycle(struct hci_uart *hu, struct qca_serdev *qcadev)
+{
+	struct hci_dev *hdev = hu->hdev;
+	struct qca_data *qca = hu->priv;
+	struct pwrseq_desc *pwrseq = qcadev->bt_power->pwrseq;
+	int ret;
+
+	bt_dev_info(hdev, "r0s cold cycle: CTS %d before, powering off for %u ms",
+		    serdev_device_get_cts(hu->serdev), cold_cycle_ms);
+
+	ret = pwrseq_disable(pwrseq);
+	if (ret)
+		bt_dev_warn(hdev, "r0s cold cycle: power off failed (%d)", ret);
+	set_bit(QCA_BT_OFF, &qca->flags);
+
+	if (cold_cycle_probe) {
+		const u8 cmd = EDL_PATCH_VER_REQ_CMD;
+		struct sk_buff *skb;
+
+		msleep(min(cold_cycle_ms, 100U));
+		/*
+		 * The core's command timer (2 s) ends an unanswered query
+		 * and logs "command 0xfc00 tx timeout"; a shorter wait here
+		 * would leave that timer to cancel the next command instead.
+		 */
+		skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, 1, &cmd, 0,
+					HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			bt_dev_info(hdev, "r0s cold cycle: no answer while off (%ld): the power control reaches the controller",
+				    PTR_ERR(skb));
+		} else {
+			bt_dev_err(hdev, "r0s cold cycle: the controller answered while off (%u bytes: %*ph): it was not switched off",
+				   skb->len, (int)min_t(unsigned int, skb->len, 8),
+				   skb->data);
+			kfree_skb(skb);
+		}
+		/* The query must not reach the controller once it is on */
+		serdev_device_write_flush(hu->serdev);
+	}
+
+	msleep(cold_cycle_ms);
+	bt_dev_info(hdev, "r0s cold cycle: CTS %d after %u ms off, powering on",
+		    serdev_device_get_cts(hu->serdev), cold_cycle_ms);
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -1987,9 +2055,17 @@ static int qca_setup(struct hci_uart *hu)
 	qca->memdump_state = QCA_MEMDUMP_IDLE;
 
 retry:
+	if (cold_cycle_ms && !retries && qcadev && qcadev->bt_power &&
+	    qcadev->bt_power->pwrseq)
+		qca_cold_cycle(hu, qcadev);
+
 	ret = qca_power_on(hdev);
 	if (ret)
 		goto out;
+
+	if (cold_cycle_ms && !retries && hu->serdev)
+		bt_dev_info(hdev, "r0s cold cycle: CTS %d after power-on",
+			    serdev_device_get_cts(hu->serdev));
 
 	clear_bit(QCA_SSR_TRIGGERED, &qca->flags);
 
