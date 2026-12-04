@@ -32,7 +32,8 @@
  *              from the reset values of V slif/slif.c: slif_reg_defaults[]
  *              and slif_reg_dmic_aud_defaults[]). With the vendor defaults
  *              (slif_soc_set_default_gain(), slif.h SLIF_DEFAULT_*) that is
- *              per DMIC_AUD: CONTROL 0x8c6300cc, GAIN_MODE 0x1717,
+ *              per DMIC_AUD: CONTROL 0x8f2300cc (the vendor's 0x8c6300cc
+ *              with more gain, see slif_dm_regs[]), GAIN_MODE 0x1717,
  *              MAX_SCALE_GAIN 0x85; and CHANNEL_MAP 0x73516420, stock's
  *              "VTS Channel Map0..7" = 0 2 4 6 1 5 3 7 (vendor
  *              etc/mixer_paths.xml), so TDM slots 0, 1 and 2 carry DMIC1,
@@ -57,8 +58,10 @@
  *              pads out of retention (vts_pad_retention(false),
  *              V vts/vts_soc_v2.c and vts_soc_v2.h PAD_RETENTION_VTS_OPTION).
  *  7. run:     second half: DMIC_AUD ENABLE = 0xa0030000 for all three
- *              (slif_soc_set_dmic_aud()), INPUT_EN EN0..2, CTRL
- *              MASTER_IF_EN | SPU_EN. The bit clock to UAIF6 starts.
+ *              (slif_soc_set_dmic_aud()), CTRL MASTER_IF_EN | SPU_EN
+ *              (the bit clock to UAIF6 starts), and INPUT_EN EN0..2 after
+ *              "VTS INIT MUTE MS" (250 ms by default; the vendor's
+ *              slif_soc_mute_func()), while the decimators settle.
  *
  * Stopping undoes them in the vendor's order (slif_soc_dma_en(0),
  * slif_soc_shutdown()). With the card, stages 1-4 run in the DAI's startup,
@@ -68,6 +71,10 @@
  *  - CONFIG_MASTER WS_MODE (bit 20) is set (0x0010200b for the UAIF6 link):
  *    without it UAIF6 never received a frame on the phone; the vendor's
  *    VTS-side Serial LIF reference sets it (see slif_sfr_regs[]).
+ *  - "VTS INIT MUTE MS" defaults to 250 ms (vendor default 0; stock never
+ *    sets it): the first ~200 ms after the decimators' enable are full
+ *    scale, decaying, on this phone.
+ *  - DMIC_AUD CONTROL GAIN defaults to 57 (vendor 35), see slif_dm_regs[].
  *  - vts_clk_aud_set_rate(5) in slif_soc_dma_en() sets rates of the VTS
  *    driver's own clocks (stock vts node: clk_sys, dmic_if, dmic_sync), which
  *    feed the VTS DMIC_IF blocks and not this path; the binding has none of
@@ -300,7 +307,17 @@ enum slif_dm {
  * SLIF_DEFAULT_GAIN_MODE, SLIF_DEFAULT_MAX_SCALE_GAIN.
  */
 static const struct slif_reg slif_dm_regs[DM_NUM] = {
-	[DM_CONTROL]		= { DMIC_AUD_CONTROL, 0x84630000, 0x8c6300cc },
+	/*
+	 * CONTROL: the vendor default 0x8c6300cc with GAIN (26:21) raised from
+	 * 35 to 57. GAIN is read as the VTS DMIC_IF field split: 26:24 in 6 dB
+	 * steps, 23:21 in 1 dB steps (V vts/vts.c: DECLARE_TLV_DB_SCALE(0, 6),
+	 * "1DB GAIN"; stock mixer_gains.xml never uses a fine value above 5,
+	 * as that split implies); inferred, not documented. 35 = 27 dB left a
+	 * voice at 30 cm near -42 dBFS on the phone (2026-12-04); 57 = 43 dB,
+	 * +16 dB, aims at -25 dBFS. Stock reaches its level through the ABOX
+	 * DSP's capture chain, which this port does not run.
+	 */
+	[DM_CONTROL]		= { DMIC_AUD_CONTROL, 0x84630000, 0x8f2300cc },
 	[DM_GAIN_MODE]		= { DMIC_AUD_GAIN_MODE, 0x1818, 0x1717 },
 	[DM_MAX_SCALE_MODE]	= { DMIC_AUD_MAX_SCALE_MODE, 0x0, 0x0 },
 	[DM_MAX_SCALE_GAIN]	= { DMIC_AUD_MAX_SCALE_GAIN, 0x28, 0x85 },
@@ -373,6 +390,8 @@ struct slif {
 	struct dentry *debugfs;
 	struct delayed_work dump_work;
 	unsigned int dumps;
+	struct delayed_work mute_work;
+	unsigned int mute_ms;
 
 	/* Serialises the stages, the shadow and the controls */
 	struct mutex lock;
@@ -980,8 +999,19 @@ static int slif_start(struct slif *slif, enum slif_stage last)
 		for (d = 0; d < SLIF_NUM_DMIC; d++)
 			slif_writel(slif, slif->dm_base[d], slif_dm_blk[d],
 				    DMIC_AUD_ENABLE, DMIC_AUD_ENABLE_ON);
-		slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC,
-				SLIF_INPUT_EN_DMIC);
+		/*
+		 * slif_soc_dma_en(): with an initial mute the inputs are enabled
+		 * by slif_soc_mute_func() mute_ms later, else now. The decimators
+		 * settle for ~200 ms after their enable (full scale, decaying;
+		 * measured on the phone), so the default is 250 ms.
+		 */
+		if (slif->mute_ms) {
+			schedule_delayed_work(&slif->mute_work,
+					      msecs_to_jiffies(slif->mute_ms));
+		} else {
+			slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC,
+					SLIF_INPUT_EN_DMIC);
+		}
 		if (ctrl_or)
 			dev_info(slif->dev, "experiment: CTRL |= 0x%x\n", ctrl_or);
 		slif_sfr_update(slif, SFR_CTRL,
@@ -1014,6 +1044,7 @@ static void slif_stop(struct slif *slif)
 	slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC, 0);
 	slif_sfr_update(slif, SFR_CTRL, ~0u, 0);
 	cancel_delayed_work(&slif->dump_work);
+	cancel_delayed_work(&slif->mute_work);
 	slif->stage = SLIF_STAGE_PARAMS;
 	dev_info(slif->dev, "stopped\n");
 }
@@ -1038,6 +1069,21 @@ static void slif_close(struct slif *slif)
 	if (slif->stage != SLIF_STAGE_OFF)
 		dev_info(slif->dev, "closed (from stage %d)\n", slif->stage);
 	slif->stage = SLIF_STAGE_OFF;
+}
+
+/* slif_soc_mute_func(): the inputs on once the initial mute is over */
+static void slif_mute_work(struct work_struct *work)
+{
+	struct slif *slif = container_of(to_delayed_work(work), struct slif,
+					 mute_work);
+
+	guard(mutex)(&slif->lock);
+	if (slif->stage != SLIF_STAGE_RUN)
+		return;
+	slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC,
+			SLIF_INPUT_EN_DMIC);
+	dev_info(slif->dev, "inputs on after %u ms of initial mute\n",
+		 slif->mute_ms);
 }
 
 /* ---- DAI ---- */
@@ -1273,6 +1319,37 @@ static int slif_ctl_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+/* slif_init_mute_ms_get/put(): 0, or at least 10 ms */
+static int slif_mute_ms_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct slif *slif = snd_soc_component_get_drvdata(cmpnt);
+
+	guard(mutex)(&slif->lock);
+	ucontrol->value.integer.value[0] = slif->mute_ms;
+	return 0;
+}
+
+static int slif_mute_ms_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct slif *slif = snd_soc_component_get_drvdata(cmpnt);
+	long val = ucontrol->value.integer.value[0];
+
+	if (val < 0 || val > 0xff)
+		return -EINVAL;
+	if (val && val < 10)
+		val = 10;
+
+	guard(mutex)(&slif->lock);
+	if (slif->mute_ms == val)
+		return 0;
+	slif->mute_ms = val;
+	return 1;
+}
+
 #define SLIF_CTL(name, idx, kind, max) \
 	SOC_SINGLE_EXT(name, idx, kind, max, 0, slif_ctl_get, slif_ctl_put)
 
@@ -1304,6 +1381,8 @@ static const struct snd_kcontrol_new slif_controls[] = {
 	SLIF_CTL("VTS VOL SET1", 1, CTL_VOL_SET, 0xffffff),
 	SLIF_CTL("VTS VOL SET2", 2, CTL_VOL_SET, 0xffffff),
 	SLIF_CTL("VTS VOL SET3", 3, CTL_VOL_SET, 0xffffff),
+	SOC_SINGLE_EXT("VTS INIT MUTE MS", 0, 0, 0xff, 0,
+		       slif_mute_ms_get, slif_mute_ms_put),
 };
 
 /*
@@ -1637,6 +1716,7 @@ static void slif_debugfs_remove(void *data)
 
 	debugfs_remove_recursive(slif->debugfs);
 	cancel_delayed_work_sync(&slif->dump_work);
+	cancel_delayed_work_sync(&slif->mute_work);
 	guard(mutex)(&slif->lock);
 	slif_close(slif);
 }
@@ -1705,6 +1785,8 @@ static int slif_probe(struct platform_device *pdev)
 	if (IS_ERR(slif->micbias))
 		return dev_err_probe(dev, PTR_ERR(slif->micbias), "micbias\n");
 	INIT_DELAYED_WORK(&slif->dump_work, slif_dump_work);
+	INIT_DELAYED_WORK(&slif->mute_work, slif_mute_work);
+	slif->mute_ms = 250;
 	slif->pmu = exynos_get_pmu_regmap();
 	if (IS_ERR(slif->pmu))
 		return dev_err_probe(dev, PTR_ERR(slif->pmu), "PMU\n");
