@@ -696,6 +696,43 @@ static int cs35l41_set_channel_map(struct snd_soc_dai *dai, unsigned int tx_n,
 	return cs35l41_set_channels(cs35l41->dev, cs35l41->regmap, tx_n, tx_slot, rx_n, rx_slot);
 }
 
+/*
+ * TDM slots from a generic card (simple-audio-card, audio-graph-card):
+ * the lowest set bits of rx_mask become the ASPRX1 and ASPRX2 slots, those
+ * of tx_mask the ASPTX1-4 slots, and slot_width the ASP slot width that
+ * hw_params() would otherwise take from the sample's physical width. A
+ * mask without bits leaves those slots at their current positions.
+ */
+static int cs35l41_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
+				unsigned int rx_mask, int slots, int slot_width)
+{
+	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
+	unsigned int tx_slot[4], rx_slot[2];
+	unsigned int tx_n = 0, rx_n = 0;
+	int i;
+
+	if (!slots) {
+		cs35l41->slot_width = 0;
+		return 0;
+	}
+
+	if (slots < 0 || slot_width < 0 || slot_width > 128) {
+		dev_err(cs35l41->dev, "Invalid TDM slots: %d x %d bits\n", slots, slot_width);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < min(slots, 32); i++) {
+		if ((rx_mask & BIT(i)) && rx_n < ARRAY_SIZE(rx_slot))
+			rx_slot[rx_n++] = i;
+		if ((tx_mask & BIT(i)) && tx_n < ARRAY_SIZE(tx_slot))
+			tx_slot[tx_n++] = i;
+	}
+
+	cs35l41->slot_width = slot_width;
+
+	return cs35l41_set_channels(cs35l41->dev, cs35l41->regmap, tx_n, tx_slot, rx_n, rx_slot);
+}
+
 static int cs35l41_set_dai_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 {
 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(dai->component);
@@ -791,8 +828,8 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	 * A 32-bit sample in a 32-bit slot is received as its 24 most
 	 * significant bits, as the HDA configuration of this part does.
 	 */
-	asp_width = params_physical_width(params);
-	asp_wl = min(params_width(params), 24);
+	asp_width = cs35l41->slot_width ?: params_physical_width(params);
+	asp_wl = min3(params_width(params), 24, (int)asp_width);
 
 	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
 			   CS35L41_GLOBAL_FS_MASK,
@@ -979,6 +1016,7 @@ static const struct snd_soc_dai_ops cs35l41_ops = {
 	.hw_params = cs35l41_pcm_hw_params,
 	.set_sysclk = cs35l41_dai_set_sysclk,
 	.set_channel_map = cs35l41_set_channel_map,
+	.set_tdm_slot = cs35l41_set_tdm_slot,
 };
 
 #define CS35L41_RATES (		    \
