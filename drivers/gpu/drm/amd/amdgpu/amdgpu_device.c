@@ -152,6 +152,7 @@ const char *amdgpu_asic_name[] = {
 	"BEIGE_GOBY",
 	"YELLOW_CARP",
 	"IP DISCOVERY",
+	"XCLIPSE920",
 	"LAST",
 };
 

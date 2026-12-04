@@ -986,6 +986,17 @@ static inline uint32_t amdgpu_ip_version_full(const struct amdgpu_device *adev,
 	return adev->ip_versions[ip][inst];
 }
 
+/*
+ * Samsung Xclipse 920 (Exynos 2200): GC 10.3 on a platform bus, no VRAM,
+ * no SDMA/PSP/SMU, firmware started by the secure world. Every behaviour
+ * that differs from mainline's GC 10.3 path is guarded by this predicate
+ * (see xclipse.c), so all of it is found with one grep.
+ */
+static inline bool amdgpu_is_xclipse(const struct amdgpu_device *adev)
+{
+	return adev->asic_type == CHIP_XCLIPSE920;
+}
+
 static inline struct amdgpu_device *drm_to_adev(struct drm_device *ddev)
 {
 	return container_of(ddev, struct amdgpu_device, ddev);
