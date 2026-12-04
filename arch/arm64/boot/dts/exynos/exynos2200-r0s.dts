@@ -211,13 +211,10 @@
 		 * coprocessors' memory, the debug snapshot), kept out of the
 		 * kernel's hands. Two are left out because the intermediate
 		 * loader puts the kernel image on them: ect_binary at
-		 * 0x90000000 and sec_debug_next at 0x91200000.
+		 * 0x90000000 and sec_debug_next at 0x91200000. The GPU's region
+		 * (stock sgpu_rmem) is in the GPU section at the end of this
+		 * file.
 		 */
-		sgpu@8ff00000 {
-			reg = <0x0 0x8ff00000 0x0 0x000e0000>;
-			no-map;
-		};
-
 		secure-camera@96000000 {
 			reg = <0x0 0x96000000 0x0 0x01ee0000>;
 			no-map;
@@ -1670,5 +1667,123 @@
 			reg = <0x19f00000 0x10000>, <0x19eb0000 0x300>;
 			reg-names = "decon", "dsim";
 		};
+	};
+};
+
+/*
+ * ---------------------------------------------------------------------------
+ * GPU: the Xclipse 920 (contract S1 of device/r0s/gpu/SPEC.md in the
+ * omamobile repository; HW.md next to it has the stock values in full).
+ * Everything is disabled here except the reserved memory, and enabled in
+ * exynos2200-r0s-gpu.dts. Sources are the stock device tree's sgpu@16E00000,
+ * pd_g3dcore@15862280 and reserved-memory/sgpu_rmem nodes, and the vendor
+ * kernel's pmucal and cmucal tables for s5e9925.
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * The firmware region, stock sgpu_rmem (reg = <0x0 0x8ff00000 0xe0000>).
+ * The GPU driver copies the unified firmware image into it and hands it to
+ * the secure world; the address and size are fixed on that side. It stays
+ * reserved whether or not the GPU is enabled, as it was before the GPU was
+ * described. no-map is not stock (the vendor driver vmaps its pages): the
+ * region is mapped only by the driver that loads the firmware.
+ */
+/ {
+	reserved-memory {
+		sgpu_rmem: sgpu@8ff00000 {
+			reg = <0x0 0x8ff00000 0x0 0x000e0000>;
+			no-map;
+		};
+	};
+};
+
+/*
+ * The G3D block's registers that the power domain sets around a switch
+ * (vendor drivers/soc/samsung/cal-if/s5e9925/pmucal/
+ * flexpmu_cal_local_s5e9925.h, g3dcore_on and g3dcore_off):
+ *
+ *  - the access controller D_TZPC_G3D: stock pd_g3dcore need_smc =
+ *    <0x16c10204>, its address plus 0x204 as for HSI1;
+ *  - CMU_G3DCORE, stock pd_g3dcore cmu_id = <0x16c30000>, 0x8000 long
+ *    (cmucal/cmucal-sfr.c: SFR_BLOCK(CMU_G3DCORE, 0x16c30000, 0x8000)):
+ *    PLL_CON0/1_PLL_G3D, G3D_HCHGEN_CLKMUX_CORE, the G3D delay mux;
+ *  - the rest of the block's control registers, as offsets from its system
+ *    registers at 0x16c00000: dd_dump_config at 0x60700,
+ *    STR_MUX_CTRL_CORE_STR_MUX_CTRL at 0x80000, BG3D_PWRCTL_CTL2 and
+ *    BG3D_PWRCTL_STATUS at 0xd0004 and 0xd0008. The window covers the
+ *    other two nodes' addresses; the domain only uses the offsets above
+ *    through it.
+ *
+ * The GPU node maps its own "pm" (BG3D_PWRCTL) and "sysreg" windows inside
+ * the same range; syscon does not claim its range, so both can map it.
+ */
+/ {
+	soc@0 {
+		dtzpc_g3d: dtzpc@16c10000 {
+			compatible = "samsung,exynos2200-dtzpc";
+			reg = <0x16c10000 0x1000>;
+		};
+
+		cmu_g3dcore: clock-controller@16c30000 {
+			compatible = "samsung,exynos2200-cmu-g3dcore", "syscon";
+			reg = <0x16c30000 0x8000>;
+		};
+
+		syscon_g3d: syscon@16c00000 {
+			compatible = "samsung,exynos2200-g3d-sysreg", "syscon";
+			reg = <0x16c00000 0xe0000>;
+		};
+	};
+};
+
+/*
+ * The G3D core power domain, stock pd_g3dcore@15862280 (G3DCORE_CONFIGURATION
+ * at PMU 0x2280, G3DCORE_STATUS at 0x2284; cal_id = <0xb138000a>). Built
+ * like pd_hsi1: the PMU switch, the firmware call on D_TZPC_G3D around it,
+ * and the block's register sequence. Nothing is written until a device in
+ * the domain is bound to its driver.
+ */
+&pmu_system_controller {
+	pd_g3dcore: power-domain@2280 {
+		compatible = "samsung,exynos2200-g3d-pd";
+		reg = <0x2280 0x20>;
+		#power-domain-cells = <0>;
+		label = "g3dcore";
+		samsung,dtzpc = <&dtzpc_g3d>;
+		samsung,cmu-syscon = <&cmu_g3dcore>;
+		samsung,sysreg = <&syscon_g3d>;
+		status = "disabled";
+	};
+};
+
+/*
+ * The GPU, stock sgpu@16E00000 ("samsung-sgpu,samsung-sgpu"): the five reg
+ * windows in stock order (the stock child nodes gpu_smntarg, gpu_doorbell,
+ * gpu_debug, gpu_pm and gpu_sysreg), SPI 467 (stock interrupts =
+ * <0x0 0x1d3 0x4 0x0>), the G3D DVFS domain (stock g3d_cmu_cal_id =
+ * <0xb04000d>, domain 13 of enum acpm_dvfs_id), dma-coherent as stock.
+ *
+ * It is a node of the root, not of soc@0, so that the 32-bit DMA window
+ * there does not apply: the GPU translates its own addresses and the
+ * vendor driver gives it 44 bits (gmc_v10_0.c, gmc_v10_0_sw_init:
+ * dma_set_mask_and_coherent(adev->dev, DMA_BIT_MASK(44))).
+ */
+/ {
+	gpu: gpu@16e00000 {
+		compatible = "samsung,exynos2200-xclipse920";
+		reg = <0x0 0x16e00000 0x0 0x100000>,
+		      <0x0 0x16f00000 0x0 0x100000>,
+		      <0x0 0x16dc0000 0x0 0x40000>,
+		      <0x0 0x16cd0000 0x0 0x10000>,
+		      <0x0 0x16c00000 0x0 0x2000>;
+		reg-names = "smn", "doorbell", "debug", "pm", "sysreg";
+		interrupts = <GIC_SPI 467 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&acpm_ipc EXYNOS2200_CLK_ACPM_DVFS_G3D>;
+		power-domains = <&pd_g3dcore>;
+		memory-region = <&sgpu_rmem>;
+		dma-coherent;
+		#cooling-cells = <2>;
+		status = "disabled";
 	};
 };
