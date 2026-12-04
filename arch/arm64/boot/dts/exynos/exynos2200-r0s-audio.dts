@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B) with its audio described
+ *
+ * exynos2200-r0s-gpu.dts plus the audio block: the AUD and VTS power
+ * domains, CMU_AUD, ABOX with the DMA engines and serial ports the card
+ * uses, the Serial LIF, and the two CS35L41 amplifiers on hsi2c_21
+ * (exynos2200-r0s-amps.dtsi). They are in the plain board file, disabled;
+ * nothing is described here that is not there. Three nodes stay disabled
+ * until the stream that drives them enables them: the audio SysMMU
+ * (sysmmu_d_aud), the ABOX GIC (abox_gic) and the sound card (sound, A3).
+ */
+
+#include "exynos2200-r0s-gpu.dts"
+
+&ldo26m_reg {
+	status = "okay";
+};
+
+&dtzpc_aud {
+	status = "okay";
+};
+
+&dtzpc_vts {
+	status = "okay";
+};
+
+&syscon_aud {
+	status = "okay";
+};
+
+&syscon_vts {
+	status = "okay";
+};
+
+&pd_aud {
+	status = "okay";
+};
+
+&pd_vts {
+	status = "okay";
+};
+
+&cmu_aud {
+	status = "okay";
+};
+
+/* CMU_VTS loses its state with pd_vts: register it with runtime PM */
+&cmu_vts {
+	power-domains = <&pd_vts>;
+};
+
+&abox {
+	status = "okay";
+};
+
+&abox_rdma0 {
+	status = "okay";
+};
+
+&abox_wdma0 {
+	status = "okay";
+};
+
+&abox_uaif1 {
+	status = "okay";
+};
+
+&abox_uaif6 {
+	status = "okay";
+};
+
+&slif {
+	status = "okay";
+};
+
+&usi10_i2c {
+	status = "okay";
+};
+
+&hsi2c_21 {
+	status = "okay";
+};
+
+&cs35l41_r {
+	status = "okay";
+};
+
+&cs35l41_l {
+	status = "okay";
+};

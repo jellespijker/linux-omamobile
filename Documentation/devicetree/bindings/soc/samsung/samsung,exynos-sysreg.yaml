@@ -41,12 +41,14 @@ properties:
               - google,zumapro-ufs-sysreg
               - google,zumapro-vgpio2ap-sysreg
               - samsung,exynos2200-alive-sysreg
+              - samsung,exynos2200-aud-sysreg
               - samsung,exynos2200-cmgp-sysreg
               - samsung,exynos2200-hsi1-sysreg
               - samsung,exynos2200-peric0-sysreg
               - samsung,exynos2200-peric1-sysreg
               - samsung,exynos2200-peric2-sysreg
               - samsung,exynos2200-ufs-sysreg
+              - samsung,exynos2200-vts-sysreg
               - samsung,exynos3-sysreg
               - samsung,exynos4-sysreg
               - samsung,exynos5-sysreg
