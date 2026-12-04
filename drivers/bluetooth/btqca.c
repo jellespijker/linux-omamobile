@@ -6,6 +6,7 @@
  */
 #include <linux/module.h>
 #include <linux/firmware.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
 #include <net/bluetooth/bluetooth.h>
@@ -306,6 +307,134 @@ static unsigned int qca_seg_delay_ms;
 module_param_named(seg_delay_ms, qca_seg_delay_ms, uint, 0644);
 MODULE_PARM_DESC(seg_delay_ms, "wait after each unacknowledged patch segment, in ms (bring-up)");
 
+/*
+ * Bring-up (Galaxy S22, QCA6490 = WCN6855 2.1 over UART).
+ *
+ * The controller answers a patch segment with a Command Complete for
+ * 0xfc00 whose parameters are three bytes, "00 1e 03", where this driver
+ * expects two ("00 1e") for a WCN3991 or newer and fails the download with
+ * "QCA TLV response size mismatch".
+ *
+ * Samsung's Bluetooth HAL for this phone (PatchDLManager in
+ * android.hardware.bluetooth@1.0-impl-qti.so on the vendor partition)
+ * parses such a reply differently: once the version reply has come as a
+ * Command Complete (it then sets its "unified HCI" flag), it reads the
+ * status of a TLV download (sub-opcode 0x1e) from the Command Complete's
+ * own status byte, the first parameter, and ignores what follows. The
+ * third byte is read as a status only in the Vendor Specific Event layout
+ * (cresp, rtype, status), where 0x03 is the HAL's SIGNATURE_ERROR. In the
+ * Command Complete layout the extra byte sits where the version reply has
+ * its unexplained byte before the product ID, which this driver skips too
+ * (qca_read_soc_version(), "edl->data + 1").
+ *
+ * tlv_reply_lenient=1 accepts such a reply as the HAL does. Whether the
+ * patch really took is then shown by the patch version the controller
+ * reports afterwards (reread_version).
+ */
+static bool qca_tlv_reply_lenient;
+module_param_named(tlv_reply_lenient, qca_tlv_reply_lenient, bool, 0644);
+MODULE_PARM_DESC(tlv_reply_lenient,
+		 "accept a longer TLV segment Command Complete whose status is 0, as the stock HAL does (bring-up)");
+
+static unsigned int qca_log_replies;
+module_param_named(log_replies, qca_log_replies, uint, 0644);
+MODULE_PARM_DESC(log_replies,
+		 "log the raw reply of the first N acknowledged patch segments and of the last one (bring-up)");
+
+static int qca_patch_config = -1;
+module_param_named(patch_config, qca_patch_config, int, 0644);
+MODULE_PARM_DESC(patch_config,
+		 "send EDL patch config (0x28) with this 32-bit value before a WCN6855 patch download, -1 to not send it (bring-up)");
+
+static unsigned int qca_reread_version;
+module_param_named(reread_version, qca_reread_version, uint, 0644);
+MODULE_PARM_DESC(reread_version,
+		 "read the controller version again: 1 after setup, 2 also after the patch download (bring-up)");
+
+static char *qca_rampatch_override;
+module_param_named(rampatch, qca_rampatch_override, charp, 0444);
+MODULE_PARM_DESC(rampatch, "patch file under qca/ to use instead of the default name (bring-up)");
+
+static char *qca_nvm_override;
+module_param_named(nvm, qca_nvm_override, charp, 0444);
+MODULE_PARM_DESC(nvm, "NVM file under qca/ to use instead of the default name (bring-up)");
+
+/* State of the download in progress, for the bring-up logging above */
+static unsigned int qca_dl_seg_idx;
+static unsigned int qca_dl_extra_count;
+static int qca_dl_extra_last = -1;
+
+/*
+ * Status names of DownloadAndCmdExeStatus() in the stock HAL, by value
+ * (its jump table; 0x00 is success). For log lines only.
+ */
+static const char *qca_stock_status_name(u8 status)
+{
+	static const char *const names[] = {
+		[0x00] = "success",
+		[0x01] = "patch length",
+		[0x02] = "patch version",
+		[0x03] = "SIGNATURE_ERROR",
+		[0x04] = "NO_MEMORY_ERROR",
+		[0x05] = "NVM_TAG_ERROR",
+		[0x06] = "NVM_LENGTH_ERROR",
+		[0x07] = "BT_MODE_ERRO",
+		[0x0e] = "UNKOWN_ERROR",
+		[0x10] = "TYPE_ERROR",
+		[0x11] = "IMAGE_TYPE_ERROR",
+		[0x13] = "CRC_ERROR",
+		[0x14] = "ID_ERROR",
+		[0x15] = "WRONG_VER_ERROR",
+		[0x16] = "SMALL_VER_ERROR",
+		[0x17] = "REGION_ERROR",
+		[0x18] = "NO_PATCH_ERROR",
+		[0x19] = "WRONG_ANTI_ROLLBACK_ERROR",
+		[0x20] = "OTP_WR_ERROR",
+		[0x21] = "INVALID_PATCH_PER_OTP_ERROR",
+		[0x22] = "INVALID_PATCH_HEADER_ERROR",
+		[0x23] = "INVALID_RSA_KEY_ERROR",
+		[0x24] = "INVALID_RSA_SIGNATURE_ERROR",
+		[0x25] = "INVALID_SERIAL_NUMBER_ERROR",
+	};
+
+	if (status < ARRAY_SIZE(names) && names[status])
+		return names[status];
+
+	return "undefined";
+}
+
+/*
+ * Bring-up: EDL patch config with a chosen value. The stock HAL sends this
+ * 9-byte frame, 01 00 fc 05 28 <le32 value>, from the property
+ * persist.vendor.bluetooth.patch_config (default "0x01"), but only before
+ * an ELF patch, not before a TLV one like hpbtfw21.tlv.
+ */
+static int qca_send_patch_config_val(struct hci_dev *hdev, u32 val)
+{
+	u8 cmd[5] = { EDL_PATCH_CONFIG_CMD };
+	struct sk_buff *skb;
+	int err = 0;
+
+	put_unaligned_le32(val, cmd + 1);
+	bt_dev_info(hdev, "QCA r0s: sending patch config %*ph", (int)sizeof(cmd), cmd);
+
+	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, sizeof(cmd), cmd, 0,
+				HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		err = PTR_ERR(skb);
+		bt_dev_err(hdev, "QCA r0s: patch config got no reply (%d)", err);
+		return err;
+	}
+
+	bt_dev_info(hdev, "QCA r0s: patch config reply (%u bytes): %*ph", skb->len,
+		    (int)min_t(unsigned int, skb->len, 16), skb->data);
+	if (skb->len < 2 || skb->data[0] || skb->data[1] != EDL_PATCH_CONFIG_CMD)
+		err = -EIO;
+
+	kfree_skb(skb);
+	return err;
+}
+
 static int qca_tlv_check_data(struct hci_dev *hdev,
 			       struct qca_fw_config *config,
 			       u8 *fw_data, size_t fw_size,
@@ -484,7 +613,7 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 				const u8 *data, enum qca_tlv_dnld_mode mode,
-				enum qca_btsoc_type soc_type)
+				enum qca_btsoc_type soc_type, bool last)
 {
 	struct sk_buff *skb;
 	struct edl_event_hdr *edl;
@@ -525,10 +654,23 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 		return err;
 	}
 
-	if (skb->len != rlen) {
+	if (qca_dl_seg_idx < qca_log_replies || (qca_log_replies && last))
+		bt_dev_info(hdev, "QCA r0s: segment %u reply (%u bytes): %*ph",
+			    qca_dl_seg_idx, skb->len,
+			    (int)min_t(unsigned int, skb->len, 16), skb->data);
+
+	if (skb->len != rlen && !(soc_type >= QCA_WCN3991 &&
+				  qca_tlv_reply_lenient && skb->len > rlen)) {
 		bt_dev_err(hdev, "QCA TLV response size mismatch (%u bytes: %*ph)",
 			   skb->len, (int)min_t(unsigned int, skb->len, 8),
 			   skb->data);
+		if (soc_type >= QCA_WCN3991 && skb->len > rlen)
+			bt_dev_err(hdev,
+				   "QCA r0s: segment %u: Command Complete status 0x%02x (stock HAL: %s), extra byte 0x%02x (%s only in the VSE layout)",
+				   qca_dl_seg_idx, skb->data[0],
+				   qca_stock_status_name(skb->data[0]),
+				   skb->data[rlen],
+				   qca_stock_status_name(skb->data[rlen]));
 		err = -EILSEQ;
 		goto out;
 	}
@@ -538,7 +680,21 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	if (edl->cresp != EDL_CMD_REQ_RES_EVT || edl->rtype != rtype) {
 		bt_dev_err(hdev, "QCA TLV with error stat 0x%x rtype 0x%x",
 			   edl->cresp, edl->rtype);
+		if (soc_type >= QCA_WCN3991)
+			bt_dev_err(hdev, "QCA r0s: segment %u status 0x%02x is %s to the stock HAL",
+				   qca_dl_seg_idx, edl->cresp,
+				   qca_stock_status_name(edl->cresp));
 		err = -EIO;
+	}
+
+	if (!err && skb->len > rlen) {
+		/* tlv_reply_lenient: what the stock HAL accepts */
+		if (!qca_dl_extra_count || skb->data[rlen] != qca_dl_extra_last)
+			bt_dev_info(hdev,
+				    "QCA r0s: segment %u accepted as the stock HAL does: status 0x00, extra byte 0x%02x ignored",
+				    qca_dl_seg_idx, skb->data[rlen]);
+		qca_dl_extra_count++;
+		qca_dl_extra_last = skb->data[rlen];
 	}
 
 	if (soc_type >= QCA_WCN3991)
@@ -632,6 +788,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
 
 	segment = data;
 	remain = size;
+	qca_dl_extra_count = 0;
+	qca_dl_extra_last = -1;
 	seg_max = MAX_SIZE_PER_TLV_SEGMENT;
 	if (qca_seg_size && qca_seg_size < MAX_SIZE_PER_TLV_SEGMENT)
 		seg_max = qca_seg_size;
@@ -649,13 +807,23 @@ static int qca_download_firmware(struct hci_dev *hdev,
 		if (!remain || segsize < seg_max)
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
+		qca_dl_seg_idx = i - 1;
 		ret = qca_tlv_send_segment(hdev, segsize, segment,
-					   config->dnld_mode, soc_type);
-		if (ret)
+					   config->dnld_mode, soc_type, !remain);
+		if (ret) {
+			if (qca_log_replies || qca_tlv_reply_lenient)
+				bt_dev_err(hdev, "QCA r0s: %s stopped at segment %d of %d (%d)",
+					   config->fwname, i - 1,
+					   DIV_ROUND_UP(size, seg_max), ret);
 			goto out;
+		}
 
 		segment += segsize;
 	}
+
+	if (qca_dl_extra_count)
+		bt_dev_info(hdev, "QCA r0s: %s sent; %u segment replies carried an extra byte (last 0x%02x)",
+			    config->fwname, qca_dl_extra_count, qca_dl_extra_last);
 
 	/* Latest qualcomm chipsets are not sending a command complete event
 	 * for every fw packet sent. They only respond with a vendor specific
@@ -784,6 +952,32 @@ static void qca_get_nvm_name_by_board(char *fwname, size_t max_size,
 	}
 }
 
+/*
+ * Bring-up: read the version again and compare the patch version with the
+ * one read before the download. A patch that took changes it from the ROM's
+ * value to the patch file's (TLV header bytes 0x14-0x15: 0x687c for the
+ * stock hpbtfw21.tlv).
+ */
+static void qca_r0s_log_version(struct hci_dev *hdev,
+				enum qca_btsoc_type soc_type,
+				struct qca_btsoc_version before, const char *when)
+{
+	struct qca_btsoc_version now;
+	int err;
+
+	err = qca_read_soc_version(hdev, &now, soc_type);
+	if (err) {
+		bt_dev_err(hdev, "QCA r0s: version %s not read (%d)", when, err);
+		return;
+	}
+
+	bt_dev_info(hdev, "QCA r0s: patch version %s 0x%04x (before 0x%04x): %s",
+		    when, le16_to_cpu(now.patch_ver),
+		    le16_to_cpu(before.patch_ver),
+		    now.patch_ver != before.patch_ver ? "patch applied" :
+		    "unchanged");
+}
+
 int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		   enum qca_btsoc_type soc_type, struct qca_btsoc_version ver,
 		   const char *firmware_name, const char *rampatch_name)
@@ -815,6 +1009,20 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 
 	if (soc_type == QCA_WCN6750)
 		qca_send_patch_config_cmd(hdev);
+	else if (soc_type == QCA_WCN6855 && qca_patch_config >= 0)
+		/* Bring-up: the outcome is logged, the download goes on */
+		qca_send_patch_config_val(hdev, qca_patch_config);
+
+	if (qca_rampatch_override && *qca_rampatch_override) {
+		bt_dev_info(hdev, "QCA r0s: patch file qca/%s (module parameter)",
+			    qca_rampatch_override);
+		rampatch_name = qca_rampatch_override;
+	}
+	if (qca_nvm_override && *qca_nvm_override) {
+		bt_dev_info(hdev, "QCA r0s: NVM file qca/%s (module parameter)",
+			    qca_nvm_override);
+		firmware_name = qca_nvm_override;
+	}
 
 	/* Download rampatch file */
 	config.type = TLV_TYPE_PATCH;
@@ -896,6 +1104,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 
 	/* Give the controller some time to get ready to receive the NVM */
 	msleep(10);
+
+	if (qca_reread_version >= 2)
+		qca_r0s_log_version(hdev, soc_type, ver, "after the patch download");
 
 	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850)
 		qca_read_fw_board_id(hdev, &boardid);
@@ -1029,6 +1240,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	default:
 		break;
 	}
+
+	if (qca_reread_version)
+		qca_r0s_log_version(hdev, soc_type, ver, "after setup");
 
 	err = qca_check_bdaddr(hdev, &config);
 	if (err)
