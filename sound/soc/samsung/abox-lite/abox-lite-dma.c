@@ -18,17 +18,24 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
 #include "abox-lite-priv.h"
 #include "abox-lite-regs.h"
+
+static bool pcm_diag;
+module_param(pcm_diag, bool, 0644);
+MODULE_PARM_DESC(pcm_diag,
+		 "Dump the stream's DMA, UAIF and route registers at start, after 100 ms and at stop (reads only)");
 
 #define ABOX_LITE_RDMA_BASE		0x1000
 #define ABOX_LITE_WDMA_BASE		0x3000
@@ -274,6 +281,83 @@ int abox_lite_dma_stop(struct abox_lite_dma *dma, bool may_sleep)
 }
 EXPORT_SYMBOL_NS_GPL(abox_lite_dma_stop, ABOX_LITE_NS);
 
+/*
+ * pcm_diag: the registers of a running stream, read raw while the block is
+ * powered (abox_lite_diag_read()); the vendor dumps the whole sfr window
+ * at the same moments (abox_dbg.c abox_dbg_dump_simple() on DMA timeouts).
+ * Never sleeps: also called from the trigger.
+ */
+static void abox_lite_dma_diag(struct abox_lite_dma *dma, const char *when)
+{
+	static const struct {
+		unsigned int off;
+		const char *name;
+	} dregs[] = {
+		{ ABOX_LITE_DMA_CTRL, "CTRL" },
+		{ ABOX_LITE_DMA_BUF_CTRL, "BUF_CTRL" },
+		{ ABOX_LITE_DMA_BUF_STR, "BUF_STR" },
+		{ ABOX_LITE_DMA_BUF_END, "BUF_END" },
+		{ ABOX_LITE_DMA_BUF_OFFSET, "BUF_OFFSET" },
+		{ ABOX_LITE_DMA_STR_POINT, "STR_POINT" },
+		{ ABOX_LITE_DMA_VOL_FACTOR, "VOL_FACTOR" },
+		{ ABOX_LITE_DMA_BIT_CTRL, "BIT_CTRL" },
+		{ ABOX_LITE_DMA_STATUS, "STATUS" },
+		{ ABOX_LITE_DMA_STATUS_ADD, "STATUS_ADD" },
+	}, sregs[] = {
+		{ ABOX_LITE_SYSPOWER_STATUS, "SYSPOWER_STATUS" },
+		{ ABOX_LITE_QCHANNEL_DISABLE, "QCHANNEL_DISABLE" },
+		{ ABOX_LITE_ROUTE_CTRL0, "ROUTE_CTRL0" },
+		{ ABOX_LITE_ROUTE_CTRL3, "ROUTE_CTRL3" },
+		{ ABOX_LITE_ROUTE_CTRL_CONNECT, "ROUTE_CTRL_CONNECT" },
+		{ ABOX_LITE_SPUS_CTRL_FC0, "SPUS_CTRL_FC0" },
+		{ ABOX_LITE_SPUS_MIXP_FORMAT, "SPUS_CTRL_MIXP_FORMAT" },
+		{ ABOX_LITE_SPUS_SIFS_CH_CTRL0, "SPUS_CTRL_SIFS_CH_CTRL0" },
+		{ ABOX_LITE_SPUM_CTRL_FC0, "SPUM_CTRL_FC0" },
+		{ ABOX_LITE_SPUM_SIFM_CH_CTRL0, "SPUM_CTRL_SIFM_CH_CTRL0" },
+		{ ABOX_LITE_SPUS_SBANK_RDMA(0), "SPUS_SBANK_RDMA0" },
+		{ ABOX_LITE_SPUM_SBANK_NSRC(0), "SPUM_SBANK_NSRC0" },
+	};
+	struct abox_lite *abox = dma->abox;
+	unsigned int i, base;
+	u32 v;
+
+	if (!READ_ONCE(pcm_diag) || !READ_ONCE(abox->powered))
+		return;
+	for (i = 0; i < ARRAY_SIZE(dregs); i++) {
+		abox_lite_diag_read(abox, dma->base + dregs[i].off, &v);
+		dev_info(dma->dev, "diag %s: %s%u %-10s %#010x\n", when,
+			 abox_lite_dma_name(dma), dma->id, dregs[i].name, v);
+	}
+	if (dma->uaif) {
+		base = dma->uaif->base;
+		abox_lite_diag_read(abox, base + ABOX_LITE_UAIF_CTRL0, &v);
+		dev_info(dma->dev, "diag %s: UAIF%u CTRL0      %#010x\n", when, dma->uaif->id, v);
+		abox_lite_diag_read(abox, base + ABOX_LITE_UAIF_CTRL1, &v);
+		dev_info(dma->dev, "diag %s: UAIF%u CTRL1      %#010x\n", when, dma->uaif->id, v);
+		abox_lite_diag_read(abox, base + ABOX_LITE_UAIF_CTRL2, &v);
+		dev_info(dma->dev, "diag %s: UAIF%u CTRL2      %#010x\n", when, dma->uaif->id, v);
+		abox_lite_diag_read(abox, base + ABOX_LITE_UAIF_STATUS, &v);
+		dev_info(dma->dev, "diag %s: UAIF%u STATUS     %#010x (bit 1 MIC, bit 0 SPK overflow/underflow)\n",
+			 when, dma->uaif->id, v);
+	}
+	for (i = 0; i < ARRAY_SIZE(sregs); i++) {
+		abox_lite_diag_read(abox, sregs[i].off, &v);
+		dev_info(dma->dev, "diag %s: %-24s %#010x\n", when, sregs[i].name, v);
+	}
+	/* abox_core.c reads 0x400; slif_soc.c writes 0x520 (abox_write_sysreg) */
+	dev_info(dma->dev, "diag %s: SYSREG_AUD 0x400 %#010x, 0x520 %#010x\n", when,
+		 readl(abox->sysreg + 0x400), readl(abox->sysreg + 0x520));
+}
+
+static void abox_lite_dma_diag_work(struct work_struct *work)
+{
+	struct abox_lite_dma *dma = container_of(to_delayed_work(work),
+						 struct abox_lite_dma, diag_work);
+
+	if (READ_ONCE(dma->running))
+		abox_lite_dma_diag(dma, "100 ms");
+}
+
 /* ---------------------------------------------------------------------- */
 /* PCM component */
 
@@ -378,6 +462,7 @@ static int abox_lite_dma_pcm_close(struct snd_soc_component *component,
 	struct abox_lite_dma *dma = to_dma_pcm(component)->dma;
 
 	hrtimer_cancel(&dma->timer);
+	cancel_delayed_work_sync(&dma->diag_work);
 	WRITE_ONCE(dma->substream, NULL);
 	abox_lite_pm_put(dma->abox);
 	abox_lite_dma_release(dma);
@@ -438,12 +523,17 @@ static int abox_lite_dma_pcm_trigger(struct snd_soc_component *component,
 			return err;
 		}
 		hrtimer_start(&dma->timer, dma->timer_period, HRTIMER_MODE_REL_SOFT);
+		if (READ_ONCE(pcm_diag)) {
+			abox_lite_dma_diag(dma, "start");
+			schedule_delayed_work(&dma->diag_work, msecs_to_jiffies(100));
+		}
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		WRITE_ONCE(dma->running, false);
 		hrtimer_try_to_cancel(&dma->timer);
+		abox_lite_dma_diag(dma, "stop");
 		return abox_lite_dma_stop(dma, false);
 	default:
 		return -EINVAL;
@@ -456,6 +546,7 @@ static int abox_lite_dma_pcm_sync_stop(struct snd_soc_component *component,
 	struct abox_lite_dma *dma = to_dma_pcm(component)->dma;
 
 	hrtimer_cancel(&dma->timer);
+	cancel_delayed_work_sync(&dma->diag_work);
 	if (READ_ONCE(dma->abox->powered) &&
 	    abox_lite_dma_wait(dma, false, ABOX_LITE_DMA_PROGRESS_US, NULL))
 		dev_warn(dma->dev, "%s%u: PROGRESS still set after stop\n",
@@ -518,6 +609,7 @@ int abox_lite_dma_register_pcm(struct device *dev, struct abox_lite_dma *dma)
 		return -ENOMEM;
 	pcm->dma = dma;
 	pcm->uaif = dev_get_drvdata(dev);
+	dma->uaif = pcm->uaif;
 
 	pcm->component.dev = dev;
 	/* Its own name: the UAIF's DAI component has the device's name */
@@ -568,6 +660,7 @@ static int abox_lite_dma_probe(struct platform_device *pdev)
 	dma->id = (off - base) / ABOX_LITE_DMA_BLOCK_SIZE;
 	hrtimer_setup(&dma->timer, abox_lite_dma_timer, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
+	INIT_DELAYED_WORK(&dma->diag_work, abox_lite_dma_diag_work);
 
 	platform_set_drvdata(pdev, dma);
 	err = abox_lite_register_dma(abox, dma);
@@ -585,6 +678,7 @@ static void abox_lite_dma_remove(struct platform_device *pdev)
 	struct abox_lite_dma *dma = platform_get_drvdata(pdev);
 
 	hrtimer_cancel(&dma->timer);
+	cancel_delayed_work_sync(&dma->diag_work);
 	abox_lite_unregister_dma(dma->abox, dma);
 }
 

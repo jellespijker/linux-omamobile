@@ -10,6 +10,7 @@
 
 #include <linux/hrtimer.h>
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/types.h>
 
 #include "abox-lite.h"
@@ -79,6 +80,8 @@ struct abox_lite_dma {
 	ktime_t timer_period;
 	unsigned int last_period;
 	bool running;
+	struct abox_lite_uaif *uaif;	/* the port whose PCM this is */
+	struct delayed_work diag_work;	/* pcm_diag: the 100 ms dump */
 };
 
 /* One UAIF serial port (abox-lite-uaif.c) */
