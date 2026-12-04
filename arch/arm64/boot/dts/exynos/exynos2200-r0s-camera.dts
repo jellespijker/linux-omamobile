@@ -11,14 +11,18 @@
  *    the PMIC as a legacy I2C device (reg = <0x59 0x00 0x10>). The pads
  *    have no pull-up in stock (i3c2_bus, pud 0: the I3C controller drives
  *    them); here both lines are open drain with the internal pull-ups.
- *    Only the outputs the front camera uses are described, plus the
- *    always-on buck-boost, with the stock voltages:
+ *    Only the outputs the front camera uses are described, with the stock
+ *    voltages (the same in all eight stock DTBOs, dtbo0-7):
  *      BUCK2 S2MPB02_BUCK2  1.30 V  (0x13d620)
  *      LDO5  VDDD_1.05V_VT  1.05 V  (0x100590)
  *      LDO9  VDDIO_1.8V_VT  1.80 V  (0x1b7740)
  *      LDO15 VDDA_2.8V_VT   2.80 V  (0x2ab980)
  *      LDO16 VDDAF_2.8V_VT  2.80 V  (0x2ab980)
- *      BB    S2MPB02_BB     3.40 V  (0x33e140, always on, boot on)
+ *    The buck-boost (stock S2MPB02_BB, always on, boot on) is left out on
+ *    purpose: its stock voltage depends on the board revision (3.3 V in
+ *    dtbo0-3, dtbo-hw_rev <= 0x17; 3.4 V in dtbo4-7, >= 0x18) and this
+ *    phone's revision is not confirmed, so it stays as the bootloader set
+ *    it (the test's pre stage reports it).
  *  - hsi2c_7 (USI PERIC2 channel, not in a camera power domain) with the
  *    stock pad states: "default"/"off_i2c" = hsi2c7_bus_in (inputs, no
  *    pull, so nothing feeds the unpowered sensor through the pull-ups),
@@ -61,14 +65,6 @@
 					regulator-name = "S2MPB02_BUCK2";
 					regulator-min-microvolt = <1300000>;
 					regulator-max-microvolt = <1300000>;
-				};
-
-				s2mpb02_bb: bb {
-					regulator-name = "S2MPB02_BB";
-					regulator-min-microvolt = <3400000>;
-					regulator-max-microvolt = <3400000>;
-					regulator-always-on;
-					regulator-boot-on;
 				};
 
 				s2mpb02_ldo5: ldo5 {
