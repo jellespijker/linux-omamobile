@@ -56,7 +56,22 @@
 	status = "okay";
 };
 
+/*
+ * "sram": stock abox@18c50000 reg "sram" = <0x02100000 0x40000> (base0.dts
+ * DT:5316-5317), the DSP SRAM where V abox/abox_core.c
+ * abox_imgloader_mem_setup() places the signed calliope_sram.bin (fw-id 0,
+ * offset 0) for the hypervisor's verify. Used only by abox-lite's optional
+ * fw_verify stages (abox-lite-fw.c); the DSP cores stay off. The unsigned
+ * calliope_dram.bin and its abox_rmem region (exynos2200-r0s.dts
+ * abox@88d800000, already no-map) are not needed for the verify and are
+ * not used.
+ */
 &abox {
+	reg = <0x18c50000 0x40000>,
+	      <0x18c10000 0x10000>,
+	      <0x18ce0000 0x10000>,
+	      <0x02100000 0x40000>;
+	reg-names = "sfr", "sysreg", "timer", "sram";
 	status = "okay";
 };
 
