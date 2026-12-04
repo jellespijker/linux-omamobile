@@ -151,12 +151,58 @@ static void gfxhub_v2_1_init_gart_aperture_regs(struct amdgpu_device *adev)
 		     (u32)(adev->gmc.gart_end >> 44));
 }
 
+/*
+ * Samsung Xclipse 920: no VRAM. The frame buffer aperture is placed over the
+ * 16 MiB-aligned window of the firmware region (TMR) the RLC boots from, at
+ * an identity offset, exactly as the vendor driver does (sgpu
+ * gfxhub_v2_1.c: gfxhub_v2_1_init_system_aperture_regs(), CHIP_VANGOGH_LITE
+ * branch, "Disable LFB"). The default page is a system page: there is no
+ * VRAM scratch (sgpu uses its sysram_scratch page; the dummy page serves
+ * here). AGP is off as in mainline.
+ */
+static void gfxhub_v2_1_xclipse_system_aperture_regs(struct amdgpu_device *adev)
+{
+	u64 tmr_base = adev->gfx.rlc.rlc_autoload_gpu_addr;
+	u64 value;
+
+	WREG32_SOC15(GC, 0, mmGCMC_VM_AGP_BASE, 0);
+	WREG32_SOC15(GC, 0, mmGCMC_VM_AGP_TOP, 0);
+	WREG32_SOC15(GC, 0, mmGCMC_VM_AGP_BOT, 0x00FFFFFF);
+
+	WREG32_SOC15(GC, 0, mmGCMC_VM_SYSTEM_APERTURE_LOW_ADDR,
+		     (tmr_base >> 24) << 6);
+	WREG32_SOC15(GC, 0, mmGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR,
+		     ((tmr_base >> 24) + 1) << 6);
+	WREG32_SOC15(GC, 0, mmGCMC_VM_FB_LOCATION_BASE, tmr_base >> 24);
+	WREG32_SOC15(GC, 0, mmGCMC_VM_FB_LOCATION_TOP, (tmr_base >> 24) + 1);
+	WREG32_SOC15(GC, 0, mmGCMC_VM_FB_OFFSET, tmr_base >> 24);
+
+	value = adev->dummy_page_addr;
+	WREG32_SOC15(GC, 0, mmGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB,
+		     (u32)(value >> 12));
+	WREG32_SOC15(GC, 0, mmGCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB,
+		     (u32)(value >> 44));
+
+	WREG32_SOC15(GC, 0, mmGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32,
+		     (u32)(adev->dummy_page_addr >> 12));
+	WREG32_SOC15(GC, 0, mmGCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32,
+		     (u32)((u64)adev->dummy_page_addr >> 44));
+
+	WREG32_FIELD15(GC, 0, GCVM_L2_PROTECTION_FAULT_CNTL2,
+		       ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY, 1);
+}
+
 static void gfxhub_v2_1_init_system_aperture_regs(struct amdgpu_device *adev)
 {
 	uint64_t value;
 
 	if (amdgpu_sriov_vf(adev))
 		return;
+
+	if (amdgpu_is_xclipse(adev)) {
+		gfxhub_v2_1_xclipse_system_aperture_regs(adev);
+		return;
+	}
 
 	/* Program the AGP BAR */
 	WREG32_SOC15(GC, 0, mmGCMC_VM_AGP_BASE, 0);
@@ -245,11 +291,21 @@ static void gfxhub_v2_1_init_cache_regs(struct amdgpu_device *adev)
 		tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL3,
 				    L2_CACHE_BIGK_FRAGMENT_SIZE, 6);
 	}
+	/* sgpu gfxhub_v2_1.c: gfxhub_v2_1_init_cache_regs(), CHIP_VANGOGH_LITE */
+	if (amdgpu_is_xclipse(adev))
+		tmp = 0x00100003;
 	WREG32_SOC15(GC, 0, mmGCVM_L2_CNTL3, tmp);
 
+	/*
+	 * Xclipse: page directories and tables are in system memory and their
+	 * addresses are physical, so the walker's requests are physical (sgpu
+	 * gfxhub_v2_1.c: gfxhub_v2_1_init_cache_regs() sets both to 1)
+	 */
 	tmp = mmGCVM_L2_CNTL4_DEFAULT;
-	tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL4, VMC_TAP_PDE_REQUEST_PHYSICAL, 0);
-	tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL4, VMC_TAP_PTE_REQUEST_PHYSICAL, 0);
+	tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL4, VMC_TAP_PDE_REQUEST_PHYSICAL,
+			    amdgpu_is_xclipse(adev) ? 1 : 0);
+	tmp = REG_SET_FIELD(tmp, GCVM_L2_CNTL4, VMC_TAP_PTE_REQUEST_PHYSICAL,
+			    amdgpu_is_xclipse(adev) ? 1 : 0);
 	WREG32_SOC15(GC, 0, mmGCVM_L2_CNTL4, tmp);
 
 	tmp = mmGCVM_L2_CNTL5_DEFAULT;
@@ -512,6 +568,14 @@ static void gfxhub_v2_1_utcl2_harvest(struct amdgpu_device *adev)
 	u32 max_sa_mask = amdgpu_gfx_create_bitmask(
 		adev->gfx.config.max_sh_per_se *
 		adev->gfx.config.max_shader_engines);
+
+	/*
+	 * Xclipse reports GC 10.3.1 but its GCUTCL2_HARVEST_BYPASS_GROUPS is
+	 * at 0x16f7 (gc_10_4_0_offset.h), not Yellow Carp's 0x16f8, and it has
+	 * one SA; sgpu does not program it.
+	 */
+	if (amdgpu_is_xclipse(adev))
+		return;
 
 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
 	case IP_VERSION(10, 3, 1):
