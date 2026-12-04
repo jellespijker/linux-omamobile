@@ -5931,10 +5931,11 @@ void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev)
 	gfx_v10_0_cp_enable(adev, false);
 }
 
+static void gfx_v10_0_xclipse_post_boot(struct amdgpu_device *adev);
+
 static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev, bool cold,
 				      unsigned int tries)
 {
-	unsigned int i;
 	int r;
 
 	r = gfx_v10_0_xclipse_fw_boot(adev, cold, tries);
@@ -5942,6 +5943,28 @@ static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev, bool cold,
 		dev_err(adev->dev, "xclipse: RLC did not start: %d\n", r);
 		return r;
 	}
+
+	gfx_v10_0_xclipse_post_boot(adev);
+
+	/* the boot logs once; runtime resumes keep quiet */
+	if (adev->in_runpm)
+		return 0;
+
+	dev_info(adev->dev, "xclipse: RLC running: RLC_RLCS_BOOTLOAD_STATUS %#x CP_STAT %#x GRBM_STATUS %#x\n",
+		 RREG32_SOC15(GC, 0, mmRLC_RLCS_BOOTLOAD_STATUS),
+		 RREG32_SOC15(GC, 0, mmCP_STAT),
+		 RREG32_SOC15(GC, 0, mmGRBM_STATUS));
+	dev_info(adev->dev, "xclipse: firmware RLC %#x PFP %#x ME %#x MEC %#x\n",
+		 adev->gfx.rlc_fw_version, adev->gfx.pfp_fw_version,
+		 adev->gfx.me_fw_version, adev->gfx.mec_fw_version);
+
+	return 0;
+}
+
+/* sgpu gfx_v10_0_fw_init(): the settings right after the start SMC */
+static void gfx_v10_0_xclipse_post_boot(struct amdgpu_device *adev)
+{
+	unsigned int i;
 
 	/* sgpu gfx_v10_0_fw_init(): "DEBUG SCI: ACEM setting" */
 	WREG32_SOC15(GC, 0, mmGL2ACEM_BIN0_xclipse, 0x124D96DB);
@@ -5956,22 +5979,32 @@ static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev, bool cold,
 			WREG32(gfx_v10_0_xclipse_evt1_0_init[i].reg,
 			       gfx_v10_0_xclipse_evt1_0_init[i].val);
 	}
-
-	dev_info(adev->dev, "xclipse: RLC running: RLC_RLCS_BOOTLOAD_STATUS %#x CP_STAT %#x GRBM_STATUS %#x\n",
-		 RREG32_SOC15(GC, 0, mmRLC_RLCS_BOOTLOAD_STATUS),
-		 RREG32_SOC15(GC, 0, mmCP_STAT),
-		 RREG32_SOC15(GC, 0, mmGRBM_STATUS));
-	dev_info(adev->dev, "xclipse: firmware RLC %#x PFP %#x ME %#x MEC %#x\n",
-		 adev->gfx.rlc_fw_version, adev->gfx.pfp_fw_version,
-		 adev->gfx.me_fw_version, adev->gfx.mec_fw_version);
-
-	return 0;
 }
 
 /* runtime resume (amdgpu_xclipse_pm.c), before the IP blocks resume */
 int gfx_v10_0_xclipse_runtime_boot(struct amdgpu_device *adev, bool cold,
 				   unsigned int tries)
 {
+	u32 status;
+
+	/*
+	 * The domain stayed on, so the GC was never reset and can be read:
+	 * if the RLC still reports itself booted, skip the start SMC and its
+	 * autoload wait. That is where the vendor ends up as well when the
+	 * secure monitor answers ALREADY_DONE (sgpu gfx_v10_0_fw_init():
+	 * RLC_RLCS_BOOTLOAD_STATUS & 0xC0000000, then nothing more). The
+	 * ACEM and SX settings are written again all the same.
+	 */
+	if (!cold) {
+		status = RREG32_SOC15(GC, 0, mmRLC_RLCS_BOOTLOAD_STATUS);
+		if (status & 0xc0000000) {
+			dev_dbg(adev->dev, "xclipse: RLC still booted (RLC_RLCS_BOOTLOAD_STATUS %#x): no start SMC\n",
+				status);
+			gfx_v10_0_xclipse_post_boot(adev);
+			return 0;
+		}
+	}
+
 	return gfx_v10_0_xclipse_rlc_boot(adev, cold, tries);
 }
 

@@ -1040,7 +1040,15 @@ static int gmc_v10_0_gart_enable(struct amdgpu_device *adev)
 		return -EINVAL;
 	}
 
-	amdgpu_gtt_mgr_recover(&adev->mman.gtt_mgr);
+	/*
+	 * The GART table is rewritten from the GTT manager for a table in
+	 * VRAM that may have lost its contents. Xclipse keeps it in system
+	 * memory (no VRAM), which a runtime suspend does not touch, and the
+	 * vendor does not rewrite it on resume (sgpu gmc_v10_0.c:
+	 * gmc_v10_0_gart_enable(); amdgpu_gtt_mgr_recover() only on reset).
+	 */
+	if (!(amdgpu_is_xclipse(adev) && adev->in_runpm))
+		amdgpu_gtt_mgr_recover(&adev->mman.gtt_mgr);
 
 	if (!adev->in_s0ix) {
 		r = adev->gfxhub.funcs->gart_enable(adev);
