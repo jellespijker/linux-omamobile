@@ -101,6 +101,21 @@ bool amdgpu_bo_is_amdgpu_bo(struct ttm_buffer_object *bo)
 	return false;
 }
 
+/*
+ * Samsung Xclipse 920 has no VRAM: every VRAM request is served from GTT,
+ * as the vendor driver's force_gtt mode does (sgpu amdgpu_gem.c:
+ * amdgpu_gem_object_create(), sgpu amdgpu_object.c:
+ * amdgpu_bo_get_preferred_pin_domain(); SM-S901B kernel source,
+ * drivers/gpu/drm/samsung/sgpu/). No VRAM manager exists on that chip.
+ */
+static u32 amdgpu_bo_no_vram_domain(struct amdgpu_device *adev, u32 domain)
+{
+	if (amdgpu_is_xclipse(adev) && (domain & AMDGPU_GEM_DOMAIN_VRAM))
+		domain = (domain & ~AMDGPU_GEM_DOMAIN_VRAM) |
+			 AMDGPU_GEM_DOMAIN_GTT;
+	return domain;
+}
+
 /**
  * amdgpu_bo_placement_from_domain - set buffer's placement
  * @abo: &amdgpu_bo buffer object whose placement is to be set
@@ -116,6 +131,8 @@ void amdgpu_bo_placement_from_domain(struct amdgpu_bo *abo, u32 domain)
 	struct ttm_place *places = abo->placements;
 	u64 flags = abo->flags;
 	u32 c = 0;
+
+	domain = amdgpu_bo_no_vram_domain(adev, domain);
 
 	if (domain & AMDGPU_GEM_DOMAIN_VRAM) {
 		unsigned int visible_pfn = adev->gmc.visible_vram_size >> PAGE_SHIFT;
@@ -642,6 +659,9 @@ int amdgpu_bo_create(struct amdgpu_device *adev,
 	struct amdgpu_bo *bo;
 	unsigned long page_align, size = bp->size;
 	int r;
+
+	bp->domain = amdgpu_bo_no_vram_domain(adev, bp->domain);
+	bp->preferred_domain = amdgpu_bo_no_vram_domain(adev, bp->preferred_domain);
 
 	/* Note that GDS/GWS/OA allocates 1 page per byte/resource. */
 	if (bp->domain & (AMDGPU_GEM_DOMAIN_GWS | AMDGPU_GEM_DOMAIN_OA)) {
@@ -1593,6 +1613,8 @@ uint32_t amdgpu_bo_mem_stats_placement(struct amdgpu_bo *bo)
 uint32_t amdgpu_bo_get_preferred_domain(struct amdgpu_device *adev,
 					    uint32_t domain)
 {
+	domain = amdgpu_bo_no_vram_domain(adev, domain);
+
 	if ((domain == (AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT)) &&
 	    ((adev->asic_type == CHIP_CARRIZO) || (adev->asic_type == CHIP_STONEY))) {
 		domain = AMDGPU_GEM_DOMAIN_VRAM;

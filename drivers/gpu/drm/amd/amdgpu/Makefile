@@ -48,7 +48,8 @@ ccflags-y := -I$(FULL_AMD_PATH)/include/asic_reg \
 subdir-ccflags-y += -Wno-override-init
 subdir-ccflags-$(CONFIG_DRM_AMDGPU_WERROR) += -Werror
 
-amdgpu-y := amdgpu_drv.o
+amdgpu-y := amdgpu_drv.o amdgpu_bus.o
+amdgpu-$(CONFIG_DRM_AMDGPU_PLATFORM) += amdgpu_platform.o
 
 # add KMS driver
 amdgpu-y += amdgpu_device.o amdgpu_reg_access.o amdgpu_doorbell_mgr.o amdgpu_kms.o \
@@ -348,5 +349,10 @@ AMD_GPU_RAS_PATH := ../ras
 AMD_GPU_RAS_FULL_PATH := $(FULL_AMD_PATH)/ras
 include $(AMD_GPU_RAS_FULL_PATH)/Makefile
 amdgpu-y += $(AMD_GPU_RAS_FILES)
+
+# Samsung Xclipse 920
+amdgpu-y += xclipse.o xclipse_ih.o
+amdgpu-$(CONFIG_DRM_AMDGPU_XCLIPSE_FW) += xclipse_fw.o
+obj-$(CONFIG_DRM_XCLIPSE_FWTEST) += xclipse_fwtest.o
 
 obj-$(CONFIG_DRM_AMDGPU)+= amdgpu.o

@@ -48,6 +48,8 @@
 #include <linux/vga_switcheroo.h>
 #include <linux/efi.h>
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
+#include "xclipse.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_i2c.h"
 #include "atom.h"
@@ -151,6 +153,7 @@ const char *amdgpu_asic_name[] = {
 	"BEIGE_GOBY",
 	"YELLOW_CARP",
 	"IP DISCOVERY",
+	"XCLIPSE920",
 	"LAST",
 };
 
@@ -609,6 +612,10 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 	int bamaco_support;
 
 	adev->pm.rpm_mode = AMDGPU_RUNPM_NONE;
+	/* BOCO/BACO/BAMACO are PCI mechanisms; platform PM is genpd's (WS-D) */
+	if (!amdgpu_bus_is_pci(adev))
+		return;
+
 	if (pci_is_thunderbolt_attached(adev->pdev) ||
 	    dev_is_removable(&adev->pdev->dev)) {
 		dev_info(adev->dev,
@@ -771,7 +778,7 @@ static int amdgpu_device_read_fb_via_bar0(struct amdgpu_device *adev,
 	if (!buf || !size)
 		return -EINVAL;
 
-	if (!amdgpu_sriov_vf(adev))
+	if (!amdgpu_sriov_vf(adev) || !amdgpu_bus_is_pci(adev))
 		return -EINVAL;
 
 	flags = pci_resource_flags(adev->pdev, 0);
@@ -939,6 +946,10 @@ u32 amdgpu_device_get_rev_id(struct amdgpu_device *adev)
 
 static uint32_t amdgpu_device_get_vbios_flags(struct amdgpu_device *adev)
 {
+	/* A platform GPU has no VBIOS: no ROM BAR, no ATRM/VFCT, no VRAM copy */
+	if (!amdgpu_bus_is_pci(adev))
+		return AMDGPU_VBIOS_SKIP;
+
 	if (hweight32(adev->aid_mask) && (adev->flags & AMD_IS_APU))
 		return AMDGPU_VBIOS_SKIP;
 
@@ -1064,6 +1075,9 @@ void amdgpu_device_program_register_sequence(struct amdgpu_device *adev,
  */
 void amdgpu_device_pci_config_reset(struct amdgpu_device *adev)
 {
+	if (!amdgpu_bus_is_pci(adev))
+		return;
+
 	pci_write_config_dword(adev->pdev, 0x7c, AMDGPU_ASIC_RESET_DATA);
 }
 
@@ -1076,6 +1090,9 @@ void amdgpu_device_pci_config_reset(struct amdgpu_device *adev)
  */
 int amdgpu_device_pci_reset(struct amdgpu_device *adev)
 {
+	if (!amdgpu_bus_is_pci(adev))
+		return -ENODEV;
+
 	return pci_reset_function(adev->pdev);
 }
 
@@ -1098,6 +1115,10 @@ int amdgpu_device_resize_fb_bar(struct amdgpu_device *adev)
 	u16 cmd;
 
 	if (!IS_ENABLED(CONFIG_PHYS_ADDR_T_64BIT))
+		return 0;
+
+	/* No BAR to resize on a platform device */
+	if (!amdgpu_bus_is_pci(adev))
 		return 0;
 
 	/* Bypass for VF */
@@ -1400,6 +1421,8 @@ bool amdgpu_device_should_use_aspm(struct amdgpu_device *adev)
 	}
 	if (adev->flags & AMD_IS_APU)
 		return false;
+	if (!amdgpu_bus_is_pci(adev))
+		return false;
 	if (amdgpu_device_aspm_support_quirk(adev))
 		return false;
 
@@ -1543,14 +1566,14 @@ static int amdgpu_device_init_apu_flags(struct amdgpu_device *adev)
 
 	switch (adev->asic_type) {
 	case CHIP_RAVEN:
-		if (adev->pdev->device == 0x15dd)
+		if (amdgpu_bus_device_id(adev) == 0x15dd)
 			adev->apu_flags |= AMD_APU_IS_RAVEN;
-		if (adev->pdev->device == 0x15d8)
+		if (amdgpu_bus_device_id(adev) == 0x15d8)
 			adev->apu_flags |= AMD_APU_IS_PICASSO;
 		break;
 	case CHIP_RENOIR:
-		if ((adev->pdev->device == 0x1636) ||
-		    (adev->pdev->device == 0x164c))
+		if ((amdgpu_bus_device_id(adev) == 0x1636) ||
+		    (amdgpu_bus_device_id(adev) == 0x164c))
 			adev->apu_flags |= AMD_APU_IS_RENOIR;
 		else
 			adev->apu_flags |= AMD_APU_IS_GREEN_SARDINE;
@@ -1561,8 +1584,8 @@ static int amdgpu_device_init_apu_flags(struct amdgpu_device *adev)
 	case CHIP_YELLOW_CARP:
 		break;
 	case CHIP_CYAN_SKILLFISH:
-		if ((adev->pdev->device == 0x13FE) ||
-		    (adev->pdev->device == 0x143F))
+		if ((amdgpu_bus_device_id(adev) == 0x13FE) ||
+		    (amdgpu_bus_device_id(adev) == 0x143F))
 			adev->apu_flags |= AMD_APU_IS_CYAN_SKILLFISH2;
 		break;
 	default:
@@ -1757,7 +1780,7 @@ static void amdgpu_device_enable_virtual_display(struct amdgpu_device *adev)
 	adev->enable_virtual_display = false;
 
 	if (amdgpu_virtual_display) {
-		const char *pci_address_name = pci_name(adev->pdev);
+		const char *pci_address_name = amdgpu_bus_name(adev);
 		char *pciaddstr, *pciaddstr_tmp, *pciaddname_tmp, *pciaddname;
 
 		pciaddstr = kstrdup(amdgpu_virtual_display, GFP_KERNEL);
@@ -1956,6 +1979,10 @@ static void amdgpu_uid_fini(struct amdgpu_device *adev)
 
 static void amdgpu_device_init_pcie_links(struct amdgpu_device *adev)
 {
+	/* No PCIe link: link_dev and link_partner stay NULL */
+	if (!amdgpu_bus_is_pci(adev))
+		return;
+
 	adev->link_dev = adev->pdev;
 	adev->link_partner = pci_upstream_bridge(adev->link_dev);
 
@@ -2052,6 +2079,14 @@ static int amdgpu_device_ip_early_init(struct amdgpu_device *adev)
 		if (r)
 			return r;
 		break;
+	case CHIP_XCLIPSE920:
+		/* no IP discovery table: hard-coded IP list (xclipse.c) */
+		r = xclipse_set_ip_blocks(adev);
+		if (r) {
+			adev->num_ip_blocks = 0;
+			return r;
+		}
+		break;
 	default:
 		r = amdgpu_discovery_set_ip_blocks(adev);
 		if (r) {
@@ -2072,6 +2107,7 @@ static int amdgpu_device_ip_early_init(struct amdgpu_device *adev)
 	    (amdgpu_is_atpx_hybrid() ||
 	     amdgpu_has_atpx_dgpu_power_cntl()) &&
 	    ((adev->flags & AMD_IS_APU) == 0) &&
+	    amdgpu_bus_is_pci(adev) &&
 	    !dev_is_removable(&adev->pdev->dev))
 		adev->flags |= AMD_IS_PX;
 
@@ -3473,13 +3509,13 @@ static void amdgpu_device_detect_sriov_bios(struct amdgpu_device *adev)
 /**
  * amdgpu_device_asic_has_dc_support - determine if DC supports the asic
  *
- * @pdev : pci device context
+ * @dev: the GPU's bus device, for messages
  * @asic_type: AMD asic type
  *
  * Check if there is DC (new modesetting infrastructre) support for an asic.
  * returns true if DC has support, false if not.
  */
-bool amdgpu_device_asic_has_dc_support(struct pci_dev *pdev,
+bool amdgpu_device_asic_has_dc_support(struct device *dev,
 				       enum amd_asic_type asic_type)
 {
 	switch (asic_type) {
@@ -3501,7 +3537,7 @@ bool amdgpu_device_asic_has_dc_support(struct pci_dev *pdev,
 	default:
 		if (amdgpu_dc > 0)
 			dev_info_once(
-				&pdev->dev,
+				dev,
 				"Display Core has been requested via kernel parameter but isn't supported by ASIC, ignoring\n");
 		return false;
 #endif
@@ -3521,7 +3557,7 @@ bool amdgpu_device_has_dc_support(struct amdgpu_device *adev)
 	    (adev->harvest_ip_mask & AMD_HARVEST_IP_DMU_MASK))
 		return false;
 
-	return amdgpu_device_asic_has_dc_support(adev->pdev, adev->asic_type);
+	return amdgpu_device_asic_has_dc_support(adev->dev, adev->asic_type);
 }
 
 static void amdgpu_device_xgmi_reset_func(struct work_struct *__work)
@@ -3747,7 +3783,8 @@ static void amdgpu_device_sys_interface_fini(struct amdgpu_device *adev)
 static bool
 amdgpu_device_should_register_switcheroo(struct amdgpu_device *adev, bool px)
 {
-	return !pci_is_thunderbolt_attached(adev->pdev) &&
+	return amdgpu_bus_is_pci(adev) &&
+	       !pci_is_thunderbolt_attached(adev->pdev) &&
 	       (px || (!dev_is_removable(&adev->pdev->dev) &&
 		       apple_gmux_detect(NULL, NULL)));
 }
@@ -3765,7 +3802,6 @@ amdgpu_device_should_register_switcheroo(struct amdgpu_device *adev, bool px)
 int amdgpu_device_init(struct amdgpu_device *adev,
 		       uint32_t flags)
 {
-	struct pci_dev *pdev = adev->pdev;
 	int r, i;
 	bool px = false;
 	u32 max_MBps;
@@ -3801,8 +3837,9 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 	dev_info(
 		adev->dev,
 		"initializing kernel modesetting (%s 0x%04X:0x%04X 0x%04X:0x%04X 0x%02X).\n",
-		amdgpu_asic_name[adev->asic_type], pdev->vendor, pdev->device,
-		pdev->subsystem_vendor, pdev->subsystem_device, pdev->revision);
+		amdgpu_asic_name[adev->asic_type], amdgpu_bus_vendor_id(adev),
+		amdgpu_bus_device_id(adev), amdgpu_bus_subsystem_vendor_id(adev),
+		amdgpu_bus_subsystem_device_id(adev), amdgpu_bus_revision(adev));
 
 	/* mutex initialization are all done here so we
 	 * can recall function without having locking issues
@@ -3903,13 +3940,10 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 
 	/* Registers mapping */
 	/* TODO: block userspace mapping of io register */
-	if (adev->asic_type >= CHIP_BONAIRE) {
-		adev->rmmio_base = pci_resource_start(adev->pdev, 5);
-		adev->rmmio_size = pci_resource_len(adev->pdev, 5);
-	} else {
-		adev->rmmio_base = pci_resource_start(adev->pdev, 2);
-		adev->rmmio_size = pci_resource_len(adev->pdev, 2);
-	}
+	r = amdgpu_bus_get_window(adev, AMDGPU_BUS_WIN_MMIO,
+				  &adev->rmmio_base, &adev->rmmio_size);
+	if (r)
+		return r;
 
 	for (i = 0; i < AMD_IP_BLOCK_TYPE_NUM; i++)
 		atomic_set(&adev->pm.pwr_state[i], POWER_STATE_UNKNOWN);
@@ -3963,8 +3997,9 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 	 * No need to remove conflicting FBs for non-display class devices.
 	 * This prevents the sysfb from being freed accidently.
 	 */
-	if ((pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA ||
-	    (pdev->class >> 8) == PCI_CLASS_DISPLAY_OTHER) {
+	if (amdgpu_bus_is_pci(adev) &&
+	    ((adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA ||
+	     (adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_OTHER)) {
 		/* Get rid of things like offb */
 		r = aperture_remove_conflicting_pci_devices(adev->pdev, amdgpu_kms_driver.name);
 		if (r)
@@ -4015,6 +4050,9 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 		   (adev->gmc.xgmi.connected_to_cpu &&
 		   amdgpu_ip_version(adev, GC_HWIP, 0) >= IP_VERSION(12, 1, 0))) {
 		adev->have_atomics_support = true;
+	} else if (!amdgpu_bus_is_pci(adev)) {
+		/* No PCIe root port to ask; the chip code decides (WS-C) */
+		adev->have_atomics_support = false;
 	} else {
 		adev->have_atomics_support =
 			!pci_enable_atomic_ops_to_root(adev->pdev,
@@ -4192,13 +4230,14 @@ fence_driver_init:
 
 	/* Have stored pci confspace at hand for restore in sudden PCI error */
 	if (amdgpu_device_cache_pci_state(adev->pdev))
-		pci_restore_state(pdev);
+		pci_restore_state(adev->pdev);
 
 	/* if we have > 1 VGA cards, then disable the amdgpu VGA resources */
 	/* this will fail for cards that aren't VGA class devices, just
 	 * ignore it
 	 */
-	if ((adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
+	if (amdgpu_bus_is_pci(adev) &&
+	    (adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
 		vga_client_register(adev->pdev, amdgpu_device_vga_set_decode);
 
 	px = amdgpu_device_supports_px(adev);
@@ -4315,7 +4354,7 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
 	 * before ip_fini_early to prevent kfd locking refcount issues by calling
 	 * amdgpu_amdkfd_suspend()
 	 */
-	if (pci_dev_is_disconnected(adev->pdev))
+	if (amdgpu_bus_is_pci(adev) && pci_dev_is_disconnected(adev->pdev))
 		amdgpu_amdkfd_device_fini_sw(adev);
 
 	amdgpu_coredump_fini(adev);
@@ -4328,7 +4367,7 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
 
 	amdgpu_gart_dummy_page_fini(adev);
 
-	if (pci_dev_is_disconnected(adev->pdev))
+	if (amdgpu_bus_is_pci(adev) && pci_dev_is_disconnected(adev->pdev))
 		amdgpu_device_unmap_mmio(adev);
 
 }
@@ -4374,7 +4413,8 @@ void amdgpu_device_fini_sw(struct amdgpu_device *adev)
 	if (px)
 		vga_switcheroo_fini_domain_pm_ops(adev->dev);
 
-	if ((adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
+	if (amdgpu_bus_is_pci(adev) &&
+	    (adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
 		vga_client_unregister(adev->pdev);
 
 	if (adev->rmmio) {
@@ -4947,6 +4987,10 @@ int amdgpu_device_mode1_reset(struct amdgpu_device *adev)
 	/* Cache the state before bus master disable. The saved config space
 	 * values are used in other cases like restore after mode-2 reset.
 	 */
+	/* Mode 1 reset goes through the SMU or PSP of a PCI GPU */
+	if (!amdgpu_bus_is_pci(adev))
+		return -EOPNOTSUPP;
+
 	amdgpu_device_cache_pci_state(adev->pdev);
 
 	/* disable BM */
@@ -5359,6 +5403,10 @@ static void amdgpu_device_resume_display_audio(struct amdgpu_device *adev)
 {
 	struct pci_dev *p = NULL;
 
+	/* The HDMI audio function is function 1 of the GPU's PCI device */
+	if (!amdgpu_bus_is_pci(adev))
+		return;
+
 	p = pci_get_domain_bus_and_slot(pci_domain_nr(adev->pdev->bus),
 			adev->pdev->bus->number, 1);
 	if (p) {
@@ -5379,6 +5427,9 @@ static int amdgpu_device_suspend_display_audio(struct amdgpu_device *adev)
 	 * For now, only BACO and mode1 reset are confirmed
 	 * to suffer the audio issue without proper suspended.
 	 */
+	if (!amdgpu_bus_is_pci(adev))
+		return -ENODEV;
+
 	reset_method = amdgpu_asic_reset_method(adev);
 	if ((reset_method != AMD_RESET_METHOD_BACO) &&
 	     (reset_method != AMD_RESET_METHOD_MODE1))
@@ -5867,6 +5918,9 @@ static void amdgpu_device_partner_bandwidth(struct amdgpu_device *adev,
 	*speed = PCI_SPEED_UNKNOWN;
 	*width = PCIE_LNK_WIDTH_UNKNOWN;
 
+	if (!amdgpu_bus_is_pci(adev))
+		return;
+
 	if (amdgpu_device_pcie_dynamic_switching_supported(adev)) {
 		if (adev->link_partner) {
 			*speed = pcie_get_speed_cap(adev->link_partner);
@@ -5919,8 +5973,9 @@ static void amdgpu_device_get_pcie_info(struct amdgpu_device *adev)
 	if (amdgpu_pcie_lane_cap)
 		adev->pm.pcie_mlw_mask = amdgpu_pcie_lane_cap;
 
-	/* covers APUs as well */
-	if (pci_is_root_bus(adev->pdev->bus) && !amdgpu_passthrough(adev)) {
+	/* covers APUs and platform devices as well */
+	if (!amdgpu_bus_is_pci(adev) ||
+	    (pci_is_root_bus(adev->pdev->bus) && !amdgpu_passthrough(adev))) {
 		if (adev->pm.pcie_gen_mask == 0)
 			adev->pm.pcie_gen_mask = AMDGPU_DEFAULT_PCIE_GEN_MASK;
 		if (adev->pm.pcie_mlw_mask == 0)
@@ -6111,6 +6166,9 @@ bool amdgpu_device_is_peer_accessible(struct amdgpu_device *adev,
 				      struct amdgpu_device *peer_adev)
 {
 #ifdef CONFIG_HSA_AMD_P2P
+	if (!amdgpu_bus_is_pci(adev) || !amdgpu_bus_is_pci(peer_adev))
+		return false;
+
 	bool p2p_access =
 		!adev->gmc.xgmi.connected_to_cpu &&
 		!(pci_p2pdma_distance(adev->pdev, peer_adev->dev, false) < 0);
@@ -6474,9 +6532,16 @@ static void amdgpu_device_load_switch_state(struct amdgpu_device *adev)
 
 bool amdgpu_device_cache_pci_state(struct pci_dev *pdev)
 {
-	struct drm_device *dev = pci_get_drvdata(pdev);
-	struct amdgpu_device *adev = drm_to_adev(dev);
+	struct drm_device *dev;
+	struct amdgpu_device *adev;
 	int r;
+
+	/* adev->pdev of a platform device: nothing to save */
+	if (!pdev)
+		return false;
+
+	dev = pci_get_drvdata(pdev);
+	adev = drm_to_adev(dev);
 
 	if (amdgpu_sriov_vf(adev))
 		return false;
@@ -6503,9 +6568,16 @@ bool amdgpu_device_cache_pci_state(struct pci_dev *pdev)
 
 bool amdgpu_device_load_pci_state(struct pci_dev *pdev)
 {
-	struct drm_device *dev = pci_get_drvdata(pdev);
-	struct amdgpu_device *adev = drm_to_adev(dev);
+	struct drm_device *dev;
+	struct amdgpu_device *adev;
 	int r;
+
+	/* adev->pdev of a platform device: nothing to restore */
+	if (!pdev)
+		return false;
+
+	dev = pci_get_drvdata(pdev);
+	adev = drm_to_adev(dev);
 
 	if (!adev->pci_state)
 		return false;
@@ -6602,8 +6674,10 @@ void amdgpu_device_halt(struct amdgpu_device *adev)
 
 	amdgpu_device_unmap_mmio(adev);
 
-	pci_disable_device(pdev);
-	pci_wait_for_pending_transaction(pdev);
+	if (pdev) {
+		pci_disable_device(pdev);
+		pci_wait_for_pending_transaction(pdev);
+	}
 }
 
 /**

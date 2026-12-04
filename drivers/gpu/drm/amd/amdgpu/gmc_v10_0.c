@@ -48,6 +48,7 @@
 #include "gfxhub_v2_1.h"
 #include "mmhub_v2_0.h"
 #include "mmhub_v2_3.h"
+#include "amdgpu_bus.h"
 #include "athub_v2_0.h"
 #include "athub_v2_1.h"
 
@@ -66,8 +67,11 @@ gmc_v10_0_vm_fault_interrupt_state(struct amdgpu_device *adev,
 {
 	switch (state) {
 	case AMDGPU_IRQ_STATE_DISABLE:
-		/* MM HUB */
-		amdgpu_gmc_set_vm_fault_masks(adev, AMDGPU_MMHUB0(0), false);
+		/* MM HUB; none on Xclipse (sgpu gmc_v10_0.c:
+		 * gmc_v10_0_vm_fault_interrupt_state())
+		 */
+		if (!amdgpu_is_xclipse(adev))
+			amdgpu_gmc_set_vm_fault_masks(adev, AMDGPU_MMHUB0(0), false);
 		/* GFX HUB */
 		/* This works because this interrupt is only
 		 * enabled at init/resume and disabled in
@@ -78,8 +82,9 @@ gmc_v10_0_vm_fault_interrupt_state(struct amdgpu_device *adev,
 			amdgpu_gmc_set_vm_fault_masks(adev, AMDGPU_GFXHUB(0), false);
 		break;
 	case AMDGPU_IRQ_STATE_ENABLE:
-		/* MM HUB */
-		amdgpu_gmc_set_vm_fault_masks(adev, AMDGPU_MMHUB0(0), true);
+		/* MM HUB; none on Xclipse */
+		if (!amdgpu_is_xclipse(adev))
+			amdgpu_gmc_set_vm_fault_masks(adev, AMDGPU_MMHUB0(0), true);
 		/* GFX HUB */
 		/* This works because this interrupt is only
 		 * enabled at init/resume and disabled in
@@ -245,6 +250,10 @@ static void gmc_v10_0_flush_gpu_tlb(struct amdgpu_device *adev, uint32_t vmid,
 	unsigned int i;
 	u32 tmp;
 
+	/* Xclipse has no MMHUB (sgpu gmc_v10_0.c: gmc_v10_0_flush_gpu_tlb()) */
+	if (amdgpu_is_xclipse(adev) && vmhub != AMDGPU_GFXHUB(0))
+		return;
+
 	sem = hub->vm_inv_eng0_sem + hub->eng_distance * eng;
 	req = hub->vm_inv_eng0_req + hub->eng_distance * eng;
 	ack = hub->vm_inv_eng0_ack + hub->eng_distance * eng;
@@ -336,6 +345,18 @@ static void gmc_v10_0_flush_gpu_tlb_pasid(struct amdgpu_device *adev,
 	uint16_t queried;
 	int vmid, i;
 
+	/*
+	 * Xclipse has no ATHUB, so no ATC_VMID*_PASID_MAPPING to look the
+	 * PASID up in: flush every user VMID on the only hub. sgpu (5.10)
+	 * predates PASID flushes and has no counterpart.
+	 */
+	if (amdgpu_is_xclipse(adev)) {
+		for (vmid = 1; vmid < AMDGPU_NUM_VMID; vmid++)
+			gmc_v10_0_flush_gpu_tlb(adev, vmid, AMDGPU_GFXHUB(0),
+						flush_type);
+		return;
+	}
+
 	for (vmid = 1; vmid < AMDGPU_NUM_VMID; vmid++) {
 		bool valid;
 
@@ -409,6 +430,13 @@ static void gmc_v10_0_emit_pasid_mapping(struct amdgpu_ring *ring, unsigned int 
 {
 	struct amdgpu_device *adev = ring->adev;
 	uint32_t reg;
+
+	/*
+	 * The IH VMID->PASID table is OSSSYS's; Xclipse's gIH has none here
+	 * (sgpu gmc_v10_0.c: gmc_v10_0_emit_pasid_mapping())
+	 */
+	if (amdgpu_is_xclipse(adev))
+		return;
 
 	if (ring->vm_hub == AMDGPU_GFXHUB(0))
 		reg = SOC15_REG_OFFSET(OSSSYS, 0, mmIH_VMID_0_LUT) + vmid;
@@ -614,7 +642,11 @@ static int gmc_v10_0_early_init(struct amdgpu_ip_block *ip_block)
 {
 	struct amdgpu_device *adev = ip_block->adev;
 
-	gmc_v10_0_set_mmhub_funcs(adev);
+	/* Xclipse: gfxhub 2.1 only, no MMHUB (sgpu mmhub_v2_0.c returns early
+	 * for CHIP_VANGOGH_LITE everywhere); mmhub.funcs stays NULL
+	 */
+	if (!amdgpu_is_xclipse(adev))
+		gmc_v10_0_set_mmhub_funcs(adev);
 	gmc_v10_0_set_gfxhub_funcs(adev);
 	gmc_v10_0_set_gmc_funcs(adev);
 	gmc_v10_0_set_irq_funcs(adev);
@@ -648,6 +680,21 @@ static void gmc_v10_0_vram_gtt_location(struct amdgpu_device *adev,
 {
 	u64 base = 0;
 
+	/*
+	 * Xclipse: the frame buffer aperture is the 16 MiB-aligned window of
+	 * the firmware region (TMR), which gfxhub_v2_1 programs from the same
+	 * address (sgpu gfxhub_v2_1.c: gfxhub_v2_1_init_system_aperture_regs()).
+	 * The registers still hold reset values here, so they are not read.
+	 */
+	if (amdgpu_is_xclipse(adev)) {
+		base = adev->gfx.rlc.rlc_autoload_gpu_addr & ~((u64)SZ_16M - 1);
+		amdgpu_gmc_set_agp_default(adev, mc);
+		amdgpu_gmc_vram_location(adev, &adev->gmc, base);
+		amdgpu_gmc_gart_location(adev, mc, AMDGPU_GART_PLACEMENT_BEST_FIT);
+		adev->vm_manager.vram_base_offset = base;
+		return;
+	}
+
 	base = adev->gfxhub.funcs->get_fb_location(adev);
 
 	/* add the xgmi offset of the physical node */
@@ -680,6 +727,22 @@ static int gmc_v10_0_mc_init(struct amdgpu_device *adev)
 {
 	int r;
 
+	/*
+	 * Xclipse: no VRAM and no VRAM aperture; all memory is GTT (sgpu
+	 * gmc_v10_0.c: gmc_v10_0_mc_init(), get_memsize() 0, aperture 0 without
+	 * a pci_dev, GART 512 MiB).
+	 */
+	if (amdgpu_is_xclipse(adev)) {
+		adev->gmc.mc_vram_size = 0;
+		adev->gmc.real_vram_size = 0;
+		adev->gmc.aper_base = 0;
+		adev->gmc.aper_size = 0;
+		adev->gmc.visible_vram_size = 0;
+		amdgpu_gmc_set_gart_size(adev, SZ_512M);
+		gmc_v10_0_vram_gtt_location(adev, &adev->gmc);
+		return 0;
+	}
+
 	/* size in MB on si */
 	adev->gmc.mc_vram_size =
 		adev->nbio.funcs->get_memsize(adev) * 1024ULL * 1024ULL;
@@ -690,8 +753,11 @@ static int gmc_v10_0_mc_init(struct amdgpu_device *adev)
 		if (r)
 			return r;
 	}
-	adev->gmc.aper_base = pci_resource_start(adev->pdev, 0);
-	adev->gmc.aper_size = pci_resource_len(adev->pdev, 0);
+	if (amdgpu_bus_get_window(adev, AMDGPU_BUS_WIN_VRAM,
+				  &adev->gmc.aper_base, &adev->gmc.aper_size)) {
+		adev->gmc.aper_base = 0;
+		adev->gmc.aper_size = 0;
+	}
 
 #ifdef CONFIG_X86_64
 	if ((adev->flags & AMD_IS_APU) && !amdgpu_passthrough(adev)) {
@@ -738,6 +804,14 @@ static int gmc_v10_0_gart_init(struct amdgpu_device *adev)
 	adev->gart.gart_pte_flags = AMDGPU_PTE_MTYPE_NV10(0ULL, MTYPE_UC) |
 				 AMDGPU_PTE_EXECUTABLE;
 
+	/*
+	 * Xclipse: no VRAM, the GART table lives in system memory (sgpu
+	 * amdgpu_gart.c: amdgpu_gart_table_sysram_alloc(), "csm_gart"; mainline
+	 * has the same for VRAM-less GC 9.4.3 in gmc_v9_0_gart_init())
+	 */
+	if (amdgpu_is_xclipse(adev))
+		return amdgpu_gart_table_ram_alloc(adev);
+
 	return amdgpu_gart_table_vram_alloc(adev);
 }
 
@@ -748,11 +822,19 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 
 	adev->gfxhub.funcs->init(adev);
 
-	adev->mmhub.funcs->init(adev);
+	if (adev->mmhub.funcs)
+		adev->mmhub.funcs->init(adev);
 
 	spin_lock_init(&adev->gmc.invalidate_lock);
 
-	if ((adev->flags & AMD_IS_APU) && amdgpu_emu_mode == 1) {
+	if (amdgpu_is_xclipse(adev)) {
+		/*
+		 * No atomfirmware to ask; sgpu gmc_v10_0.c: gmc_v10_0_sw_init()
+		 * leaves type and width 0 for CHIP_VANGOGH_LITE (UAPI.md S3.1)
+		 */
+		adev->gmc.vram_type = AMDGPU_VRAM_TYPE_UNKNOWN;
+		adev->gmc.vram_width = 0;
+	} else if ((adev->flags & AMD_IS_APU) && amdgpu_emu_mode == 1) {
 		adev->gmc.vram_type = AMDGPU_VRAM_TYPE_DDR4;
 		adev->gmc.vram_width = 64;
 	} else if (amdgpu_emu_mode == 1) {
@@ -800,7 +882,9 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 	case IP_VERSION(10, 3, 3):
 	case IP_VERSION(10, 3, 7):
 		set_bit(AMDGPU_GFXHUB(0), adev->vmhubs_mask);
-		set_bit(AMDGPU_MMHUB0(0), adev->vmhubs_mask);
+		/* Xclipse: one hub (sgpu: adev->num_vmhubs = 1) */
+		if (!amdgpu_is_xclipse(adev))
+			set_bit(AMDGPU_MMHUB0(0), adev->vmhubs_mask);
 		/*
 		 * To fulfill 4-level page support,
 		 * vm size is 256TB (48bit), maximum size of Navi10/Navi14/Navi12,
@@ -812,13 +896,14 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		break;
 	}
 
-	/* This interrupt is VMC page fault.*/
-	r = amdgpu_irq_add_id(adev, SOC15_IH_CLIENTID_VMC,
-			      VMC_1_0__SRCID__VM_FAULT,
-			      &adev->gmc.vm_fault);
-
-	if (r)
-		return r;
+	/* This interrupt is VMC page fault (MMHUB); not on Xclipse (sgpu) */
+	if (!amdgpu_is_xclipse(adev)) {
+		r = amdgpu_irq_add_id(adev, SOC15_IH_CLIENTID_VMC,
+				      VMC_1_0__SRCID__VM_FAULT,
+				      &adev->gmc.vm_fault);
+		if (r)
+			return r;
+	}
 
 	r = amdgpu_irq_add_id(adev, SOC15_IH_CLIENTID_UTCL2,
 			      UTCL2_1_0__SRCID__FAULT,
@@ -849,6 +934,19 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 
 	adev->need_swiotlb = drm_need_swiotlb(44);
 
+	if (amdgpu_is_xclipse(adev)) {
+		/*
+		 * No PSP: no trusted memory zones (UAPI.md S3.1), whatever
+		 * amdgpu.tmz says. sgpu reports TMZ and then cannot honour it.
+		 */
+		adev->gmc.tmz_enabled = false;
+
+		if (!adev->gfx.rlc.rlc_autoload_gpu_addr) {
+			dev_err(adev->dev, "xclipse: firmware region unknown, cannot place the GPU address space\n");
+			return -EINVAL;
+		}
+	}
+
 	r = gmc_v10_0_mc_init(adev);
 	if (r)
 		return r;
@@ -872,6 +970,15 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 
 	amdgpu_vm_manager_init(adev);
 
+	/*
+	 * Xclipse has no SDMA: page tables are always written by the CPU
+	 * (sgpu amdgpu_vm.c: amdgpu_vm_manager_init(), CHIP_VANGOGH_LITE;
+	 * sgpu amdgpu_device.c forces amdgpu_vm_update_mode = 3)
+	 */
+	if (amdgpu_is_xclipse(adev))
+		adev->vm_manager.vm_update_mode = AMDGPU_VM_USE_CPU_FOR_GFX |
+						  AMDGPU_VM_USE_CPU_FOR_COMPUTE;
+
 	r = amdgpu_gmc_ras_sw_init(adev);
 	if (r)
 		return r;
@@ -888,7 +995,10 @@ static int gmc_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
  */
 static void gmc_v10_0_gart_fini(struct amdgpu_device *adev)
 {
-	amdgpu_gart_table_vram_free(adev);
+	if (amdgpu_is_xclipse(adev))
+		amdgpu_gart_table_ram_free(adev);
+	else
+		amdgpu_gart_table_vram_free(adev);
 }
 
 static int gmc_v10_0_sw_fini(struct amdgpu_ip_block *ip_block)
@@ -930,21 +1040,28 @@ static int gmc_v10_0_gart_enable(struct amdgpu_device *adev)
 			return r;
 	}
 
-	r = adev->mmhub.funcs->gart_enable(adev);
-	if (r)
-		return r;
+	/* Xclipse: no MMHUB and no HDP (sgpu gmc_v10_0.c: gmc_v10_0_gart_enable()) */
+	if (adev->mmhub.funcs) {
+		r = adev->mmhub.funcs->gart_enable(adev);
+		if (r)
+			return r;
+	}
 
-	adev->hdp.funcs->init_registers(adev);
+	if (adev->hdp.funcs) {
+		adev->hdp.funcs->init_registers(adev);
 
-	/* Flush HDP after it is initialized */
-	amdgpu_device_flush_hdp(adev, NULL);
+		/* Flush HDP after it is initialized */
+		amdgpu_device_flush_hdp(adev, NULL);
+	}
 
 	value = amdgpu_vm_fault_stop != AMDGPU_VM_FAULT_STOP_ALWAYS;
 
 	if (!adev->in_s0ix)
 		adev->gfxhub.funcs->set_fault_enable_default(adev, value);
-	adev->mmhub.funcs->set_fault_enable_default(adev, value);
-	gmc_v10_0_flush_gpu_tlb(adev, 0, AMDGPU_MMHUB0(0), 0);
+	if (adev->mmhub.funcs) {
+		adev->mmhub.funcs->set_fault_enable_default(adev, value);
+		gmc_v10_0_flush_gpu_tlb(adev, 0, AMDGPU_MMHUB0(0), 0);
+	}
 	if (!adev->in_s0ix)
 		gmc_v10_0_flush_gpu_tlb(adev, 0, AMDGPU_GFXHUB(0), 0);
 
@@ -999,7 +1116,8 @@ static void gmc_v10_0_gart_disable(struct amdgpu_device *adev)
 {
 	if (!adev->in_s0ix)
 		adev->gfxhub.funcs->gart_disable(adev);
-	adev->mmhub.funcs->gart_disable(adev);
+	if (adev->mmhub.funcs)
+		adev->mmhub.funcs->gart_disable(adev);
 }
 
 static int gmc_v10_0_hw_fini(struct amdgpu_ip_block *ip_block)
@@ -1061,6 +1179,10 @@ static int gmc_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
 	int r;
 	struct amdgpu_device *adev = ip_block->adev;
 
+	/* Xclipse: no MMHUB, no ATHUB (sgpu mmhub_v2_0_set_clockgating()) */
+	if (amdgpu_is_xclipse(adev))
+		return 0;
+
 	/*
 	 * The issue mmhub can't disconnect from DF with MMHUB clock gating being disabled
 	 * is a new problem observed at DF 3.0.3, however with the same suspend sequence not
@@ -1087,7 +1209,8 @@ static void gmc_v10_0_get_clockgating_state(struct amdgpu_ip_block *ip_block, u6
 	struct amdgpu_device *adev = ip_block->adev;
 
 	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3) ||
-	    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 4))
+	    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 4) ||
+	    amdgpu_is_xclipse(adev))
 		return;
 
 	adev->mmhub.funcs->get_clockgating(adev, flags);

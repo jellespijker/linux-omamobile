@@ -24,6 +24,7 @@
 #include <linux/delay.h>
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_reset.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_virt.h"
@@ -285,13 +286,12 @@ void amdgpu_reg_pciep_wr32(struct amdgpu_device *adev, uint32_t reg, uint32_t v)
 
 static int amdgpu_reg_get_smn_base_version(struct amdgpu_device *adev)
 {
-	struct pci_dev *pdev = adev->pdev;
 	int id;
 
 	if (amdgpu_sriov_vf(adev))
 		return -EOPNOTSUPP;
 
-	id = (pdev->device >> 4) & 0xFFFF;
+	id = (amdgpu_bus_device_id(adev) >> 4) & 0xFFFF;
 	if (id == 0x74A || id == 0x74B || id == 0x75A || id == 0x75B)
 		return 1;
 
@@ -381,7 +381,7 @@ uint32_t amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg,
 		ret = amdgpu_reg_pcie_rd32(adev, reg * 4);
 	}
 
-	trace_amdgpu_device_rreg(adev->pdev->device, reg, ret);
+	trace_amdgpu_device_rreg(amdgpu_bus_device_id(adev), reg, ret);
 
 	return ret;
 }
@@ -510,7 +510,7 @@ void amdgpu_device_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v,
 		amdgpu_reg_pcie_wr32(adev, reg * 4, v);
 	}
 
-	trace_amdgpu_device_wreg(adev->pdev->device, reg, v);
+	trace_amdgpu_device_wreg(amdgpu_bus_device_id(adev), reg, v);
 }
 
 /**

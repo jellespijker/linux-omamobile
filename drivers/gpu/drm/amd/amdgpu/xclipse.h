@@ -1,0 +1,69 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Samsung Xclipse 920 (Exynos 2200, "VANGOGH_LITE" in the vendor driver):
+ * chip identity, IP table and the staged bring-up switch.
+ *
+ * The chip is a GC 10.3 (RDNA2) graphics core without the rest of an AMD
+ * SoC: no IP discovery table, no VRAM, no SDMA, PSP, SMU, VCN or display
+ * engine, no PCIe (it is a platform device, see amdgpu_platform.c). The
+ * vendor driver is Samsung's sgpu, a fork of 5.10-era amdgpu
+ * (drivers/gpu/drm/samsung/sgpu/ in the SM-S901B kernel source, "sgpu"
+ * below). Mainline's GC 10.3.1 (Van Gogh) path matches its register map
+ * (sgpu builds against gc_10_4_0_offset.h; the registers mainline moves for
+ * 10.3.1, such as SPI_CONFIG_CNTL and VGT_*_RING_SIZE, sit at the Van Gogh
+ * offsets there), so the chip reports GC 10.3.1 and only the differences
+ * are ported, each guarded by amdgpu_is_xclipse() (amdgpu.h).
+ */
+#ifndef __XCLIPSE_H__
+#define __XCLIPSE_H__
+
+#include <linux/types.h>
+
+struct amdgpu_device;
+struct amdgpu_ip_block_version;
+
+/* GC version reported to the driver and to user space (UAPI.md S3.2) */
+#define XCLIPSE_GC_IP_VERSION		IP_VERSION(10, 3, 1)
+
+/*
+ * GRBM_CHIP_REVISION layout (sgpu amdgpu.h, MGFX_* macros):
+ * [31:24] generation, [23:16] model (0x60 "Premium"), [15:8] EVT, [7:0] minor
+ */
+#define XCLIPSE_GCR_GEN(gcr)		(((gcr) >> 24) & 0xff)
+#define XCLIPSE_GCR_MODEL(gcr)		(((gcr) >> 16) & 0xff)
+#define XCLIPSE_GCR_EVT(gcr)		(((gcr) >> 8) & 0xff)
+#define XCLIPSE_GCR_MINOR(gcr)		((gcr) & 0xff)
+/* sgpu amdgpu.h: AMDGPU_IS_MGFX0() */
+#define XCLIPSE_IS_MGFX0(gcr)		(XCLIPSE_GCR_MODEL(gcr) == 0x60 && \
+					 XCLIPSE_GCR_GEN(gcr) == 0)
+/* sgpu amdgpu.h: AMDGPU_IS_MGFX0_EVT1() (EVT1.0 only, minor 0) */
+#define XCLIPSE_IS_MGFX0_EVT1_0(gcr)	(XCLIPSE_IS_MGFX0(gcr) && \
+					 XCLIPSE_GCR_EVT(gcr) == 2 && \
+					 XCLIPSE_GCR_MINOR(gcr) == 0)
+
+/*
+ * Staged bring-up (amdgpu.xclipse_stop_after=N): probe stops with -ECANCELED
+ * right after stage N and unwinds. 0 (default) runs to the end.
+ */
+enum xclipse_stage {
+	XCLIPSE_STAGE_MMIO = 1,		/* MGCG, RSMU release, GRBM_CHIP_REVISION */
+	XCLIPSE_STAGE_FW = 2,		/* firmware in the TMR, RLC started */
+	XCLIPSE_STAGE_RINGS = 3,	/* GFX and compute queues mapped */
+	XCLIPSE_STAGE_TESTS = 4,	/* ring and IB tests passed */
+};
+
+int xclipse_stage_done(struct amdgpu_device *adev, enum xclipse_stage stage);
+
+/* amdgpu_device.c, amdgpu_device_ip_early_init(): the IP table */
+int xclipse_set_ip_blocks(struct amdgpu_device *adev);
+
+/* gfx_v10_0.c early_init: S4 load without any GC access (GC in reset) */
+int xclipse_load_firmware(struct amdgpu_device *adev);
+
+/* gfx_v10_0.c, after the RLC start: read GRBM_CHIP_REVISION and derive family/external_rev (UAPI.md) */
+int xclipse_identify(struct amdgpu_device *adev);
+
+/* xclipse_ih.c */
+extern const struct amdgpu_ip_block_version xclipse_ih_ip_block;
+
+#endif /* __XCLIPSE_H__ */

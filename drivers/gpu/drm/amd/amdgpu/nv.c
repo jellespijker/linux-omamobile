@@ -63,6 +63,7 @@
 #include "mxgpu_nv.h"
 #include "smuio_v11_0.h"
 #include "smuio_v11_0_6.h"
+#include "xclipse.h"
 
 static const struct amd_ip_funcs nv_common_ip_funcs;
 
@@ -598,9 +599,91 @@ static const struct amdgpu_asic_funcs nv_asic_funcs = {
 	.query_video_codecs = &nv_query_video_codecs,
 };
 
+/*
+ * Samsung Xclipse 920 (xclipse.h). sgpu = drivers/gpu/drm/samsung/sgpu/ of
+ * the SM-S901B kernel source; every function names what it follows.
+ */
+
+/* sgpu nv.c: nv_get_xclk(), 25.6 MHz for CHIP_VANGOGH_LITE (no SMU, no VBIOS) */
+static u32 xclipse_get_xclk(struct amdgpu_device *adev)
+{
+	return 2560;
+}
+
+/*
+ * sgpu nv.c: nv_asic_reset_method() returns its own MARINER_GOPHER method,
+ * a GC hard reset through the secure monitor. Not ported yet: no reset.
+ */
+static enum amd_reset_method xclipse_asic_reset_method(struct amdgpu_device *adev)
+{
+	return AMD_RESET_METHOD_NONE;
+}
+
+static int xclipse_asic_reset(struct amdgpu_device *adev)
+{
+	dev_err(adev->dev, "xclipse: GPU reset is not supported yet\n");
+	return -EOPNOTSUPP;
+}
+
+/* No PSP sign-of-life register (MP0) to look at, nothing to reset at init */
+static bool xclipse_need_reset_on_init(struct amdgpu_device *adev)
+{
+	return false;
+}
+
+static int xclipse_supports_baco(struct amdgpu_device *adev)
+{
+	return 0;
+}
+
+/*
+ * No VBIOS, no HDP (sgpu nv.c: nv_invalidate_hdp() returns for
+ * CHIP_VANGOGH_LITE; nbio_v2_3_hdp_flush() without an aperture), no SMU, no
+ * PCIe: flush_hdp/invalidate_hdp, read_bios_from_rom, get_pcie_replay_count
+ * and update_umd_stable_pstate stay NULL, which their callers accept.
+ */
+static const struct amdgpu_asic_funcs xclipse_asic_funcs = {
+	.read_disabled_bios = &nv_read_disabled_bios,
+	.read_register = &nv_read_register,
+	.reset = &xclipse_asic_reset,
+	.reset_method = &xclipse_asic_reset_method,
+	.get_xclk = &xclipse_get_xclk,
+	.set_uvd_clocks = &nv_set_uvd_clocks,
+	.set_vce_clocks = &nv_set_vce_clocks,
+	.get_config_memsize = &nv_get_config_memsize,
+	.init_doorbell_index = &nv_init_doorbell_index,
+	.need_reset_on_init = &xclipse_need_reset_on_init,
+	.supports_baco = &xclipse_supports_baco,
+	.query_video_codecs = &nv_query_video_codecs,
+};
+
+/*
+ * sgpu nv.c: nv_common_early_init() and nv_common_hw_init(), CHIP_VANGOGH_LITE.
+ * No PCIe indirect or DIDT accessors (no NBIO/SMN behind them). Clock and
+ * power gating stay off until power management exists (WS-D): sgpu sets
+ * GFX_CGCG | GFX_3D_CGCG | GFX_MGCG | GFX_STATIC_WGP here, all optional.
+ */
+static int xclipse_common_early_init(struct amdgpu_device *adev)
+{
+	adev->nbio.funcs->set_reg_remap(adev);
+	adev->asic_funcs = &xclipse_asic_funcs;
+	adev->cg_flags = 0;
+	adev->pg_flags = 0;
+
+	/*
+	 * No register access here: the GC is in reset until the firmware SMC
+	 * in gfx_v10_0_early_init(), which also reads the identity
+	 * (xclipse_identify()); sgpu reads it in nv_common_hw_init().
+	 */
+	return 0;
+}
+
 static int nv_common_early_init(struct amdgpu_ip_block *ip_block)
 {
 	struct amdgpu_device *adev = ip_block->adev;
+
+	if (amdgpu_is_xclipse(adev))
+		return xclipse_common_early_init(adev);
 
 	adev->nbio.funcs->set_reg_remap(adev);
 	adev->reg.pcie.rreg = &amdgpu_device_indirect_rreg;
@@ -1041,6 +1124,10 @@ static void nv_common_get_clockgating_state(struct amdgpu_ip_block *ip_block, u6
 
 	if (amdgpu_sriov_vf(adev))
 		*flags = 0;
+
+	/* no NBIO, HDP or SMUIO clock gating on Xclipse */
+	if (amdgpu_is_xclipse(adev))
+		return;
 
 	adev->nbio.funcs->get_clockgating_state(adev, flags);
 

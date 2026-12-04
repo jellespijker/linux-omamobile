@@ -610,6 +610,7 @@ struct amdgpu_init_level {
 #define AMDGPU_MAX_DF_PERFMONS 4
 struct amdgpu_reset_domain;
 struct amdgpu_fru_info;
+struct amdgpu_bus_platform;
 
 enum amdgpu_enforce_isolation_mode {
 	AMDGPU_ENFORCE_ISOLATION_DISABLE = 0,
@@ -620,7 +621,10 @@ enum amdgpu_enforce_isolation_mode {
 
 struct amdgpu_device {
 	struct device			*dev;
+	/* NULL on a platform device: see amdgpu_bus.h before using it */
 	struct pci_dev			*pdev;
+	/* Set only on a platform device (amdgpu_platform.c) */
+	struct amdgpu_bus_platform	*plat;
 	/* The two ends of the physical PCIe link outside the device. */
 	struct pci_dev			*link_dev;
 	struct pci_dev			*link_partner;
@@ -982,6 +986,17 @@ static inline uint32_t amdgpu_ip_version_full(const struct amdgpu_device *adev,
 	return adev->ip_versions[ip][inst];
 }
 
+/*
+ * Samsung Xclipse 920 (Exynos 2200): GC 10.3 on a platform bus, no VRAM,
+ * no SDMA/PSP/SMU, firmware started by the secure world. Every behaviour
+ * that differs from mainline's GC 10.3 path is guarded by this predicate
+ * (see xclipse.c), so all of it is found with one grep.
+ */
+static inline bool amdgpu_is_xclipse(const struct amdgpu_device *adev)
+{
+	return adev->asic_type == CHIP_XCLIPSE920;
+}
+
 static inline struct amdgpu_device *drm_to_adev(struct drm_device *ddev)
 {
 	return container_of(ddev, struct amdgpu_device, ddev);
@@ -1017,7 +1032,7 @@ size_t amdgpu_device_aper_access(struct amdgpu_device *adev, loff_t pos,
 void amdgpu_device_vram_access(struct amdgpu_device *adev, loff_t pos,
 			       void *buf, size_t size, bool write);
 u32 amdgpu_device_get_rev_id(struct amdgpu_device *adev);
-bool amdgpu_device_asic_has_dc_support(struct pci_dev *pdev,
+bool amdgpu_device_asic_has_dc_support(struct device *dev,
 				       enum amd_asic_type asic_type);
 bool amdgpu_device_has_dc_support(struct amdgpu_device *adev);
 
@@ -1330,6 +1345,10 @@ static inline int amdgpu_device_bus_status_check(struct amdgpu_device *adev)
 {
        u32 status;
        int r;
+
+	/* A platform device cannot fall off its bus */
+	if (!adev->pdev)
+		return 0;
 
        r = pci_read_config_dword(adev->pdev, PCI_COMMAND, &status);
        if (r || PCI_POSSIBLE_ERROR(status)) {
