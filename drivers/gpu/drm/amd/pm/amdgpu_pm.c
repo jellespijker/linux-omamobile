@@ -24,6 +24,7 @@
  */
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_drv.h"
 #include "amdgpu_pm.h"
 #include "amdgpu_dpm.h"
@@ -2665,8 +2666,8 @@ static int default_attr_update(struct amdgpu_device *adev, struct amdgpu_device_
 		      gc_ver == IP_VERSION(12, 0, 1)))
 			*states = ATTR_STATE_UNSUPPORTED;
 	} else if (DEVICE_ATTR_IS(pcie_bw)) {
-		/* PCIe Perf counters won't work on APU nodes */
-		if (adev->flags & AMD_IS_APU ||
+		/* PCIe Perf counters won't work on APU nodes or off PCI */
+		if (adev->flags & AMD_IS_APU || !amdgpu_bus_is_pci(adev) ||
 		    !adev->asic_funcs->get_pcie_usage)
 			*states = ATTR_STATE_UNSUPPORTED;
 	} else if (DEVICE_ATTR_IS(unique_id)) {

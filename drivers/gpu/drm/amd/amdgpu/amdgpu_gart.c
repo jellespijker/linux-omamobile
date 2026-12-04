@@ -78,11 +78,11 @@ static int amdgpu_gart_dummy_page_init(struct amdgpu_device *adev)
 
 	if (adev->dummy_page_addr)
 		return 0;
-	adev->dummy_page_addr = dma_map_page_attrs(&adev->pdev->dev, dummy_page, 0,
+	adev->dummy_page_addr = dma_map_page_attrs(adev->dev, dummy_page, 0,
 							PAGE_SIZE, DMA_BIDIRECTIONAL,
 							DMA_ATTR_SKIP_CPU_SYNC);
-	if (dma_mapping_error(&adev->pdev->dev, adev->dummy_page_addr)) {
-		dev_err(&adev->pdev->dev, "Failed to DMA MAP the dummy page\n");
+	if (dma_mapping_error(adev->dev, adev->dummy_page_addr)) {
+		dev_err(adev->dev, "Failed to DMA MAP the dummy page\n");
 		adev->dummy_page_addr = 0;
 		return -ENOMEM;
 	}
@@ -100,7 +100,7 @@ void amdgpu_gart_dummy_page_fini(struct amdgpu_device *adev)
 {
 	if (!adev->dummy_page_addr)
 		return;
-	dma_unmap_page_attrs(&adev->pdev->dev, adev->dummy_page_addr, PAGE_SIZE,
+	dma_unmap_page_attrs(adev->dev, adev->dummy_page_addr, PAGE_SIZE,
 				DMA_BIDIRECTIONAL,
 				DMA_ATTR_SKIP_CPU_SYNC);
 	adev->dummy_page_addr = 0;
@@ -142,10 +142,10 @@ int amdgpu_gart_table_ram_alloc(struct amdgpu_device *adev)
 	 * then set_memory_wc() could be used as a workaround to mark the pages
 	 * as write combine memory.
 	 */
-	dma_addr = dma_map_page(&adev->pdev->dev, p, 0, adev->gart.table_size,
+	dma_addr = dma_map_page(adev->dev, p, 0, adev->gart.table_size,
 				DMA_BIDIRECTIONAL);
-	if (dma_mapping_error(&adev->pdev->dev, dma_addr)) {
-		dev_err(&adev->pdev->dev, "Failed to DMA MAP the GART BO page\n");
+	if (dma_mapping_error(adev->dev, dma_addr)) {
+		dev_err(adev->dev, "Failed to DMA MAP the GART BO page\n");
 		__free_pages(p, order);
 		p = NULL;
 		return -EFAULT;

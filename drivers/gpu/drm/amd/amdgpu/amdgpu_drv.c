@@ -2406,7 +2406,7 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
 	}
 
 	if (amdgpu_virtual_display ||
-	    amdgpu_device_asic_has_dc_support(pdev, flags & AMD_ASIC_MASK))
+	    amdgpu_device_asic_has_dc_support(&pdev->dev, flags & AMD_ASIC_MASK))
 		supports_atomic = true;
 
 	if ((flags & AMD_EXP_HW_SUPPORT) && !amdgpu_exp_hw_support) {
@@ -2751,7 +2751,7 @@ static int amdgpu_pmops_resume(struct device *dev)
 		return 0;
 
 	/* Avoids registers access if device is physically gone */
-	if (!pci_device_is_present(adev->pdev))
+	if (amdgpu_bus_is_pci(adev) && !pci_device_is_present(adev->pdev))
 		adev->no_hw_access = true;
 
 	r = amdgpu_device_resume(drm_dev, true);

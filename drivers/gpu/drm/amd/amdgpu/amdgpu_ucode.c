@@ -26,6 +26,7 @@
 #include <linux/module.h>
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_ucode.h"
 
 #define AMDGPU_UCODE_NAME_MAX		(128)
@@ -1434,8 +1435,8 @@ bool amdgpu_is_kicker_fw(struct amdgpu_device *adev)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(kicker_device_list); i++) {
-		if (adev->pdev->device == kicker_device_list[i].device &&
-		    adev->pdev->revision == kicker_device_list[i].revision)
+		if (amdgpu_bus_device_id(adev) == kicker_device_list[i].device &&
+		    amdgpu_bus_revision(adev) == kicker_device_list[i].revision)
 			return true;
 	}
 

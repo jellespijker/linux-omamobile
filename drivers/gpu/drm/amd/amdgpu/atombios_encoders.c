@@ -31,6 +31,7 @@
 #include <drm/drm_edid.h>
 #include <drm/amdgpu_drm.h>
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_connectors.h"
 #include "amdgpu_display.h"
 #include "atom.h"
@@ -176,8 +177,8 @@ void amdgpu_atombios_encoder_init_backlight(struct amdgpu_encoder *amdgpu_encode
 	/* Mac laptops with multiple GPUs use the gmux driver for backlight
 	 * so don't register a backlight device
 	 */
-	if ((adev->pdev->subsystem_vendor == PCI_VENDOR_ID_APPLE) &&
-	    (adev->pdev->device == 0x6741))
+	if ((amdgpu_bus_subsystem_vendor_id(adev) == PCI_VENDOR_ID_APPLE) &&
+	    (amdgpu_bus_device_id(adev) == 0x6741))
 		return;
 
 	if (!amdgpu_encoder->enc_priv)

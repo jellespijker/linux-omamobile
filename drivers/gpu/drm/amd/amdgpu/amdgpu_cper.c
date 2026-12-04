@@ -23,6 +23,7 @@
  */
 #include <linux/list.h>
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_ras_mgr.h"
 
 static const guid_t MCE			= CPER_NOTIFY_MCE;
@@ -83,7 +84,7 @@ void amdgpu_cper_entry_fill_hdr(struct amdgpu_device *adev,
 	memcpy(hdr->record_id, record_id, 8);
 
 	snprintf(hdr->platform_id, 16, "0x%04X:0x%04X",
-		 adev->pdev->vendor, adev->pdev->device);
+		 amdgpu_bus_vendor_id(adev), amdgpu_bus_device_id(adev));
 	/* pmfw version should be part of creator_id according to CPER spec */
 	snprintf(hdr->creator_id, 16, "%s", CPER_CREATOR_ID_AMDGPU);
 

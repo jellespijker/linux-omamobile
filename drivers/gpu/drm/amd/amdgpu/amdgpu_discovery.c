@@ -25,6 +25,7 @@
 #include <linux/kernfs.h>
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_discovery.h"
 #include "soc15_hw_ip.h"
 #include "discovery.h"
@@ -502,7 +503,7 @@ static void amdgpu_discovery_harvest_config_quirk(struct amdgpu_device *adev)
 	 */
 	if ((amdgpu_ip_version(adev, UVD_HWIP, 1) == IP_VERSION(3, 0, 1)) &&
 	    (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 2))) {
-		switch (adev->pdev->revision) {
+		switch (amdgpu_bus_revision(adev)) {
 		case 0xC1:
 		case 0xC2:
 		case 0xC3:
@@ -1753,7 +1754,9 @@ static int amdgpu_discovery_reg_base_init(struct amdgpu_device *adev)
 	if (r)
 		return r;
 
-	amdgpu_discovery_sysfs_early_init(adev, adev->pdev);
+	/* IP discovery tables come from a PCI GPU's VRAM or firmware */
+	if (amdgpu_bus_is_pci(adev))
+		amdgpu_discovery_sysfs_early_init(adev, adev->pdev);
 
 	discovery_bin = adev->discovery.bin;
 	wafl_ver = 0;
@@ -1956,13 +1959,13 @@ static void amdgpu_discovery_harvest_ip(struct amdgpu_device *adev)
 	 */
 	if (amdgpu_ip_version(adev, GC_HWIP, 0) < IP_VERSION(10, 2, 0) &&
 	    ihdr_ver <= 2) {
-		if ((adev->pdev->device == 0x731E &&
-			(adev->pdev->revision == 0xC6 ||
-			 adev->pdev->revision == 0xC7)) ||
-			(adev->pdev->device == 0x7340 &&
-			 adev->pdev->revision == 0xC9) ||
-			(adev->pdev->device == 0x7360 &&
-			 adev->pdev->revision == 0xC7))
+		if ((amdgpu_bus_device_id(adev) == 0x731E &&
+			(amdgpu_bus_revision(adev) == 0xC6 ||
+			 amdgpu_bus_revision(adev) == 0xC7)) ||
+			(amdgpu_bus_device_id(adev) == 0x7340 &&
+			 amdgpu_bus_revision(adev) == 0xC9) ||
+			(amdgpu_bus_device_id(adev) == 0x7360 &&
+			 amdgpu_bus_revision(adev) == 0xC7))
 			amdgpu_discovery_read_harvest_bit_per_ip(adev,
 				&vcn_harvest_count);
 	} else {

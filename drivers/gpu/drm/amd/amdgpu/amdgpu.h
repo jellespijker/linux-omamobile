@@ -1021,7 +1021,7 @@ size_t amdgpu_device_aper_access(struct amdgpu_device *adev, loff_t pos,
 void amdgpu_device_vram_access(struct amdgpu_device *adev, loff_t pos,
 			       void *buf, size_t size, bool write);
 u32 amdgpu_device_get_rev_id(struct amdgpu_device *adev);
-bool amdgpu_device_asic_has_dc_support(struct pci_dev *pdev,
+bool amdgpu_device_asic_has_dc_support(struct device *dev,
 				       enum amd_asic_type asic_type);
 bool amdgpu_device_has_dc_support(struct amdgpu_device *adev);
 
@@ -1334,6 +1334,10 @@ static inline int amdgpu_device_bus_status_check(struct amdgpu_device *adev)
 {
        u32 status;
        int r;
+
+	/* A platform device cannot fall off its bus */
+	if (!adev->pdev)
+		return 0;
 
        r = pci_read_config_dword(adev->pdev, PCI_COMMAND, &status);
        if (r || PCI_POSSIBLE_ERROR(status)) {
