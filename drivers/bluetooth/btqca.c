@@ -371,6 +371,27 @@ module_param_named(patch_config, qca_patch_config, int, 0644);
 MODULE_PARM_DESC(patch_config,
 		 "send EDL patch config (0x28) with this 32-bit value before a WCN6855 patch download, -1 to not send it (bring-up)");
 
+/*
+ * Bring-up: the r0s controller answers segments 0..N-2 at once and the
+ * last one not within the core's 2 s command timer ("command 0xfc00 tx
+ * timeout", run 2 on 2026-12-05); the core then cancels the wait. The
+ * stock HAL sends the last segment of a download-mode-3 file and reads one
+ * event after it with no 2 s limit (TlvDnldReq: the last segment sets the
+ * "read a reply" flag that HciSendVsCmd honours). With this set, under
+ * tlv_reply_lenient, the last segment is sent without the core's wait and
+ * timer, the driver sleeps this long for the controller to check and
+ * apply the patch, and the version read that follows shows the outcome
+ * (a late segment reply taken for it is reported as such). 0: as before.
+ */
+static unsigned int qca_last_seg_wait_ms;
+module_param_named(last_seg_wait_ms, qca_last_seg_wait_ms, uint, 0644);
+MODULE_PARM_DESC(last_seg_wait_ms,
+		 "with tlv_reply_lenient: send the last patch segment without waiting for its reply and sleep this long, in ms (bring-up)");
+
+/* Set while waiting after the last segment; hci_qca logs events then */
+bool qca_r0s_watch_events;
+EXPORT_SYMBOL_GPL(qca_r0s_watch_events);
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -652,6 +673,21 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	cmd[0] = EDL_PATCH_TLV_REQ_CMD;
 	cmd[1] = seg_size;
 	memcpy(cmd + 2, data, seg_size);
+
+	if (last && qca_tlv_reply_lenient && qca_last_seg_wait_ms &&
+	    soc_type >= QCA_WCN3991) {
+		bt_dev_info(hdev, "QCA r0s: last segment %u (%d bytes) sent without a wait; sleeping %u ms",
+			    qca_dl_seg_idx, seg_size, qca_last_seg_wait_ms);
+		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
+				     cmd);
+		if (err)
+			return err;
+		WRITE_ONCE(qca_r0s_watch_events, true);
+		msleep(qca_last_seg_wait_ms);
+		WRITE_ONCE(qca_r0s_watch_events, false);
+		bt_dev_info(hdev, "QCA r0s: done waiting after the last segment");
+		return 0;
+	}
 
 	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE) {
 		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
