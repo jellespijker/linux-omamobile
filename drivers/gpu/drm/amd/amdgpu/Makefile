@@ -49,6 +49,7 @@ subdir-ccflags-y += -Wno-override-init
 subdir-ccflags-$(CONFIG_DRM_AMDGPU_WERROR) += -Werror
 
 amdgpu-y := amdgpu_drv.o amdgpu_bus.o
+amdgpu-$(CONFIG_DRM_AMDGPU_PLATFORM) += amdgpu_platform.o
 
 # add KMS driver
 amdgpu-y += amdgpu_device.o amdgpu_reg_access.o amdgpu_doorbell_mgr.o amdgpu_kms.o \
