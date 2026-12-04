@@ -30,6 +30,7 @@
 #include <linux/pm_runtime.h>
 
 #include "amdgpu.h"
+#include "xclipse.h"
 #include "amdgpu_bus.h"
 #include "amdgpu_pm.h"
 #include "amdgpu_dm_debugfs.h"
@@ -2144,6 +2145,9 @@ int amdgpu_debugfs_init(struct amdgpu_device *adev)
 
 	debugfs_create_x32("amdgpu_smu_debug", 0600, root,
 			   &adev->pm.smu_debug_mask);
+
+	if (amdgpu_is_xclipse(adev))
+		xclipse_debugfs_init(adev);
 
 	debugfs_create_x64("unique_id", 0444, root, &adev->unique_id);
 	debugfs_create_x8("unitid", 0444, root, &adev->unitid);
