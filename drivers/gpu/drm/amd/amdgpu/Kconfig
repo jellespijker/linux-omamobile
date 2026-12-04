@@ -119,6 +119,23 @@ config GCOV_PROFILE_AMDGPU
 
 	  If unsure, say N.
 
+config DRM_AMDGPU_XCLIPSE_FW
+	bool "Samsung Xclipse 920 (Exynos 2200) firmware loader"
+	depends on DRM_AMDGPU && ARM64 && HAVE_ARM_SMCCC && OF_RESERVED_MEM
+	help
+	  Loads the signed unified firmware of the Xclipse 920 GPU into its
+	  reserved memory and has the Exynos hypervisor and secure monitor
+	  verify it and start the RLC (xclipse_fw.c).
+
+config DRM_XCLIPSE_FWTEST
+	tristate "Samsung Xclipse 920 firmware load test (bring-up)"
+	depends on DRM && ARM64 && HAVE_ARM_SMCCC && OF && OF_RESERVED_MEM && PM
+	select FW_LOADER
+	default m if ARCH_EXYNOS
+	help
+	  Stand-alone module that runs the Xclipse 920 firmware load in
+	  stages without amdgpu. It binds only when loaded by hand.
+
 source "drivers/gpu/drm/amd/acp/Kconfig"
 source "drivers/gpu/drm/amd/display/Kconfig"
 source "drivers/gpu/drm/amd/amdkfd/Kconfig"
