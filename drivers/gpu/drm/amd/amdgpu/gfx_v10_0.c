@@ -5667,12 +5667,34 @@ static const struct {
  * starts the RLC on this chip, and RLC_CGCG_CGLS_CTRL/RLC_PG_CNTL are left
  * as the firmware sets them.
  */
+/*
+ * The vendor retries the start SMC ten times and holds the GC in reset
+ * (SMC_CMD_REG write of RSMU_HARD_RESETB_GC) between tries
+ * (sgpu gfx_v10_0_fw_init()). During bring-up one attempt and no reset
+ * write is the default; xclipse_fw_boot() (WS-F) keeps the vendor's ten.
+ */
+static unsigned int xclipse_boot_tries = 1;
+module_param(xclipse_boot_tries, uint, 0444);
+MODULE_PARM_DESC(xclipse_boot_tries,
+		 "Xclipse 920: attempts of the RLC start SMC; >1 adds the vendor's GC reset hold between attempts (default 1, vendor 10)");
+
+static int gfx_v10_0_xclipse_fw_boot(struct amdgpu_device *adev)
+{
+#if IS_ENABLED(CONFIG_DRM_AMDGPU_XCLIPSE_FW)
+	return xclipse_fw_smc_boot(adev->dev, adev->rmmio, adev->rmmio_base,
+				   clamp(xclipse_boot_tries, 1U, 10U),
+				   adev->usec_timeout);
+#else
+	return -ENODEV;
+#endif
+}
+
 static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev)
 {
 	unsigned int i;
 	int r;
 
-	r = xclipse_fw_boot(adev);
+	r = gfx_v10_0_xclipse_fw_boot(adev);
 	if (r) {
 		dev_err(adev->dev, "xclipse: RLC did not start: %d\n", r);
 		return r;
@@ -8189,8 +8211,10 @@ static void gfx_v10_0_ring_emit_gds_switch(struct amdgpu_ring *ring,
 /*
  * Xclipse: put the signed unified image into its firmware region and have
  * the secure world accept it (xclipse_fw_load(), S4). This runs in
- * early_init, before the GMC block's hw_init places the frame-buffer
- * aperture over that region, as sgpu does (gfx_v10_0_early_init() ->
+ * early_init, not sw_init: amdgpu_device_ip_init() runs the GMC block's
+ * hw_init right after its sw_init, before GFX sw_init, and that hw_init
+ * places the frame-buffer aperture over the region, so the base must be
+ * known by then. sgpu does the same (gfx_v10_0_early_init() ->
  * gfx_v10_0_rlc_backdoor_autoload_buffer_init()). It also records the
  * microcode versions the image carries, which AMDGPU_INFO_FW_VERSION
  * reports (UAPI.md S3.5).
