@@ -1868,7 +1868,7 @@
 		label = "Hall sensors";
 		pinctrl-0 = <&hall_irq &certify_hall_irq>;
 		pinctrl-names = "default";
-		status = "disabled";
+		status = "okay";
 
 		hall-switch {
 			label = "Flip cover";
