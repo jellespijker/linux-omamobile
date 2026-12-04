@@ -12,8 +12,14 @@
  *   sgpu/nv.c                          nv_set_ip_blocks(), CHIP_VANGOGH_LITE
  *   sgpu/nbio_v2_3.c                   the NBIO writes sgpu makes
  */
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <uapi/linux/kfd_ioctl.h>
+#if IS_ENABLED(CONFIG_ARM64)
+#include <linux/arm-smccc.h>
+#endif
 
 #include "amdgpu.h"
 #include "soc15.h"
@@ -21,7 +27,9 @@
 #include "nv.h"
 #include "gmc_v10_0.h"
 #include "gfx_v10_0.h"
+#include "amdgpu_bus.h"
 #include "xclipse.h"
+#include "xclipse_fw.h"
 
 #include "gc/gc_10_1_0_offset.h"
 #include "nbio/nbio_2_3_offset.h"
@@ -33,7 +41,7 @@ MODULE_PARM_DESC(xclipse_stop_after,
 		 "Xclipse 920 bring-up: stop probe after stage N (1 = MMIO and ID registers, 2 = firmware and RLC, 3 = rings mapped, 4 = ring and IB tests; 0 = run to the end, default)");
 
 static const char * const xclipse_stage_names[] = {
-	[XCLIPSE_STAGE_MMIO] = "MMIO mapped, ID registers read",
+	[XCLIPSE_STAGE_MMIO] = "GC out of reset, GRBM_CHIP_REVISION read",
 	[XCLIPSE_STAGE_FW] = "firmware loaded, RLC started",
 	[XCLIPSE_STAGE_RINGS] = "GFX and compute rings mapped",
 	[XCLIPSE_STAGE_TESTS] = "ring and IB tests passed",
@@ -216,25 +224,166 @@ static const struct amdgpu_nbio_funcs xclipse_nbio_funcs = {
 };
 
 /*
- * Stage 1: read-only identification. Each register is in the GC window
- * (reg[0] "smn" of the device tree node), at the offsets of
- * include/asic_reg/gc/gc_10_4_0_offset.h, which agree with mainline's
- * gc_10_1_0_offset.h for these six. Nothing is written.
+ * Power-on state, measured on the phone (M0, 2026-12-04, WS-P's
+ * exynos2200-g3d-test): after the power domain is on, the GC is held in
+ * reset (RSMU_HARD_RESETB_GC = 0) and ANY normal-world read of the GC
+ * window, of BG3D_PWRCTL LOCK/CTL1 or of the G3D sysreg hangs the bus with a
+ * silent reset. The vendor never reads there before the firmware SMC, which
+ * releases the reset (sgpu amdgpu_device.c: amdgpu_device_init() runs
+ * vangogh_lite_gc_set_sysregs(), then amdgpu_device_ip_early_init(), then
+ * amdgpu_device_fw_loading() -> gfx_v10_0_fw_init(), and only then any IP
+ * block's sw_init or hw_init). This driver keeps that order: no GC access
+ * until gfx_v10_0_early_init() has started the RLC (gfx_v10_0.c).
  */
-static void xclipse_read_ids(struct amdgpu_device *adev)
-{
-	u32 gcr = RREG32_SOC15(GC, 0, mmGRBM_CHIP_REVISION);
 
+/*
+ * MGCG clock setting for POR: G3D sysreg + 0x8 = 0x6, a plain write (no
+ * read), right after power-on (sgpu vangogh_lite_gc.c:
+ * vangogh_lite_gc_set_sysregs(), from amdgpu_device_init() and
+ * amdgpu_pmops_resume()). Done with the "sysreg" window of the node.
+ */
+#define XCLIPSE_SYSREG_MGCG		0x8
+#define XCLIPSE_SYSREG_MGCG_VAL		0x6
+
+static int xclipse_sysreg_mgcg(struct amdgpu_device *adev)
+{
+	resource_size_t base, size;
+	void __iomem *sysreg;
+	int r;
+
+	r = amdgpu_bus_get_window(adev, AMDGPU_BUS_WIN_SYSREG, &base, &size);
+	if (r || size < XCLIPSE_SYSREG_MGCG + 4) {
+		dev_err(adev->dev, "xclipse: no \"sysreg\" window for the MGCG setting\n");
+		return -ENODEV;
+	}
+
+	sysreg = ioremap(base, size);
+	if (!sysreg)
+		return -ENOMEM;
+	dev_info(adev->dev, "xclipse: MGCG: writing %#x to sysreg %pa + %#x\n",
+		 XCLIPSE_SYSREG_MGCG_VAL, &base, XCLIPSE_SYSREG_MGCG);
+	writel(XCLIPSE_SYSREG_MGCG_VAL, sysreg + XCLIPSE_SYSREG_MGCG);
+	iounmap(sysreg);
+	return 0;
+}
+
+/*
+ * Stage 1 only: release the GC reset through the secure monitor, the
+ * sequence proven on the phone by WS-P's test module
+ * (drivers/soc/samsung/exynos2200-g3d-test.c, branch gpu/wsp-power,
+ * g3d_test_rsmu(): SMC_CMD_REG (-101) with SMC_REG_ID_SFR_W(0x16e40008) = 1,
+ * then SMC_SAFE_WAIT_US 1 ms) and the same call sgpu makes to hold/release
+ * the core (vangogh_lite_reg_init.c: vangogh_lite_gpu_hard_reset(), with
+ * RSMU_HARD_RESETB_GC_OFFSET 0x40008 of vangogh_lite_reg.h;
+ * include/soc/samsung/exynos-smc.h: SMC_REG_ID_SFR_W(a) = (1 << 30) | a >> 2).
+ * The full probe does not use this: there the firmware start SMC releases
+ * the reset, as on the vendor's path.
+ */
+#define XCLIPSE_RSMU_HARD_RESETB_GC	0x40008
+#define XCLIPSE_SMC_CMD_REG		((unsigned long)-101L)
+#define XCLIPSE_SMC_SFR_W(a)		((0x1UL << 30) | ((a) >> 2))
+#define XCLIPSE_SMC_SAFE_WAIT_US	1000
+
+static int xclipse_rsmu_release(struct amdgpu_device *adev)
+{
+#if IS_ENABLED(CONFIG_ARM64)
+	unsigned long addr = adev->rmmio_base + XCLIPSE_RSMU_HARD_RESETB_GC;
+	struct arm_smccc_res res;
+
+	dev_info(adev->dev, "xclipse: SMC %#lx (SFR write %#lx = 1): release RSMU_HARD_RESETB_GC\n",
+		 XCLIPSE_SMC_SFR_W(addr), addr);
+	arm_smccc_smc(XCLIPSE_SMC_CMD_REG, XCLIPSE_SMC_SFR_W(addr), 1, 0, 0,
+		      0, 0, 0, &res);
+	if (res.a0) {
+		dev_err(adev->dev, "xclipse: RSMU release SMC failed: %#lx\n",
+			res.a0);
+		return -EIO;
+	}
+	fsleep(XCLIPSE_SMC_SAFE_WAIT_US);
+	return 0;
+#else
+	return -ENODEV;
+#endif
+}
+
+/*
+ * Stage 1: GC out of reset, then the one register the vendor and WS-P's
+ * test read first. Expected 0x0060020x (MGFX0, EVT1.x); measured 0x00600201.
+ */
+static int xclipse_stage1(struct amdgpu_device *adev)
+{
+	u32 gcr;
+	int r;
+
+	r = xclipse_rsmu_release(adev);
+	if (r)
+		return r;
+
+	gcr = RREG32_SOC15(GC, 0, mmGRBM_CHIP_REVISION);
 	dev_info(adev->dev, "xclipse: GRBM_CHIP_REVISION %#010x (gen %u, model %#x, EVT %u, minor %u)\n",
 		 gcr, XCLIPSE_GCR_GEN(gcr), XCLIPSE_GCR_MODEL(gcr),
 		 XCLIPSE_GCR_EVT(gcr), XCLIPSE_GCR_MINOR(gcr));
-	dev_info(adev->dev, "xclipse: GB_ADDR_CONFIG %#x CC_GC_SHADER_ARRAY_CONFIG %#x\n",
-		 RREG32_SOC15(GC, 0, mmGB_ADDR_CONFIG),
-		 RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG));
-	dev_info(adev->dev, "xclipse: GRBM_STATUS %#x CP_STAT %#x RLC_RLCS_BOOTLOAD_STATUS %#x\n",
-		 RREG32_SOC15(GC, 0, mmGRBM_STATUS),
-		 RREG32_SOC15(GC, 0, mmCP_STAT),
-		 RREG32_SOC15(GC, 0, mmRLC_RLCS_BOOTLOAD_STATUS));
+	if ((gcr & ~0xffU) != 0x00600200) {
+		dev_err(adev->dev, "xclipse: unexpected GRBM_CHIP_REVISION, want 0x0060020x\n");
+		return -ENODEV;
+	}
+
+	return xclipse_stage_done(adev, XCLIPSE_STAGE_MMIO);
+}
+
+/**
+ * xclipse_load_firmware - S4 load without touching the GC
+ * @adev: amdgpu device; powered, GC still in reset
+ *
+ * The steps of WS-F's xclipse_fw_load() (region, image, copy, hypervisor
+ * verify and stage-2), built from its exported core so that nothing reads
+ * the GC window before the firmware SMC: xclipse_fw_load() logs
+ * GRBM_CHIP_REVISION before the hand-off, which hangs the bus on this chip
+ * (M0). The TMR hand-off is the stock one (HVC); WS-F's amdgpu.xclipse_fw_auth
+ * switch is not available on this path.
+ */
+int xclipse_load_firmware(struct amdgpu_device *adev)
+{
+#if IS_ENABLED(CONFIG_DRM_AMDGPU_XCLIPSE_FW)
+	struct xclipse_fw_info info = {};
+	const struct firmware *fw;
+	int r;
+
+	r = xclipse_fw_region(adev->dev, &info);
+	if (r)
+		return r;
+
+	r = request_firmware(&fw, XCLIPSE_FW_NAME, adev->dev);
+	if (r) {
+		dev_err(adev->dev, "xclipse: cannot load %s: %d\n",
+			XCLIPSE_FW_NAME, r);
+		return r;
+	}
+	r = xclipse_fw_parse(adev->dev, fw, &info);
+	if (!r)
+		r = xclipse_fw_copy(adev->dev, fw, &info);
+	release_firmware(fw);
+	if (r)
+		return r;
+
+	r = xclipse_fw_authenticate(adev->dev, &info, XCLIPSE_FW_AUTH_HVC);
+	if (r)
+		return r;
+
+	adev->gfx.rlc.rlc_autoload_gpu_addr = info.base;
+	adev->gfx.rlc.rlc_autoload_ptr = NULL;
+	adev->gfx.rlc_fw_version = info.rlc_version;
+	adev->gfx.rlc_feature_version = 0;
+	adev->gfx.pfp_fw_version = info.pfp_version;
+	adev->gfx.pfp_feature_version = 0;
+	adev->gfx.me_fw_version = info.me_version;
+	adev->gfx.me_feature_version = 0;
+	adev->gfx.mec_fw_version = info.mec_version;
+	adev->gfx.mec_feature_version = 0;
+	return 0;
+#else
+	return -ENODEV;
+#endif
 }
 
 /**
@@ -291,10 +440,15 @@ int xclipse_set_ip_blocks(struct amdgpu_device *adev)
 
 	xclipse_gc_info_init(adev);
 
-	xclipse_read_ids(adev);
-	r = xclipse_stage_done(adev, XCLIPSE_STAGE_MMIO);
+	/* first access after power-on, before anything else (see above) */
+	r = xclipse_sysreg_mgcg(adev);
 	if (r)
 		return r;
+
+	if (xclipse_stop_after == XCLIPSE_STAGE_MMIO)
+		return xclipse_stage1(adev);
+
+	dev_info(adev->dev, "xclipse: stage 1 skipped: the GC stays in reset until the firmware SMC\n");
 
 	r = amdgpu_device_ip_block_add(adev, &nv_common_ip_block);
 	if (r)

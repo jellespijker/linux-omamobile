@@ -5722,7 +5722,7 @@ static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev)
 		 adev->gfx.rlc_fw_version, adev->gfx.pfp_fw_version,
 		 adev->gfx.me_fw_version, adev->gfx.mec_fw_version);
 
-	return xclipse_stage_done(adev, XCLIPSE_STAGE_FW);
+	return 0;
 }
 
 static int gfx_v10_0_rlc_resume(struct amdgpu_device *adev)
@@ -7861,9 +7861,18 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
 		 * amdgpu_device_fw_loading()) before gfx_v10_0_hw_init(), which
 		 * then runs constants_init and init_csb and no rlc_resume.
 		 */
-		r = gfx_v10_0_xclipse_rlc_boot(adev);
-		if (r)
-			return r;
+		/*
+		 * First init: the RLC was started in early_init, before any
+		 * other GC access (vendor order). Resume and reset start it
+		 * again here. TODO(WS-D): on resume the GMC and IH blocks are
+		 * resumed before this and touch the GC first; the start must
+		 * move ahead of them, as sgpu's amdgpu_device_resume() does.
+		 */
+		if (adev->in_suspend || amdgpu_in_reset(adev)) {
+			r = gfx_v10_0_xclipse_rlc_boot(adev);
+			if (r)
+				return r;
+		}
 
 		gfx_v10_0_constants_init(adev);
 		gfx_v10_0_init_csb(adev);
@@ -8210,7 +8219,8 @@ static void gfx_v10_0_ring_emit_gds_switch(struct amdgpu_ring *ring,
 
 /*
  * Xclipse: put the signed unified image into its firmware region and have
- * the secure world accept it (xclipse_fw_load(), S4). This runs in
+ * the secure world accept it (xclipse_load_firmware(), S4), then start the
+ * RLC. This runs in
  * early_init, not sw_init: amdgpu_device_ip_init() runs the GMC block's
  * hw_init right after its sw_init, before GFX sw_init, and that hw_init
  * places the frame-buffer aperture over the region, so the base must be
@@ -8238,14 +8248,33 @@ static int gfx_v10_0_xclipse_early_init(struct amdgpu_device *adev)
 	/* no SMU, so no GFXOFF */
 	adev->pm.pp_feature &= ~PP_GFXOFF_MASK;
 
-	r = xclipse_fw_load(adev);
+	r = xclipse_load_firmware(adev);
 	if (r) {
 		dev_err(adev->dev, "xclipse: firmware load failed: %d\n", r);
 		return r;
 	}
 	dev_info(adev->dev, "xclipse: firmware image at %#llx accepted\n",
 		 adev->gfx.rlc.rlc_autoload_gpu_addr);
-	return 0;
+
+	/*
+	 * Start the RLC now, as sgpu does right after early init
+	 * (amdgpu_device_init() -> amdgpu_device_fw_loading() ->
+	 * gfx_v10_0_fw_init()): the start SMC releases the GC from reset, and
+	 * the GMC, IH and common blocks access the GC from their sw_init and
+	 * hw_init on. GFX is the last block, so this runs after every other
+	 * early_init.
+	 */
+	r = gfx_v10_0_xclipse_rlc_boot(adev);
+	if (r)
+		return r;
+
+	r = xclipse_identify(adev);
+	if (r)
+		return r;
+	dev_info(adev->dev, "xclipse: GRBM_CHIP_REVISION %#010x: family %u, external revision %#x\n",
+		 adev->rev_id, adev->family, adev->external_rev_id);
+
+	return xclipse_stage_done(adev, XCLIPSE_STAGE_FW);
 }
 
 static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)

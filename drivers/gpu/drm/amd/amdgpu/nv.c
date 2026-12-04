@@ -670,7 +670,12 @@ static int xclipse_common_early_init(struct amdgpu_device *adev)
 	adev->cg_flags = 0;
 	adev->pg_flags = 0;
 
-	return xclipse_identify(adev);
+	/*
+	 * No register access here: the GC is in reset until the firmware SMC
+	 * in gfx_v10_0_early_init(), which also reads the identity
+	 * (xclipse_identify()); sgpu reads it in nv_common_hw_init().
+	 */
+	return 0;
 }
 
 static int nv_common_early_init(struct amdgpu_ip_block *ip_block)

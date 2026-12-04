@@ -46,7 +46,7 @@ struct amdgpu_ip_block_version;
  * right after stage N and unwinds. 0 (default) runs to the end.
  */
 enum xclipse_stage {
-	XCLIPSE_STAGE_MMIO = 1,		/* registers mapped, ID registers read */
+	XCLIPSE_STAGE_MMIO = 1,		/* MGCG, RSMU release, GRBM_CHIP_REVISION */
 	XCLIPSE_STAGE_FW = 2,		/* firmware in the TMR, RLC started */
 	XCLIPSE_STAGE_RINGS = 3,	/* GFX and compute queues mapped */
 	XCLIPSE_STAGE_TESTS = 4,	/* ring and IB tests passed */
@@ -57,7 +57,10 @@ int xclipse_stage_done(struct amdgpu_device *adev, enum xclipse_stage stage);
 /* amdgpu_device.c, amdgpu_device_ip_early_init(): the IP table */
 int xclipse_set_ip_blocks(struct amdgpu_device *adev);
 
-/* nv.c: read GRBM_CHIP_REVISION and derive family/external_rev (UAPI.md) */
+/* gfx_v10_0.c early_init: S4 load without any GC access (GC in reset) */
+int xclipse_load_firmware(struct amdgpu_device *adev);
+
+/* gfx_v10_0.c, after the RLC start: read GRBM_CHIP_REVISION and derive family/external_rev (UAPI.md) */
 int xclipse_identify(struct amdgpu_device *adev);
 
 /* xclipse_ih.c */
