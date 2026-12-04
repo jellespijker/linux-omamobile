@@ -417,11 +417,29 @@ static int abox_lite_uaif_startup(struct snd_pcm_substream *substream,
 	err = abox_lite_uaif_claim(uaif);
 	if (err)
 		return err;
-	/* A stream fits in the TDM frame: at most one channel per slot */
+	/*
+	 * Playback: at most one channel per slot; SPUS spreads 1-N stream
+	 * channels over the frame (2 x S16 into 4 x 32 played right, A3).
+	 * Capture: exactly the frame's slots. SIFM and the WDMA carry whole
+	 * frames: on stock the SIFM takes the UAIF's channel count
+	 * (abox_cmpnt.c sifm_hw_params_fixup() -> abox_if_hw_params_fixup(),
+	 * set_sif_params() -> update_ch_num()) and fewer channels are picked
+	 * by the DSP or the SIFM channel-select switches; a 2-channel capture
+	 * of the 4-slot UAIF6 frame recorded at half speed (A4).
+	 */
 	if (uaif->slots) {
+		bool capture = substream->stream == SNDRV_PCM_STREAM_CAPTURE;
+
 		err = snd_pcm_hw_constraint_minmax(substream->runtime,
 						   SNDRV_PCM_HW_PARAM_CHANNELS,
-						   1, uaif->slots);
+						   capture ? uaif->slots : 1,
+						   uaif->slots);
+		/* Capture also at the slot width: no WDMA width conversion is verified */
+		if (err >= 0 && capture && uaif->slot_width)
+			err = snd_pcm_hw_constraint_minmax(substream->runtime,
+							   SNDRV_PCM_HW_PARAM_SAMPLE_BITS,
+							   uaif->slot_width,
+							   uaif->slot_width);
 		if (err < 0)
 			goto err_release;
 	}
@@ -475,7 +493,8 @@ static int abox_lite_uaif_hw_params(struct snd_pcm_substream *substream,
 	};
 	int err;
 
-	if (params_channels(params) > cfg.slots)
+	if (params_channels(params) > cfg.slots ||
+	    (capture && params_channels(params) != cfg.slots))
 		return -EINVAL;
 
 	err = abox_lite_uaif_setup(uaif, &cfg, capture);
