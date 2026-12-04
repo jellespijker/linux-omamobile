@@ -16,3 +16,32 @@
 &gpu {
 	status = "okay";
 };
+
+/*
+ * GPU cooling (WS-D): the stock gpu_thermal zone's (G3D, base0.dts) control
+ * trip, gpu-control-temp at 70 C with 5 C hysteresis, passive, mapped to
+ * the GPU as stock map0 is. Stock's map0 is <&sgpu 0 0> for its own PI
+ * thermal governor (tmuctrl_3, use-pi-thermal), which caps the GPU by power,
+ * not by state; with step_wise here the map spans every state, one ACPM
+ * level lower per step. The GPU's devfreq device is the cooling device
+ * (amdgpu_xclipse_pm.c). Polled every 100 ms while above the trip, as the
+ * CPU zones.
+ */
+&{/thermal-zones/g3d-thermal} {
+	polling-delay-passive = <100>;
+
+	trips {
+		g3d_control_temp: g3d-control-temp {
+			temperature = <70000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&g3d_control_temp>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
