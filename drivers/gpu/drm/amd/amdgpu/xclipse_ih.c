@@ -13,7 +13,11 @@
  * drivers/gpu/drm/samsung/include/asic_reg/gc/gc_10_4_0_{offset,sh_mask}.h,
  * which mainline does not carry for GIH_RB_*.
  */
+#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/module.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
 
 #include "amdgpu.h"
 #include "amdgpu_ih.h"
@@ -50,6 +54,25 @@
 #define GIH_RB_CNTL__WPTR_OVERFLOW_CLEAR_MASK		0x80000000L
 #define GIH_RB_WPTR__RB_OVERFLOW__SHIFT			0x0
 #define GIH_RB_WPTR__RB_OVERFLOW_MASK			0x00000001L
+
+/*
+ * Bring-up aid: amdgpu.xclipse_ih_debug=1 logs every decoded interrupt
+ * vector (rate limited) and whether a handler is registered for it. Per
+ * (client, source) counts are always kept and shown in debugfs
+ * (dri/<minor>/amdgpu_xclipse_ih). A GFX or compute end-of-pipe interrupt
+ * is client 20 (SOC15_IH_CLIENTID_GRBM_CP), source 181
+ * (GFX_10_1__SRCID__CP_EOP_INTERRUPT); ring_id bits 3:2 are the ME (0 =
+ * GFX, 1 = MEC1), bits 1:0 the pipe, bits 6:4 the queue.
+ */
+static int xclipse_ih_debug;
+module_param(xclipse_ih_debug, int, 0644);
+MODULE_PARM_DESC(xclipse_ih_debug,
+		 "Xclipse 920: log every interrupt vector (0 = off, default; 1 = on, rate limited)");
+
+#define XCLIPSE_IH_CLIENTS	32
+#define XCLIPSE_IH_SOURCES	256
+
+static u32 (*xclipse_ih_counts)[XCLIPSE_IH_SOURCES];
 
 /* sgpu vangogh_lite_ih.c: vangogh_lite_ih_sw_init(), 4 KiB ring */
 #define XCLIPSE_IH_RING_SIZE	(4 * 1024)
@@ -173,6 +196,51 @@ static void xclipse_ih_decode_iv(struct amdgpu_device *adev,
 {
 	amdgpu_ih_decode_iv_helper(adev, ih, entry);
 	entry->vmid_src = 0;
+
+	if (xclipse_ih_counts && entry->client_id < XCLIPSE_IH_CLIENTS)
+		xclipse_ih_counts[entry->client_id][entry->src_id]++;
+
+	if (xclipse_ih_debug) {
+		bool handled = entry->client_id < AMDGPU_IRQ_CLIENTID_MAX &&
+			       adev->irq.client[entry->client_id].sources &&
+			       adev->irq.client[entry->client_id].sources[entry->src_id];
+
+		dev_info_ratelimited(adev->dev,
+				     "xclipse ih: client %u src %u ring_id %#x vmid %u pasid %u data %#x%s\n",
+				     entry->client_id, entry->src_id, entry->ring_id,
+				     entry->vmid, entry->pasid, entry->src_data[0],
+				     handled ? "" : " (no handler registered)");
+	}
+}
+
+static int xclipse_ih_counts_show(struct seq_file *m, void *unused)
+{
+	struct amdgpu_device *adev = m->private;
+	unsigned int c, s;
+
+	seq_printf(m, "rptr %u, wptr register %#x, ring %u bytes\n",
+		   adev->irq.ih.rptr,
+		   RREG32_SOC15(GC, 0, mmGIH_RB_WPTR), adev->irq.ih.ring_size);
+	seq_puts(m, "client source count\n");
+	if (!xclipse_ih_counts)
+		return 0;
+	for (c = 0; c < XCLIPSE_IH_CLIENTS; c++)
+		for (s = 0; s < XCLIPSE_IH_SOURCES; s++)
+			if (xclipse_ih_counts[c][s])
+				seq_printf(m, "%6u %6u %u\n", c, s,
+					   xclipse_ih_counts[c][s]);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(xclipse_ih_counts);
+
+/* from amdgpu_debugfs_init(), once the DRM minor's debugfs root exists */
+void xclipse_ih_debugfs_init(struct amdgpu_device *adev)
+{
+#if defined(CONFIG_DEBUG_FS)
+	debugfs_create_file("amdgpu_xclipse_ih", 0444,
+			    adev_to_drm(adev)->primary->debugfs_root, adev,
+			    &xclipse_ih_counts_fops);
+#endif
 }
 
 /* sgpu: vangogh_lite_ih_set_rptr(); gIH has no doorbell */
@@ -204,6 +272,9 @@ static int xclipse_ih_sw_init(struct amdgpu_ip_block *ip_block)
 	struct amdgpu_device *adev = ip_block->adev;
 	int r;
 
+	xclipse_ih_counts = kcalloc(XCLIPSE_IH_CLIENTS, sizeof(*xclipse_ih_counts),
+				    GFP_KERNEL);
+
 	/* gIH uses system memory addresses directly */
 	r = amdgpu_ih_ring_init(adev, &adev->irq.ih, XCLIPSE_IH_RING_SIZE, true);
 	if (r)
@@ -227,6 +298,8 @@ static int xclipse_ih_sw_init(struct amdgpu_ip_block *ip_block)
 static int xclipse_ih_sw_fini(struct amdgpu_ip_block *ip_block)
 {
 	amdgpu_irq_fini_sw(ip_block->adev);
+	kfree(xclipse_ih_counts);
+	xclipse_ih_counts = NULL;
 	return 0;
 }
 
