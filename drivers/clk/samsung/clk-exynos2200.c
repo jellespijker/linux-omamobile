@@ -16,7 +16,7 @@
 #include "clk-exynos-arm64.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR_TOP			(CLK_DOUT_TCXO_DIV4 + 1)
+#define CLKS_NR_TOP			(CLK_GOUT_CMU_VTS_DMIC + 1)
 #define CLKS_NR_ALIVE			(CLK_DOUT_ALIVE_DSP_NOC + 1)
 #define CLKS_NR_PERIS			(CLK_DOUT_PERIS_DDD_CTRL + 1)
 #define CLKS_NR_CMGP			(CLK_DOUT_CMGP_USI6 + 1)
@@ -25,7 +25,8 @@
 #define CLKS_NR_PERIC1			(CLK_DOUT_PERIC1_USI10 + 1)
 #define CLKS_NR_PERIC2			(CLK_DOUT_PERIC2_USI11 + 1)
 #define CLKS_NR_UFS			(CLK_MOUT_UFS_UFS_EMBD_USER + 1)
-#define CLKS_NR_VTS			(CLK_DOUT_CLKVTS_SERIAL_LIF_CORE + 1)
+#define CLKS_NR_VTS			(CLK_GOUT_VTS_GLUE_DMIC_IF_PAD2 + 1)
+#define CLKS_NR_AUD			(CLK_GOUT_AUD_VGEN_LITE_AUD_CLK + 1)
 
 /* ---- CMU_TOP ------------------------------------------------------------ */
 
@@ -735,28 +736,19 @@ static const unsigned long top_clk_regs[] __initconst = {
 /* List of parent clocks for Muxes in CMU_TOP */
 PNAME(mout_cmu_cp_mpll_clk_d2_user_parents)	= { "oscclk" };
 PNAME(mout_cmu_cp_mpll_clk_user_parents)	= { "oscclk" };
-PNAME(mout_cmu_aud_audif0_p)			= { "dout_shared0_div1",
-						    "dout_shared1_div1",
-						    "dout_shared3_div1",
-						    "dout_shared4_div1",
-						    "mout_cmu_cp_mpll_clk_d2_user",
-						    "oscclk", "oscclk",
-						    "oscclk" };
-PNAME(mout_cmu_aud_audif1_p)			= { "dout_shared0_div1",
-						    "dout_shared1_div1",
-						    "dout_shared3_div1",
-						    "dout_shared4_div1",
-						    "mout_cmu_cp_mpll_clk_d2_user",
-						    "oscclk", "oscclk",
-						    "oscclk" };
-PNAME(mout_cmu_aud_cpu_p)			= { "dout_shared0_div1",
-						    "dout_shared1_div1",
-						    "dout_shared2_div1",
-						    "dout_shared3_div1",
-						    "dout_shared4_div1",
-						    "dout_shared0_div2",
-						    "dout_shared1_div2",
-						    "mout_cmu_cp_mpll_clk_d2_user" };
+/*
+ * The AUD outputs of CMU_TOP (CLKCMU_AUD_AUDIF0/1 and CLKCMU_AUD_CPU, at
+ * 0x1000-0x1008) are one-bit muxes between a divider's "SM" copy and the
+ * divider itself, not muxes of the shared PLLs: cmucal_clkcmu_aud_audif0_parents
+ * and its siblings in the vendor cal-if/s5e9925/cmucal/cmucal-node.c, field
+ * CLK_CON_MUX_CLKCMU_AUD_AUDIF0_SELECT [0:0] in cmucal-sfr.c.
+ */
+PNAME(mout_cmu_aud_audif0_p)			= { "dout_cmu_div_aud_audif0_sm",
+						    "dout_cmu_div_aud_audif0" };
+PNAME(mout_cmu_aud_audif1_p)			= { "dout_cmu_div_aud_audif1_sm",
+						    "dout_cmu_div_aud_audif1" };
+PNAME(mout_cmu_aud_cpu_p)			= { "dout_cmu_div_aud_cpu_sm",
+						    "dout_cmu_div_aud_cpu" };
 PNAME(mout_cmu_cpucl0_dbg_noc_p)		= { "dout_shared2_div1",
 						    "dout_shared4_div1",
 						    "dout_shared0_div2",
@@ -1359,11 +1351,11 @@ static const struct samsung_mux_clock top_mux_clks[] __initconst = {
 	    mout_cmu_cp_mpll_clk_user_parents, PLL_CON0_MUX_CP_MPLL_CLK_USER,
 	    4, 1),
 	MUX(CLK_MOUT_CMU_AUD_AUDIF0, "mout_cmu_aud_audif0",
-	    mout_cmu_aud_audif0_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF0, 0, 3),
+	    mout_cmu_aud_audif0_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF0, 0, 1),
 	MUX(CLK_MOUT_CMU_AUD_AUDIF1, "mout_cmu_aud_audif1",
-	    mout_cmu_aud_audif1_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF1, 0, 3),
+	    mout_cmu_aud_audif1_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF1, 0, 1),
 	MUX(CLK_MOUT_CMU_AUD_CPU, "mout_cmu_aud_cpu", mout_cmu_aud_cpu_p,
-	    CLK_CON_MUX_CLKCMU_AUD_CPU, 0, 3),
+	    CLK_CON_MUX_CLKCMU_AUD_CPU, 0, 1),
 	MUX(CLK_MOUT_CMU_CPUCL0_DBG_NOC, "mout_cmu_cpucl0_dbg_noc",
 	    mout_cmu_cpucl0_dbg_noc_p, CLK_CON_MUX_CLKCMU_CPUCL0_DBG_NOC,
 	    0, 2),
@@ -1621,7 +1613,7 @@ static const struct samsung_mux_clock top_mux_clks[] __initconst = {
 static const struct samsung_div_clock top_div_clks[] __initconst = {
 	DIV(CLK_DOUT_CMU_ALIVE_NOC, "dout_cmu_alive_noc",
 	    "mout_cmu_mux_alive_noc", CLK_CON_DIV_CLKCMU_ALIVE_NOC, 0, 2),
-	DIV(CLK_DOUT_CMU_AUD_NOC, "dout_cmu_aud_noc", "mout_cmu_mux_aud_noc",
+	DIV(CLK_DOUT_CMU_AUD_NOC, "dout_cmu_aud_noc", "gout_cmu_aud_noc",
 	    CLK_CON_DIV_CLKCMU_AUD_NOC, 0, 4),
 	DIV(CLK_DOUT_CMU_BRP_NOC, "dout_cmu_brp_noc", "mout_cmu_mux_brp_noc",
 	    CLK_CON_DIV_CLKCMU_BRP_NOC, 0, 4),
@@ -1706,25 +1698,32 @@ static const struct samsung_div_clock top_div_clks[] __initconst = {
 	DIV(CLK_DOUT_CMU_SSP_NOC, "dout_cmu_ssp_noc", "mout_cmu_mux_ssp_noc",
 	    CLK_CON_DIV_CLKCMU_SSP_NOC, 0, 4),
 	DIV(CLK_DOUT_CMU_VTS_DMIC, "dout_cmu_vts_dmic",
-	    "mout_cmu_mux_vts_dmic", CLK_CON_DIV_CLKCMU_VTS_DMIC, 0, 6),
+	    "gout_cmu_vts_dmic", CLK_CON_DIV_CLKCMU_VTS_DMIC, 0, 6),
 	DIV(CLK_DOUT_CMU_YUVP_NOC, "dout_cmu_yuvp_noc",
 	    "mout_cmu_mux_yuvp_noc", CLK_CON_DIV_CLKCMU_YUVP_NOC, 0, 4),
 	DIV(CLK_DOUT_CMU_CP_SHARED1_CLK, "dout_cmu_cp_shared1_clk",
 	    "mout_cmu_mux_cp_shared1_clk", CLK_CON_DIV_CP_SHARED1_CLK, 0, 3),
+	/*
+	 * Each AUD divider and its SM copy behind a gate of its own on the
+	 * same mux (CLK_DIV(DIV_CLKCMU_AUD_AUDIF0, GATE_CLKCMU_AUD_AUDIF0)
+	 * and CLK_GATE(GATE_CLKCMU_AUD_AUDIF0_SM, MUX_CLKCMU_AUD_AUDIF0) and
+	 * so on in the vendor cmucal-node.c). "audif" of the stock ABOX node
+	 * is DIV_CLKCMU_AUD_AUDIF0.
+	 */
 	DIV(CLK_DOUT_CMU_DIV_AUD_AUDIF0, "dout_cmu_div_aud_audif0",
-	    "mout_cmu_mux_aud_audif0", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF0,
+	    "gout_cmu_aud_audif0", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF0,
 	    0, 6),
 	DIV(CLK_DOUT_CMU_DIV_AUD_AUDIF0_SM, "dout_cmu_div_aud_audif0_sm",
-	    "mout_cmu_aud_audif0", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF0_SM, 0, 6),
+	    "gout_cmu_aud_audif0_sm", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF0_SM, 0, 6),
 	DIV(CLK_DOUT_CMU_DIV_AUD_AUDIF1, "dout_cmu_div_aud_audif1",
-	    "mout_cmu_mux_aud_audif1", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF1,
+	    "gout_cmu_aud_audif1", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF1,
 	    0, 6),
 	DIV(CLK_DOUT_CMU_DIV_AUD_AUDIF1_SM, "dout_cmu_div_aud_audif1_sm",
-	    "mout_cmu_aud_audif1", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF1_SM, 0, 6),
+	    "gout_cmu_aud_audif1_sm", CLK_CON_DIV_DIV_CLKCMU_AUD_AUDIF1_SM, 0, 6),
 	DIV(CLK_DOUT_CMU_DIV_AUD_CPU, "dout_cmu_div_aud_cpu",
-	    "mout_cmu_mux_aud_cpu", CLK_CON_DIV_DIV_CLKCMU_AUD_CPU, 0, 3),
+	    "gout_cmu_aud_cpu", CLK_CON_DIV_DIV_CLKCMU_AUD_CPU, 0, 3),
 	DIV(CLK_DOUT_CMU_DIV_AUD_CPU_SM, "dout_cmu_div_aud_cpu_sm",
-	    "mout_cmu_aud_cpu", CLK_CON_DIV_DIV_CLKCMU_AUD_CPU_SM, 0, 3),
+	    "gout_cmu_aud_cpu_sm", CLK_CON_DIV_DIV_CLKCMU_AUD_CPU_SM, 0, 3),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK0, "dout_cmu_div_cis_clk0",
 	    "mout_cmu_mux_cis_clk0", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK0, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK1, "dout_cmu_div_cis_clk1",
@@ -1913,7 +1912,41 @@ static const struct samsung_fixed_factor_clock top_fixed_factor_clks[] __initcon
 		"oscclk", 1, 4, 0),
 };
 
+/*
+ * The CMU_TOP gates in front of the AUD and VTS blocks (CLK_CON_GAT_GATE_*,
+ * CG_VAL bit 21, vendor cmucal-sfr.c). They are in top_clk_regs, so
+ * exynos_arm64_init_clocks() has put them in manual mode at boot with the
+ * value the bootloader left; they are only observed here, never switched,
+ * so that nothing can cut the clock of a block whose registers are in use.
+ * Enabling one that is off fails and says so.
+ */
+static const struct samsung_gate_clock top_ro_gate_clks[] __initconst = {
+	GATE(CLK_GOUT_CMU_AUD_AUDIF0, "gout_cmu_aud_audif0",
+	     "mout_cmu_mux_aud_audif0", CLK_CON_GAT_GATE_CLKCMU_AUD_AUDIF0,
+	     21, 0, 0),
+	GATE(CLK_GOUT_CMU_AUD_AUDIF0_SM, "gout_cmu_aud_audif0_sm",
+	     "mout_cmu_mux_aud_audif0", CLK_CON_GAT_GATE_CLKCMU_AUD_AUDIF0_SM,
+	     21, 0, 0),
+	GATE(CLK_GOUT_CMU_AUD_AUDIF1, "gout_cmu_aud_audif1",
+	     "mout_cmu_mux_aud_audif1", CLK_CON_GAT_GATE_CLKCMU_AUD_AUDIF1,
+	     21, 0, 0),
+	GATE(CLK_GOUT_CMU_AUD_AUDIF1_SM, "gout_cmu_aud_audif1_sm",
+	     "mout_cmu_mux_aud_audif1", CLK_CON_GAT_GATE_CLKCMU_AUD_AUDIF1_SM,
+	     21, 0, 0),
+	GATE(CLK_GOUT_CMU_AUD_CPU, "gout_cmu_aud_cpu", "mout_cmu_mux_aud_cpu",
+	     CLK_CON_GAT_GATE_CLKCMU_AUD_CPU, 21, 0, 0),
+	GATE(CLK_GOUT_CMU_AUD_CPU_SM, "gout_cmu_aud_cpu_sm",
+	     "mout_cmu_mux_aud_cpu", CLK_CON_GAT_GATE_CLKCMU_AUD_CPU_SM,
+	     21, 0, 0),
+	GATE(CLK_GOUT_CMU_AUD_NOC, "gout_cmu_aud_noc", "mout_cmu_mux_aud_noc",
+	     CLK_CON_GAT_GATE_CLKCMU_AUD_NOC, 21, 0, 0),
+	GATE(CLK_GOUT_CMU_VTS_DMIC, "gout_cmu_vts_dmic", "mout_cmu_mux_vts_dmic",
+	     CLK_CON_GAT_GATE_CLKCMU_VTS_DMIC, 21, 0, 0),
+};
+
 static const struct samsung_cmu_info top_cmu_info __initconst = {
+	.ro_gate_clks		= top_ro_gate_clks,
+	.nr_ro_gate_clks	= ARRAY_SIZE(top_ro_gate_clks),
 	.pll_clks		= top_pll_clks,
 	.nr_pll_clks		= ARRAY_SIZE(top_pll_clks),
 	.mux_clks		= top_mux_clks,
