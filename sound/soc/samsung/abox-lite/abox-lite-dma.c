@@ -111,8 +111,9 @@ int abox_lite_dma_setup(struct abox_lite_dma *dma, dma_addr_t addr,
 			&addr, bytes, period_bytes);
 		return -EINVAL;
 	}
+	/* 24-bit DMA formats are not known to work (see abox_lite_dma_hw) */
 	if (fmt->channels < 1 || fmt->channels > 8 ||
-	    (fmt->width != 16 && fmt->width != 24 && fmt->width != 32) ||
+	    (fmt->width != 16 && fmt->width != 32) || fmt->packed ||
 	    (dst_width != 16 && dst_width != 24 && dst_width != 32))
 		return -EINVAL;
 
@@ -375,8 +376,16 @@ static struct abox_lite_dma_pcm *to_dma_pcm(struct snd_soc_component *component)
 static const struct snd_pcm_hardware abox_lite_dma_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
 		SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
-		   SNDRV_PCM_FMTBIT_S32_LE,
+	/*
+	 * S16_LE and S32_LE only. A 24-bit stream needs the DMA's 24-bit
+	 * WIDTH, whose sample alignment in memory is set by the DSP firmware
+	 * on stock (abox_rdma.c:1530-1544, IPC PCM_PLTDAI_HW_PARAMS); with
+	 * the AP's encoding (abox_dma.c abox_dma_hw_params(): WIDTH 24,
+	 * PACKED 0) an S24_LE stream played silent on the phone while the same
+	 * content as S16_LE played. S32_LE is the format A2's tone moved
+	 * through RDMA0 at 48 kHz.
+	 */
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
 	/* No ASRC: the serial port's clock sets the rate */
 	.rates = SNDRV_PCM_RATE_48000,
 	.rate_min = 48000,

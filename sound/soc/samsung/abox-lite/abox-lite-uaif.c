@@ -534,8 +534,8 @@ static const struct snd_soc_component_driver abox_lite_uaif_component = {
 	.legacy_dai_naming = 1,
 };
 
+/* The stream formats the DMA engines carry correctly (abox-lite-dma.c) */
 #define ABOX_LITE_UAIF_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE | \
-				 SNDRV_PCM_FMTBIT_S24_LE | \
 				 SNDRV_PCM_FMTBIT_S32_LE)
 
 /* ---------------------------------------------------------------------- */
