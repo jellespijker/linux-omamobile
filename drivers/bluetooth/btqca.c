@@ -14,6 +14,10 @@
 
 #include "btqca.h"
 
+/* Bring-up parameters, described where they are defined */
+static bool qca_tlv_reply_lenient;
+static unsigned int qca_log_replies;
+
 int qca_read_soc_version(struct hci_dev *hdev, struct qca_btsoc_version *ver,
 			 enum qca_btsoc_type soc_type)
 {
@@ -47,8 +51,22 @@ int qca_read_soc_version(struct hci_dev *hdev, struct qca_btsoc_version *ver,
 		return err;
 	}
 
-	if (skb->len != rlen) {
+	if (qca_log_replies || qca_tlv_reply_lenient)
+		bt_dev_info(hdev, "QCA r0s: version reply (%u bytes): %*ph", skb->len,
+			    (int)min_t(unsigned int, skb->len, 20), skb->data);
+
+	/*
+	 * tlv_reply_lenient: a WCN3991-or-newer reply longer than expected
+	 * is taken as the stock HAL takes it (status byte, sub-opcode, then
+	 * the fields at fixed offsets); a reply to an earlier patch segment
+	 * (sub-opcode 0x1e) is never taken for a version.
+	 */
+	if (skb->len != rlen &&
+	    !(qca_tlv_reply_lenient && soc_type >= QCA_WCN3991 &&
+	      skb->len > rlen && skb->data[1] == rtype)) {
 		bt_dev_err(hdev, "QCA Version size mismatch len %d", skb->len);
+		if (skb->len >= 2 && skb->data[1] == EDL_PATCH_TLV_REQ_CMD)
+			bt_dev_err(hdev, "QCA r0s: that is a reply to a patch segment, not to the version request");
 		err = -EILSEQ;
 		goto out;
 	}
@@ -214,9 +232,16 @@ static int qca_read_fw_board_id(struct hci_dev *hdev, u16 *bid)
 		goto out;
 	}
 
+	if (qca_log_replies || qca_tlv_reply_lenient)
+		bt_dev_info(hdev, "QCA r0s: board ID reply (%u bytes after cresp/rtype): %02x %02x %*ph",
+			    skb->len, edl->cresp, edl->rtype,
+			    (int)min_t(unsigned int, skb->len, 8), skb->data);
+
 	if (edl->cresp != EDL_CMD_REQ_RES_EVT ||
 	    edl->rtype != EDL_GET_BID_REQ_CMD) {
 		bt_dev_err(hdev, "QCA Wrong packet: %d %d", edl->cresp, edl->rtype);
+		if (edl->rtype == EDL_PATCH_TLV_REQ_CMD)
+			bt_dev_err(hdev, "QCA r0s: that is a reply to a patch segment, not to the board ID request");
 		err = -EIO;
 		goto out;
 	}
@@ -228,6 +253,8 @@ static int qca_read_fw_board_id(struct hci_dev *hdev, u16 *bid)
 
 	*bid = (edl->data[1] << 8) + edl->data[2];
 	bt_dev_dbg(hdev, "%s: bid = %x", __func__, *bid);
+	if (qca_log_replies || qca_tlv_reply_lenient)
+		bt_dev_info(hdev, "QCA r0s: board ID 0x%04x", *bid);
 
 out:
 	kfree_skb(skb);
@@ -331,12 +358,10 @@ MODULE_PARM_DESC(seg_delay_ms, "wait after each unacknowledged patch segment, in
  * patch really took is then shown by the patch version the controller
  * reports afterwards (reread_version).
  */
-static bool qca_tlv_reply_lenient;
 module_param_named(tlv_reply_lenient, qca_tlv_reply_lenient, bool, 0644);
 MODULE_PARM_DESC(tlv_reply_lenient,
 		 "accept a longer TLV segment Command Complete whose status is 0, as the stock HAL does (bring-up)");
 
-static unsigned int qca_log_replies;
 module_param_named(log_replies, qca_log_replies, uint, 0644);
 MODULE_PARM_DESC(log_replies,
 		 "log the raw reply of the first N acknowledged patch segments and of the last one (bring-up)");
@@ -786,6 +811,22 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	if (ret)
 		goto out;
 
+	/*
+	 * tlv_reply_lenient: this controller answers every segment, whatever
+	 * the file's download mode says. Not waiting for those replies lets
+	 * the download outrun the UART (the "last" segment then matched the
+	 * first segment's reply while ~17 s of patch were still queued at
+	 * 115200 baud) and later commands take the stale replies. The stock
+	 * HAL reads a reply after every segment in this mode.
+	 */
+	if (qca_tlv_reply_lenient && soc_type >= QCA_WCN3991 &&
+	    config->dnld_mode != QCA_SKIP_EVT_NONE) {
+		bt_dev_info(hdev, "QCA r0s: waiting for every segment's reply (file download mode %d)",
+			    config->dnld_mode);
+		config->dnld_mode = QCA_SKIP_EVT_NONE;
+		config->dnld_type = QCA_SKIP_EVT_NONE;
+	}
+
 	segment = data;
 	remain = size;
 	qca_dl_extra_count = 0;
@@ -800,20 +841,24 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	while (remain > 0) {
 		int segsize = min(seg_max, remain);
 
-		bt_dev_dbg(hdev, "Send segment %d, size %d", i++, segsize);
+		/*
+		 * The index is counted outside bt_dev_dbg(): with dynamic
+		 * debug its arguments are evaluated only when enabled.
+		 */
+		qca_dl_seg_idx = i++;
+		bt_dev_dbg(hdev, "Send segment %u, size %d", qca_dl_seg_idx, segsize);
 
 		remain -= segsize;
 		/* The last segment is always acked regardless download mode */
 		if (!remain || segsize < seg_max)
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
-		qca_dl_seg_idx = i - 1;
 		ret = qca_tlv_send_segment(hdev, segsize, segment,
 					   config->dnld_mode, soc_type, !remain);
 		if (ret) {
 			if (qca_log_replies || qca_tlv_reply_lenient)
-				bt_dev_err(hdev, "QCA r0s: %s stopped at segment %d of %d (%d)",
-					   config->fwname, i - 1,
+				bt_dev_err(hdev, "QCA r0s: %s stopped at segment %u of %d (%d)",
+					   config->fwname, qca_dl_seg_idx,
 					   DIV_ROUND_UP(size, seg_max), ret);
 			goto out;
 		}
