@@ -29,25 +29,39 @@ description: |
 
 properties:
   compatible:
-    enum:
-      - samsung,exynos2200-cmu-alive
-      - samsung,exynos2200-cmu-cmgp
-      - samsung,exynos2200-cmu-hsi0
-      - samsung,exynos2200-cmu-peric0
-      - samsung,exynos2200-cmu-peric1
-      - samsung,exynos2200-cmu-peric2
-      - samsung,exynos2200-cmu-peris
-      - samsung,exynos2200-cmu-top
-      - samsung,exynos2200-cmu-ufs
-      - samsung,exynos2200-cmu-vts
+    oneOf:
+      - enum:
+          - samsung,exynos2200-cmu-alive
+          - samsung,exynos2200-cmu-aud
+          - samsung,exynos2200-cmu-cmgp
+          - samsung,exynos2200-cmu-hsi0
+          - samsung,exynos2200-cmu-peric0
+          - samsung,exynos2200-cmu-peric1
+          - samsung,exynos2200-cmu-peric2
+          - samsung,exynos2200-cmu-peris
+          - samsung,exynos2200-cmu-top
+          - samsung,exynos2200-cmu-ufs
+          - samsung,exynos2200-cmu-vts
+      - description:
+          A CMU whose registers the power domain of its block also sets
+          around a power switch (the vendor pmucal sequences), through a
+          syscon regmap.
+        items:
+          - enum:
+              - samsung,exynos2200-cmu-aud
+              - samsung,exynos2200-cmu-vts
+          - const: syscon
 
   clocks:
     minItems: 1
-    maxItems: 6
+    maxItems: 7
 
   clock-names:
     minItems: 1
-    maxItems: 6
+    maxItems: 7
+
+  power-domains:
+    maxItems: 1
 
   "#clock-cells":
     const: 1
@@ -80,6 +94,37 @@ allOf:
           items:
             - const: oscclk
             - const: noc
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: samsung,exynos2200-cmu-aud
+
+    then:
+      properties:
+        clocks:
+          items:
+            - description: External reference clock (76.8 MHz)
+            - description: CMU_AUD AUDIF0 clock (CLKCMU_AUD_AUDIF0 from CMU_TOP)
+            - description: CMU_AUD AUDIF1 clock (CLKCMU_AUD_AUDIF1 from CMU_TOP)
+            - description: CMU_AUD CPU clock (CLKCMU_AUD_CPU from CMU_TOP)
+            - description: CMU_AUD NOC clock (CLKCMU_AUD_NOC from CMU_TOP)
+            - description: CMU_AUD DMIC0 clock (CLKVTS_AUD_DMIC0 from CMU_VTS)
+            - description: CMU_AUD DMIC1 clock (CLKVTS_AUD_DMIC1 from CMU_VTS)
+
+        clock-names:
+          items:
+            - const: oscclk
+            - const: audif0
+            - const: audif1
+            - const: cpu
+            - const: noc
+            - const: dmic0
+            - const: dmic1
+
+      required:
+        - power-domains
 
   - if:
       properties:
