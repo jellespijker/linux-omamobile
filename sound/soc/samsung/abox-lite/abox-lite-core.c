@@ -13,8 +13,9 @@
  * the SFR state the vendor writes at probe and restores at every enable
  * (abox_soc_4.c apply_patch(), abox_restore_register()), the idle routes of
  * the stock mixer paths, and the DRAM (system power) request
- * (abox_request_dram_on()). The DSP cores are never powered: no PMU
- * 0x36c0/0x3700/0x3880 write, no firmware run, no IPC, no ABOX GIC (the
+ * (abox_request_dram_on()), then core 0 of the DSP is parked in a WFI loop
+ * (abox-lite-cpu.c; the ABOX DMAs reach DRAM only with it powered). No
+ * firmware runs, no IPC, no ABOX GIC (the
  * optional fw_verify hand-off only places the signed image in SRAM for the
  * hypervisor's check).
  *
@@ -29,8 +30,8 @@
  *                   6 system power); 0 runs it all. A stopped sequence leaves
  *                   the block unusable for streams until the next resume.
  *  syspower         make the DRAM request (default on, as the vendor).
- *  cpu_park,        (abox-lite-cpu.c) experiment: park the DSP cores in a
- *  cpu_stop_after   WFI loop at the end of the enable sequence.
+ *  cpu_park,        (abox-lite-cpu.c) park DSP core 0 in a WFI loop at the
+ *  cpu_stop_after   end of the enable sequence (default on, stage 2).
  *  fw_verify,       (abox-lite-fw.c) hand the stock signed calliope_sram.bin
  *  fw_stop_after    to the hypervisor between steps 5 and 6, once per boot,
  *                   for the AUD S2MPU; the DSP cores still stay off.

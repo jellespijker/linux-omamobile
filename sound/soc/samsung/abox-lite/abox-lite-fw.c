@@ -417,6 +417,12 @@ out:
  * Stock DT abox@18c50000 reg "sram" = <0x02100000 0x40000>, mapped by
  * abox.c samsung_abox_probe() (devm_get_request_ioremap(pdev, "sram", ...)).
  */
+/* For abox-lite-cpu.c: the firmware hand-off owns SRAM 0 */
+bool abox_lite_fw_requested(void)
+{
+	return READ_ONCE(fw_verify);
+}
+
 int abox_lite_fw_probe(struct abox_lite *abox, struct platform_device *pdev)
 {
 	struct resource *res;

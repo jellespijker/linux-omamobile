@@ -3,8 +3,8 @@
  * ABOX lite A2 test (device/r0s/audio/PLAN.md, milestone A2): play a short,
  * quiet 1 kHz sine from a coherent buffer through RDMA0 -> SPUS -> SIFS0 ->
  * UAIF1 to the amplifiers, without ALSA, one stage at a time, so that the
- * integrator can isolate the first step that fails. The ABOX DSP cores stay
- * powered off throughout.
+ * integrator can isolate the first step that fails. No DSP firmware runs;
+ * the core's enable sequence parks DSP core 0 in a WFI loop (cpu_park).
  *
  * It does nothing unless loaded with stop_after >= 1; it runs once, at
  * load, and is removed with rmmod. Stages (stop_after=N runs 1..N):

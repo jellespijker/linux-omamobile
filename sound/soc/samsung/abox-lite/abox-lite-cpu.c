@@ -12,6 +12,9 @@
  * playback runs in abox_disable() before the DSP is suspended (abox.c:
  * abox_early_cleanup() before abox_cpu_pm_ipc(), :3448-3451).
  *
+ * A2 confirmed it: with core 0 parked RDMA0 runs at 48 kHz; so this is
+ * part of every enable (cpu_park=1, cpu_stop_after=2 by default).
+ *
  * What it does, with cpu_park=1, at the end of the enable sequence, where
  * abox.c abox_enable() powers the cores (after abox_request_dram_on(),
  * :3419-3424), staged with cpu_stop_after:
@@ -64,10 +67,15 @@
 
 #include "abox-lite-priv.h"
 
-static bool cpu_park;
+/*
+ * On by default since A2 run "park0": with core 0 parked, RDMA0 moved
+ * (47934 frames/s, clean stop, core in standby, clean power-off); without
+ * it the first DMA read never leaves the ABOX.
+ */
+static bool cpu_park = true;
 module_param(cpu_park, bool, 0644);
 MODULE_PARM_DESC(cpu_park,
-		 "At the next enable, park the ABOX DSP cores in a WFI loop (experiment; default off)");
+		 "At every enable, park ABOX DSP core 0 in a WFI loop, needed for DMA (default on)");
 
 static unsigned int cpu_stop_after = 2;
 module_param(cpu_stop_after, uint, 0644);
@@ -166,6 +174,11 @@ void abox_lite_cpu_enable(struct abox_lite *abox)
 
 	if (!READ_ONCE(cpu_park))
 		return;
+	if (abox_lite_fw_requested()) {
+		/* The verify image sits at SRAM 0; never run it, never overwrite it */
+		dev_warn(abox->dev, "cpu: fw_verify is set: cores not parked, DMA will stall\n");
+		return;
+	}
 
 	dev_info(abox->dev, "cpu: parking the ABOX cores (cpu_stop_after=%u)\n", stop);
 	abox_lite_cpu_witness(abox, "before");

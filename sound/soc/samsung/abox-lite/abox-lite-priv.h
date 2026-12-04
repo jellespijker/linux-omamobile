@@ -160,6 +160,7 @@ void abox_lite_cpu_disable(struct abox_lite *abox);
 /* Signed firmware hand-off to the hypervisor (abox-lite-fw.c) */
 int abox_lite_fw_probe(struct abox_lite *abox, struct platform_device *pdev);
 void abox_lite_fw_enable(struct abox_lite *abox);
+bool abox_lite_fw_requested(void);
 
 /* DMA engine */
 int abox_lite_dma_claim(struct abox_lite_dma *dma);
