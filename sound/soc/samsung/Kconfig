@@ -154,6 +154,7 @@ config SND_SOC_SAMSUNG_ABOX_LITE
 	depends on OF && HAS_DMA
 	select REGMAP_MMIO
 	select MFD_SYSCON
+	select CRYPTO_LIB_SHA256
 	help
 	  The audio block of the Exynos2200 (ABOX 4.0.1) programmed by the
 	  application processor without Samsung's ABOX DSP firmware: the
