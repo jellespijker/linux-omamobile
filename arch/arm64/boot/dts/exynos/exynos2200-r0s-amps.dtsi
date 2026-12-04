@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s): the two CS35L41 speaker amplifiers
+ *
+ * Audio work stream WS-K (device/r0s/audio/PLAN.md). Included at the end of
+ * exynos2200-r0s.dts; every node here is disabled and
+ * exynos2200-r0s-audio.dts enables usi10_i2c, hsi2c_21, cs35l41_r and
+ * cs35l41_l.
+ *
+ * From the stock board overlay dtbo7.dts fragment@66-68 (lines 6905-7070):
+ * both amplifiers on hsi2c_21 (hsi2c@10970000, USI10), the bottom
+ * loudspeaker amp cs35l41_r at 0x40 (dsp-part-name "cs35l40-bot",
+ * cirrus,right-channel-amp) and the earpiece/top amp cs35l41_l at 0x41
+ * ("cs35l40-rcv"). Resets gpb3-0 and gpb3-3, flag 0 (driven 1 to release),
+ * one shared interrupt on gpa1-4, VA from S2MPS25 LDO3 (l3_reg, 1.6-1.9 V,
+ * always-on), VP from the battery (vbat). Stock dmesg reports both as
+ * "Cirrus Logic CS35L41 (35a40), Revision: A0".
+ *
+ * Boost (SPEC.md ADR-2, HW.md section 7.3): stock sets only
+ * cirrus,boost-peak-milliamp = <4100> and its driver never writes
+ * BSTCVRT_COEFF or BSTCVRT_SLOPE_LBST, so they keep their reset values
+ * 0x2424 and 0x7500. 1000 nH and any capacitance of 0-19 uF give exactly
+ * those values in cs35l41_boost_config(), so the loop is tuned as stock's.
+ * The peak current is 2500 mA (BST_IPK 0x22) until speaker protection
+ * runs; never more than stock's 4100 mA. No cirrus,boost-ctl-millivolt:
+ * class H tracking with the chip's 11 V ceiling, as on stock.
+ *
+ * Stock runs the bus at 1 MHz; i2c-exynos5 switches to high-speed mode
+ * (with a master code, which the CS35L41 does not take) at 1 MHz and
+ * above, so the bus runs at 400 kHz here.
+ */
+
+/ {
+	/* Stock VP-supply = <&vbat>: the amplifiers' VP pins on the battery rail */
+	amp_vp: regulator-amp-vp {
+		compatible = "regulator-fixed";
+		regulator-name = "amp-vp";
+		regulator-min-microvolt = <4200000>;
+		regulator-max-microvolt = <4200000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&acpm_ipc {
+	pmic-1 {
+		regulators {
+			/*
+			 * Stock l3_reg (dtbo7.dts 2737-2745): 1.6-1.9 V,
+			 * always-on, the amplifiers' only VA supply. Needs
+			 * LDO3M in s2mps25-acpm-regulator.c (WS-P); until then
+			 * nothing registers it and the amplifiers defer.
+			 */
+			ldo3m_reg: ldo3 {
+				regulator-name = "vdd_ldo3";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+			};
+		};
+	};
+};
+
+&pinctrl_alive {
+	/* Stock spk_amp_int (dtbo7.dts 6914-6920) */
+	spk_amp_int: spk-amp-int-pins {
+		samsung,pins = "gpa1-4";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+&pinctrl_peric0 {
+	/*
+	 * Stock cs35l41_r_reset and cs35l41_l_reset (dtbo7.dts 6929-6947),
+	 * without their pin-val = <1>: the driver releases the reset itself,
+	 * after VA and VP are on.
+	 */
+	cs35l41_r_reset: cs35l41-r-reset-pins {
+		samsung,pins = "gpb3-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+
+	cs35l41_l_reset: cs35l41-l-reset-pins {
+		samsung,pins = "gpb3-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+	};
+};
+
+&hsi2c_21 {
+	clock-frequency = <400000>;
+	/*
+	 * As stock: the shared interrupt pin belongs to the bus, since two
+	 * devices cannot both claim it.
+	 */
+	pinctrl-0 = <&hsi2c21_bus &spk_amp_int>;
+	pinctrl-names = "default";
+
+	/* Bottom loudspeaker; stock ASPRX1 = TDM slot 1 (mixer_paths.xml 340-343) */
+	cs35l41_r: amplifier@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		/* shared with @41: open-drain INTB, level low */
+		interrupts-extended = <&gpa1 4 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpb3 0 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&cs35l41_r_reset>;
+		pinctrl-names = "default";
+		VA-supply = <&ldo3m_reg>;
+		VP-supply = <&amp_vp>;
+		sound-name-prefix = "Right";
+		cirrus,subsystem-id = "r0s";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <2500>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <10>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,dsp-no-hibernate;
+		/* stock cirrus,gpio-config2: src 2 (INTB), output */
+		cirrus,gpio2-src-select = <2>;
+		cirrus,gpio2-output-enable;
+		status = "disabled";
+	};
+
+	/* Earpiece and top speaker; stock ASPRX1 = TDM slot 0 */
+	cs35l41_l: amplifier@41 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		interrupts-extended = <&gpa1 4 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpb3 3 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&cs35l41_l_reset>;
+		pinctrl-names = "default";
+		VA-supply = <&ldo3m_reg>;
+		VP-supply = <&amp_vp>;
+		sound-name-prefix = "Left";
+		cirrus,subsystem-id = "r0s";
+		cirrus,boost-type = <0>;
+		cirrus,boost-peak-milliamp = <2500>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <10>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,dsp-no-hibernate;
+		cirrus,gpio2-src-select = <2>;
+		cirrus,gpio2-output-enable;
+		status = "disabled";
+	};
+};
