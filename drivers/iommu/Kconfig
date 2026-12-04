@@ -279,6 +279,20 @@ config EXYNOS_IOMMU_DEBUG
 
 	  Say N unless you need kernel log message for IOMMU debugging.
 
+config EXYNOS2200_SYSMMU_AUD
+	tristate "Exynos2200 audio SysMMU bring-up (bypass or static map)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAS_DMA && OF
+	help
+	  Makes the ABOX's DMA reach DRAM through the Exynos2200 audio
+	  SysMMU (sysmmu_d_aud) for the DSP-less ABOX driver: on each
+	  power on of the AUD domain it dumps the SysMMU state and, as its
+	  "mode" parameter says, leaves it alone, clears its enable and
+	  block bits (bypass) or enables it with a static table that
+	  identity-maps DRAM below 4 GiB. Not an IOMMU driver.
+
+	  Bring-up only; say N unless you work on Exynos2200 audio.
+
 config IPMMU_VMSA
 	bool "Renesas VMSA-compatible IPMMU"
 	depends on ARCH_RENESAS || COMPILE_TEST
