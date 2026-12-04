@@ -121,6 +121,9 @@ int abox_lite_update(struct abox_lite *abox, unsigned int reg, u32 mask,
 		     u32 val, const char *name);
 int abox_lite_read(struct abox_lite *abox, unsigned int reg, u32 *val,
 		   const char *name);
+/* SYSREG_AUD access for the A2 experiments (traced) */
+u32 abox_lite_sysreg_read(struct abox_lite *abox, unsigned int off);
+void abox_lite_sysreg_write(struct abox_lite *abox, unsigned int off, u32 val);
 /* Read any sfr register while powered, for the A2 diagnostic dump */
 int abox_lite_diag_read(struct abox_lite *abox, unsigned int reg, u32 *val);
 /* Not traced and never sleeping: trigger, pointer and timer paths */

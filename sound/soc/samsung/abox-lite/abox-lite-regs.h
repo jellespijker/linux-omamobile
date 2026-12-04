@@ -28,6 +28,12 @@
 #define ABOX_LITE_QCH_BCLK_UAIF(n)	BIT(2 + (n))
 #define ABOX_LITE_QCH_ACLK		BIT(1)	/* ABOX_ACLK */
 #define ABOX_LITE_QCH_XCLK(n)		BIT(18 + (n))	/* ABOX_XCLK0..2 */
+#define ABOX_LITE_QCH_CCLK_ACP		BIT(21)	/* ABOX_CCLK_ACP */
+#define ABOX_LITE_IP_INDEX		0x0000
+#define ABOX_LITE_SYSTEM_CONFIG0	0x0020	/* soc_4.h:22-25, never written by the AP */
+#define ABOX_LITE_SYSTEM_CONFIG1	0x0024
+#define ABOX_LITE_REMAP_MASK		0x0028
+#define ABOX_LITE_REMAP_ADDR		0x002c
 #define ABOX_LITE_TICK_DIV_RATIO	0x0050	/* soc_4.h:30, never written by the AP */
 #define ABOX_LITE_TICK_GEN		0x0054	/* soc_4.h:31, never written by the AP */
 

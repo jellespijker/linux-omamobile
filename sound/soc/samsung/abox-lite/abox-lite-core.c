@@ -166,6 +166,22 @@ int abox_lite_diag_read(struct abox_lite *abox, unsigned int reg, u32 *val)
 }
 EXPORT_SYMBOL_NS_GPL(abox_lite_diag_read, ABOX_LITE_NS);
 
+u32 abox_lite_sysreg_read(struct abox_lite *abox, unsigned int off)
+{
+	abox_lite_trace(abox, "read %#llx: SYSREG_AUD",
+			(unsigned long long)abox->sysreg_phys + off);
+	return readl(abox->sysreg + off);
+}
+EXPORT_SYMBOL_NS_GPL(abox_lite_sysreg_read, ABOX_LITE_NS);
+
+void abox_lite_sysreg_write(struct abox_lite *abox, unsigned int off, u32 val)
+{
+	abox_lite_trace(abox, "write %#llx: SYSREG_AUD = %#x",
+			(unsigned long long)abox->sysreg_phys + off, val);
+	writel(val, abox->sysreg + off);
+}
+EXPORT_SYMBOL_NS_GPL(abox_lite_sysreg_write, ABOX_LITE_NS);
+
 int abox_lite_write_atomic(struct abox_lite *abox, unsigned int reg, u32 val)
 {
 	return regmap_write(abox->regmap, reg, val);
