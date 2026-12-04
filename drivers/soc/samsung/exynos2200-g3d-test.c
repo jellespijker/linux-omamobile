@@ -22,9 +22,45 @@
  *  - BG3D_PWRCTL_STATUS, 0x8 of the "gpu_pm" window at 0x16cd0000
  *    (vangogh_lite_reg.h): bit 1 is what the power-on sequence waits for,
  *    bit 31 GPU_READY.
+ *
+ * When the vendor driver first touches the graphics core (M0 finding: a
+ * read right after power-on hangs the bus). amdgpu_device_init() in sgpu's
+ * amdgpu_device.c, platform branch: map the windows, then
+ * vangogh_lite_gc_set_sysregs() (sysreg + 0x8 = 0x6, "MGCG clock setting
+ * for POR", vangogh_lite_gc.c); amdgpu_device_ip_early_init(), whose
+ * early_init callbacks (nv_common, gmc_v10_0, vangogh_lite_ih, gfx_v10_0)
+ * touch no register; then amdgpu_device_fw_loading(), i.e.
+ * gfx_v10_0_fw_init(): the firmware SMC 0x82000520 and only after it
+ * returns 0 the first GC reads, CP_STAT and RLC_RLCS_BOOTLOAD_STATUS
+ * (gfx_v10_0_wait_for_rlc_autoload_complete()). GRBM_CHIP_REVISION is read
+ * later still, in nv_common_hw_init(). When the SMC fails, the driver holds
+ * the core in reset by writing 0 to RSMU_HARD_RESETB_GC (GC window +
+ * 0x40008, vangogh_lite_reg.h) through the secure monitor (SMC_CMD_REG,
+ * SMC_REG_ID_SFR_W) and calls the SMC again, which must release it; a GPU
+ * hard reset (vangogh_lite_gpu_hard_reset() in vangogh_lite_reg_init.c)
+ * writes 0 and then 1 there the same way. So the core is not reachable
+ * from the normal world between power-on and that SMC: it is in reset, or
+ * its register security (RSMU) is set up by the secure firmware.
+ *
+ * The test therefore never reads the core unless one of the steps below has
+ * made it reachable, each enabled by its own parameter:
+ *  - mgcg: the sysreg write above (driver side, done before the SMC).
+ *  - rsmu_read: read RSMU_HARD_RESETB_GC through the secure monitor
+ *    (exynos_smc_readsfr() of include/soc/samsung/exynos-smc.h); the
+ *    monitor refuses an address it does not allow, with an error.
+ *  - rsmu_release: write 1 to RSMU_HARD_RESETB_GC through the secure
+ *    monitor, the second half of vangogh_lite_gpu_hard_reset(), after
+ *    SMC_SAFE_WAIT_US (1000 us).
+ *  - gc_ready: the caller says the core was made reachable otherwise (the
+ *    firmware SMC of WS-F's test, run before this module).
+ *  - dump: read-only registers outside the core: BG3D_PWRCTL CTL1, CTL2,
+ *    STATUS and LOCK (GPU_RESET bit 0), the sysreg's first words, and the
+ *    clock muxes of CMU_G3DCORE (cmucal-sfr.c).
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/clk.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -39,6 +75,23 @@
 #define G3D_TEST_GC_SEG0		0x1260
 #define G3D_TEST_GRBM_CHIP_REVISION	((G3D_TEST_GC_SEG0 + 0x0dc1) * 4)
 
+#define G3D_TEST_SYSREG_PA		0x16c00000
+#define G3D_TEST_SYSREG_MGCG		0x8	/* vangogh_lite_gc_set_sysregs() */
+#define G3D_TEST_SYSREG_MGCG_VAL	0x6
+#define G3D_TEST_CMU_G3DCORE_PA		0x16c30000
+#define G3D_TEST_CMU_G3DCORE_SIZE	0x3000
+
+/* RSMU_HARD_RESETB_GC_OFFSET of vangogh_lite_reg.h */
+#define G3D_TEST_RSMU_HARD_RESETB_PA	(G3D_TEST_SMN_PA + 0x40008)
+/* include/soc/samsung/exynos-smc.h */
+#define G3D_TEST_SMC_CMD_REG		((unsigned long)-101)
+#define G3D_TEST_SMC_SFR_W(a)		((0x1UL << 30) | ((a) >> 2))
+#define G3D_TEST_SMC_SFR_R(a)		((0x3UL << 30) | ((a) >> 2))
+#define G3D_TEST_SMC_SAFE_WAIT_US	1000
+
+#define G3D_TEST_PWRCTL_CTL1		0x0
+#define G3D_TEST_PWRCTL_CTL2		0x4
+#define G3D_TEST_PWRCTL_LOCK		0xc
 #define G3D_TEST_PWRCTL_STATUS		0x8
 #define G3D_TEST_PWRCTL_ON		BIT(1)
 #define G3D_TEST_PWRCTL_GPU_READY	BIT(31)
@@ -59,6 +112,26 @@ static unsigned int cycles;
 module_param(cycles, uint, 0444);
 MODULE_PARM_DESC(cycles, "Switch the domain off and on this many times (needs exynos_pm_domains.g3d_off_allowed=1)");
 
+static bool mgcg;
+module_param(mgcg, bool, 0444);
+MODULE_PARM_DESC(mgcg, "Write the vendor's MGCG value 0x6 to G3D sysreg + 0x8 after power-on");
+
+static bool rsmu_read;
+module_param(rsmu_read, bool, 0444);
+MODULE_PARM_DESC(rsmu_read, "Read RSMU_HARD_RESETB_GC through the secure monitor");
+
+static bool rsmu_release;
+module_param(rsmu_release, bool, 0444);
+MODULE_PARM_DESC(rsmu_release, "Write 1 to RSMU_HARD_RESETB_GC through the secure monitor, then allow the GC read");
+
+static bool gc_ready;
+module_param(gc_ready, bool, 0444);
+MODULE_PARM_DESC(gc_ready, "The GC was made reachable before (firmware SMC): allow the GC read");
+
+static bool dump;
+module_param(dump, bool, 0444);
+MODULE_PARM_DESC(dump, "Log BG3D_PWRCTL, G3D sysreg and CMU_G3DCORE registers (read only)");
+
 static bool keep_on;
 module_param(keep_on, bool, 0444);
 MODULE_PARM_DESC(keep_on, "Keep the domain on until the module is removed");
@@ -67,8 +140,12 @@ struct g3d_test {
 	struct device *dev;
 	void __iomem *smn;
 	void __iomem *pwrctl;
+	void __iomem *sysreg;
+	void __iomem *cmu;
 	struct clk *clk;
 	bool held;
+	/* The GC may be read: released here, or gc_ready before the first */
+	bool gc_ok;
 };
 
 /* The window of the node that holds @pa, mapped without claiming it */
@@ -88,6 +165,88 @@ static void __iomem *g3d_test_map(struct platform_device *pdev,
 	return NULL;
 }
 
+static void g3d_test_dump(struct g3d_test *t, const char *when)
+{
+	/* CMU_G3DCORE (cmucal-sfr.c): PLL_CON0/1_PLL_G3D, PLL_CON3_PLL_G3D,
+	 * PLL_CON0/1_MUX_CLKCMU_G3D_SWITCH_USER, CLK_CON_MUX_MUX_CLK_G3D_CORE,
+	 * _DDD, _DELAYCHAIN, _DELAYMUX, _STRMUX, _PLL, G3D_HCHGEN_CLKMUX_CORE,
+	 * and the GPU's APB clock gate CLK_BLK_G3DCORE_UID_GPU_IPCLKPORT_PCLK.
+	 */
+	static const u32 cmu_regs[] = {
+		0x100, 0x104, 0x10c, 0x600, 0x604, 0x860, 0x1000, 0x1004,
+		0x1008, 0x100c, 0x1010, 0x1014, 0x2028,
+	};
+	unsigned int i;
+	u32 lock = readl(t->pwrctl + G3D_TEST_PWRCTL_LOCK);
+
+	dev_info(t->dev, "%s: BG3D_PWRCTL CTL1 %#x CTL2 %#x STATUS %#x LOCK %#x (GPU_RESET %u)\n",
+		 when, readl(t->pwrctl + G3D_TEST_PWRCTL_CTL1),
+		 readl(t->pwrctl + G3D_TEST_PWRCTL_CTL2),
+		 readl(t->pwrctl + G3D_TEST_PWRCTL_STATUS), lock,
+		 lock & 1);
+	dev_info(t->dev, "%s: G3D sysreg 0x0 %#x 0x4 %#x 0x8 %#x 0xc %#x\n",
+		 when, readl(t->sysreg), readl(t->sysreg + 0x4),
+		 readl(t->sysreg + 0x8), readl(t->sysreg + 0xc));
+	for (i = 0; i < ARRAY_SIZE(cmu_regs); i++)
+		dev_info(t->dev, "%s: CMU_G3DCORE %#x = %#x\n", when,
+			 cmu_regs[i], readl(t->cmu + cmu_regs[i]));
+}
+
+/* RSMU_HARD_RESETB_GC through the secure monitor, as sgpu does */
+static long g3d_test_rsmu(struct g3d_test *t, bool write, u32 val)
+{
+	struct arm_smccc_res res;
+	unsigned long id = write ?
+		G3D_TEST_SMC_SFR_W(G3D_TEST_RSMU_HARD_RESETB_PA) :
+		G3D_TEST_SMC_SFR_R(G3D_TEST_RSMU_HARD_RESETB_PA);
+
+	dev_info(t->dev, "SMC %#lx (SFR %s %#x%s)\n", id,
+		 write ? "write" : "read", G3D_TEST_RSMU_HARD_RESETB_PA,
+		 write ? (val ? " = 1" : " = 0") : "");
+	arm_smccc_smc(G3D_TEST_SMC_CMD_REG, id, val, 0, 0, 0, 0, 0, &res);
+	dev_info(t->dev, "SMC returned %#lx, value %#lx\n", res.a0, res.a2);
+
+	return res.a0;
+}
+
+/* The vendor's steps between power-on and the first GC access, as asked */
+static void g3d_test_prepare(struct g3d_test *t, const char *when)
+{
+	struct device *dev = t->dev;
+
+	if (dump)
+		g3d_test_dump(t, when);
+
+	if (mgcg) {
+		dev_info(dev, "%s: MGCG: sysreg + 0x8 was %#x, writing %#x\n",
+			 when, readl(t->sysreg + G3D_TEST_SYSREG_MGCG),
+			 G3D_TEST_SYSREG_MGCG_VAL);
+		writel(G3D_TEST_SYSREG_MGCG_VAL, t->sysreg + G3D_TEST_SYSREG_MGCG);
+		dev_info(dev, "%s: MGCG: sysreg + 0x8 now %#x\n", when,
+			 readl(t->sysreg + G3D_TEST_SYSREG_MGCG));
+	}
+
+	if (rsmu_read)
+		g3d_test_rsmu(t, false, 0);
+
+	if (!rsmu_release)
+		return;
+
+	fsleep(G3D_TEST_SMC_SAFE_WAIT_US);
+	if (g3d_test_rsmu(t, true, 1)) {
+		dev_err(dev, "%s: the secure monitor refused the reset release\n",
+			when);
+		return;
+	}
+	fsleep(G3D_TEST_SMC_SAFE_WAIT_US);
+	t->gc_ok = true;
+
+	if (rsmu_read)
+		g3d_test_rsmu(t, false, 0);
+	if (dump)
+		g3d_test_dump(t, "after the reset release");
+}
+
 static void g3d_test_read(struct g3d_test *t, const char *when)
 {
 	u32 pwr, rev;
@@ -99,6 +258,12 @@ static void g3d_test_read(struct g3d_test *t, const char *when)
 
 	if (!read_id)
 		return;
+
+	if (!t->gc_ok) {
+		dev_info(t->dev, "%s: GC not read: the vendor reaches it only after the firmware SMC (set rsmu_release or gc_ready)\n",
+			 when);
+		return;
+	}
 
 	if (!(pwr & G3D_TEST_PWRCTL_ON)) {
 		dev_err(t->dev, "%s: the GPU's power controller is not on; GC not read\n",
@@ -156,10 +321,20 @@ static int g3d_test_probe(struct platform_device *pdev)
 	t->smn = g3d_test_map(pdev, G3D_TEST_SMN_PA,
 			      G3D_TEST_GRBM_CHIP_REVISION + 4);
 	t->pwrctl = g3d_test_map(pdev, G3D_TEST_PWRCTL_PA, 0x10);
-	if (!t->smn || !t->pwrctl)
+	t->sysreg = g3d_test_map(pdev, G3D_TEST_SYSREG_PA, 0x10);
+	if (!t->smn || !t->pwrctl || !t->sysreg)
 		return dev_err_probe(dev, -ENODEV,
-				     "node lacks the windows at %#x and %#x\n",
-				     G3D_TEST_SMN_PA, G3D_TEST_PWRCTL_PA);
+				     "node lacks the windows at %#x, %#x and %#x\n",
+				     G3D_TEST_SMN_PA, G3D_TEST_PWRCTL_PA,
+				     G3D_TEST_SYSREG_PA);
+
+	/* Not a window of the node: the power domain's own CMU syscon */
+	if (dump) {
+		t->cmu = devm_ioremap(dev, G3D_TEST_CMU_G3DCORE_PA,
+				      G3D_TEST_CMU_G3DCORE_SIZE);
+		if (!t->cmu)
+			return -ENOMEM;
+	}
 
 	t->clk = devm_clk_get_optional(dev, NULL);
 	if (IS_ERR(t->clk))
@@ -174,6 +349,8 @@ static int g3d_test_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	t->gc_ok = gc_ready;
+	g3d_test_prepare(t, "probe");
 	g3d_test_read(t, "probe");
 
 	if (t->clk) {
@@ -194,9 +371,12 @@ static int g3d_test_probe(struct platform_device *pdev)
 
 		snprintf(when, sizeof(when), "cycle %u", i + 1);
 		g3d_test_put(t, when);
+		/* A new power-on: the core is unreachable again */
+		t->gc_ok = false;
 		ret = g3d_test_get(t, when);
 		if (ret)
 			return ret;
+		g3d_test_prepare(t, when);
 		g3d_test_read(t, when);
 	}
 
