@@ -42,8 +42,11 @@ properties:
     oneOf:
       - const: samsung,exynos-sysmmu
       - description:
-          The SysMMU v8 of the Exynos2200 audio block. No driver yet; the
-          generic compatible is added once one is known to drive it.
+          The SysMMU v8 of the Exynos2200 audio block. Not an IOMMU
+          provider yet (no master uses "iommus"); a bring-up driver keeps
+          it in bypass or programs a static map for the masters listed in
+          samsung,masters. The generic compatible is added once the
+          generic driver is known to drive it.
         const: samsung,exynos2200-sysmmu
 
   reg:
@@ -77,6 +80,40 @@ properties:
       Documentation/devicetree/bindings/power/pd-samsung.yaml
     maxItems: 1
 
+  samsung,masters:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      maxItems: 1
+    description:
+      The bus masters behind this SysMMU. Their runtime PM depends on it,
+      so it is set up after its power domain is on and before they start.
+      samsung,exynos2200-sysmmu only.
+
+  samsung,qos:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 15
+    description:
+      The QoS value written to MMU_CFG (with its override bit) when
+      translation is enabled. samsung,exynos2200-sysmmu only.
+
+  samsung,default-tlb:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The configuration of TLB 0 (MMU_TLB_CFG(0)) when translation is
+      enabled. samsung,exynos2200-sysmmu only.
+
+  samsung,tlb-property:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: TLB index
+        - description: MMU_TLB_CFG value
+        - description: MMU_TLB_MATCH_CFG value
+        - description: MMU_TLB_MATCH_ID value
+    description:
+      TLB assignments written when translation is enabled.
+      samsung,exynos2200-sysmmu only.
+
 required:
   - compatible
   - reg
@@ -84,6 +121,18 @@ required:
   - clocks
   - clock-names
   - "#iommu-cells"
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: samsung,exynos-sysmmu
+    then:
+      properties:
+        samsung,masters: false
+        samsung,qos: false
+        samsung,default-tlb: false
+        samsung,tlb-property: false
 
 additionalProperties: false
 

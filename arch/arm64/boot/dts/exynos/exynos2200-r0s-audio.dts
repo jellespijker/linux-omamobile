@@ -6,9 +6,11 @@
  * domains, CMU_AUD, ABOX with the DMA engines and serial ports the card
  * uses, the Serial LIF, and the two CS35L41 amplifiers on hsi2c_21
  * (exynos2200-r0s-amps.dtsi). They are in the plain board file, disabled;
- * nothing is described here that is not there. Three nodes stay disabled
- * until the stream that drives them enables them: the audio SysMMU
- * (sysmmu_d_aud), the ABOX GIC (abox_gic) and the sound card (sound, A3).
+ * nothing is described here that is not there. Two nodes stay disabled
+ * until the stream that drives them enables them: the ABOX GIC (abox_gic)
+ * and the sound card (sound, A3). The audio SysMMU is enabled for WS-I's
+ * exynos2200-sysmmu-aud, which is never loaded at boot (no module alias)
+ * and only reads the SysMMU unless loaded with mode=1 or 2.
  */
 
 #include "exynos2200-r0s-gpu.dts"
@@ -48,6 +50,10 @@
 /* CMU_VTS loses its state with pd_vts: register it with runtime PM */
 &cmu_vts {
 	power-domains = <&pd_vts>;
+};
+
+&sysmmu_d_aud {
+	status = "okay";
 };
 
 &abox {

@@ -2094,9 +2094,14 @@
 		 * samsung,sysmmu-v8, reg 0x18d50000/0x9000, SPI 0x4d and the
 		 * secure SPI 0x4e, power-domains = <&pd_aud>). Its bus clocks
 		 * are CMU_AUD's SMMU_AUD CLK_S1 and AD_APB_SMMU_AUD PCLKM gates.
-		 * No driver binds it yet and the ABOX node does not reference
-		 * it: DMA runs untranslated (SPEC S9 phase 1). It stays
-		 * disabled until the stream that drives it enables it.
+		 * Not an IOMMU provider here: the ABOX node does not reference
+		 * it. The bring-up driver exynos2200-sysmmu-aud (WS-I, SPEC S9)
+		 * is a runtime-PM supplier of its masters and dumps, bypasses
+		 * or statically maps it at each AUD power on. qos and the TLB
+		 * settings are the stock node's qos, sysmmu,default_tlb and
+		 * sysmmu,tlb_property (DT:313-315), written by the vendor's
+		 * __sysmmu_enable(). It stays disabled until the stream that
+		 * drives it enables it.
 		 */
 		sysmmu_d_aud: iommu@18d50000 {
 			compatible = "samsung,exynos2200-sysmmu";
@@ -2107,6 +2112,15 @@
 			clock-names = "aclk", "pclk";
 			power-domains = <&pd_aud>;
 			#iommu-cells = <0>;
+			samsung,masters = <&abox>;
+			samsung,qos = <15>;
+			samsung,default-tlb = <0x0>;
+			/* <index cfg match_cfg match_id> */
+			samsung,tlb-property = <1 0x0 0x300 0xf0003>,
+					       <2 0x0 0x300 0xf0004>,
+					       <3 0x0 0x300 0xf0005>,
+					       <4 0x0 0x200 0xf0007>,
+					       <5 0x0 0x200 0xf0008>;
 			status = "disabled";
 		};
 
