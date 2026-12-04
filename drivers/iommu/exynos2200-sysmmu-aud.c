@@ -26,6 +26,11 @@
  *      table that identity-maps 0x80000000..0xffffffff in 1 MiB sections,
  *      so a physical address below 4 GiB in BUF_STR still works unchanged;
  *      the vendor's __sysmmu_disable() at runtime suspend
+ *   3  probe: as 2, but with an all-invalid table, so the master's first
+ *      access must raise a page fault (or a page-table-walk fault) on the
+ *      non-secure fault interrupt: proof that its requests reach the SysMMU
+ * In modes 2 and 3 the state dump before power off also reads out the TLB
+ * and SBB entries as the vendor's dump_sysmmu_tlb_status() does.
  * Every access is logged; trace_delay_ms announces each one and waits.
  *
  * Register sources, all in the vendor tree for s5e9925 (Samsung OSS
@@ -61,7 +66,7 @@
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0: read only (default), 1: bypass, 2: translate (static identity map of 0x80000000-0xffffffff)");
+MODULE_PARM_DESC(mode, "0: read only (default), 1: bypass, 2: translate (static identity map of 0x80000000-0xffffffff), 3: translate with an empty table (fault probe)");
 
 static unsigned int trace_delay_ms;
 module_param(trace_delay_ms, uint, 0644);
@@ -70,6 +75,10 @@ MODULE_PARM_DESC(trace_delay_ms, "Announce each register access and wait this ma
 #define MODE_READ	0
 #define MODE_BYPASS	1
 #define MODE_TRANSLATE	2
+#define MODE_FAULT	3
+#define MODE_TRANSLATES(m)	((m) == MODE_TRANSLATE || (m) == MODE_FAULT)
+/* faults logged before the interrupt is masked (a stalled master re-faults) */
+#define MAX_FAULTS	8
 
 /* samsung-iommu.h */
 #define REG_MMU_CTRL		0x000
@@ -97,6 +106,9 @@ MODULE_PARM_DESC(trace_delay_ms, "Announce each register access and wait this ma
 #define MMU_CAPA1_NO_BLOCK_MODE(reg)	(((reg) >> 15) & 0x1)
 #define MMU_CAPA1_VCR_ENABLED(reg)	(((reg) >> 14) & 0x1)
 #define MMU_CAPA1_NUM_TLB(reg)		(((reg) >> 4) & 0xff)
+#define MMU_CAPA_NUM_SBB_ENTRY(reg)	(((reg) >> 12) & 0xf)
+#define MMU_CAPA1_NUM_PORT(reg)		((reg) & 0xf)
+#define MMU_VERSION(x, y, z)		((z) | ((y) << 4) | ((x) << 11))
 
 /* samsung-iommu.c */
 #define REG_MMU_TLB_CFG(n)		(0x2000 + (n) * 0x20 + 0x4)
@@ -110,6 +122,19 @@ MODULE_PARM_DESC(trace_delay_ms, "Announce each register access and wait this ma
 /* samsung-iommu-fault.c */
 #define REG_MMU_INT_STATUS	0x060
 #define REG_MMU_INT_CLEAR	0x064
+#define REG_MMU_TLB_INFO(n)	(0x2000 + (n) * 0x20)
+#define MMU_TLB_INFO_WAY(reg)	((reg) & 0xff)
+#define MMU_TLB_INFO_SET(reg)	(((reg) >> 16) & 0xff)
+#define MMU_TLB_READ_ENTRY(tid, set, way, line) \
+	((set) | ((way) << 8) | ((line) << 16) | ((tid) << 20))
+#define MMU_V82_TLB_READ_ENTRY(tid, set, way, line) \
+	((set) | ((way) << 10) | ((line) << 18) | ((tid) << 20))
+#define MMU_TLB_ENTRY_VALID(reg)	((reg) >> 28)
+#define MMU_SBB_ENTRY_VALID(reg)	((reg) >> 28)
+#define MMU_NUM_TLB_SUBLINE	4
+static const char * const fault_names[4] = {
+	"PTW ACCESS FAULT", "PAGE FAULT", "RESERVED", "ACCESS FAULT",
+};
 
 /* Page table (samsung-iommu.h): 4096 x 32-bit first-level entries */
 #define SECT_ORDER		20
@@ -128,16 +153,22 @@ struct aud_sysmmu_regs {
 	u32 all_inv;
 	u32 fault_va;
 	u32 fault_trans_info;
+	u32 tlb_read, tlb_vpn, tlb_ppn, tlb_attr;
+	u32 sbb_read, sbb_vpn, sbb_link, sbb_attr;
 };
 
 static const struct aud_sysmmu_regs regs_default = {
 	.flpt_base = 0x000c, .all_inv = 0x0010,
 	.fault_va = 0x0070, .fault_trans_info = 0x0078,
+	.tlb_read = 0x8000, .tlb_vpn = 0x8004, .tlb_ppn = 0x8008, .tlb_attr = 0x800c,
+	.sbb_read = 0x8020, .sbb_vpn = 0x8024, .sbb_link = 0x8028, .sbb_attr = 0x802c,
 };
 
 static const struct aud_sysmmu_regs regs_vm = {
 	.flpt_base = 0x800c, .all_inv = 0x8010,
 	.fault_va = 0x1000, .fault_trans_info = 0x1004,
+	.tlb_read = 0x3000, .tlb_vpn = 0x3004, .tlb_ppn = 0x3008, .tlb_attr = 0x300c,
+	.sbb_read = 0x3020, .sbb_vpn = 0x3024, .sbb_link = 0x3028, .sbb_attr = 0x302c,
 };
 
 /* struct tlb_config in samsung-iommu.h: one "sysmmu,tlb_property" entry */
@@ -162,6 +193,8 @@ struct aud_sysmmu {
 	u32 version;
 	u32 num_tlb;
 	u32 max_vm;
+	u32 capa0;
+	u32 capa1;
 	bool has_vcr;
 	bool no_block_mode;
 
@@ -179,6 +212,8 @@ struct aud_sysmmu {
 
 	spinlock_t lock;	/* powered, against the fault interrupt */
 	bool powered;
+	int irq;
+	unsigned int faults;
 };
 
 static void aud_sysmmu_trace(struct aud_sysmmu *s, const char *what,
@@ -233,6 +268,8 @@ static void aud_sysmmu_hw_info(struct aud_sysmmu *s)
 	capa0 = aud_sysmmu_read(s, REG_MMU_CAPA0_V7, "CAPA0");
 	capa1 = aud_sysmmu_read(s, REG_MMU_CAPA1_V7, "CAPA1");
 
+	s->capa0 = capa0;
+	s->capa1 = capa1;
 	s->version = MMU_RAW_VER(ver);
 	s->num_tlb = MMU_CAPA1_NUM_TLB(capa1);
 	s->max_vm = MMU_CAPA_NUM_PAGE_TABLE(capa0);
@@ -263,10 +300,15 @@ static u32 aud_sysmmu_dump(struct aud_sysmmu *s, const char *when)
 		aud_sysmmu_read(s, REG_MMU_CFG_VM(0), "CFG_VM0");
 	}
 	intr = aud_sysmmu_read(s, REG_MMU_INT_STATUS, "INT_STATUS");
-	if (intr) {
-		aud_sysmmu_read(s, s->regs->fault_va, "FAULT_VA_VM0");
-		aud_sysmmu_read(s, s->regs->fault_trans_info, "FAULT_TRANS_INFO");
-	}
+	/* read even without a fault: their reset or last values are a finding */
+	aud_sysmmu_read(s, s->regs->fault_va, "FAULT_VA_VM0");
+	aud_sysmmu_read(s, s->regs->fault_trans_info, "FAULT_TRANS_INFO");
+	if (intr)
+		dev_info(s->dev, "%s: INT_STATUS %#x: %s on VM %u\n", when, intr,
+			 fault_names[__ffs(intr) % 4], (u32)__ffs(intr) / 4);
+	/* samsung-iommu.h: CTRL_INT_ENABLE BIT(2), CTRL_RESP_SLAVE_ERROR 0x20 */
+	dev_info(s->dev, "%s: CTRL INT_ENABLE %u, RESP_SLAVE_ERROR %u\n", when,
+		 !!(ctrl & BIT(2)), !!(ctrl & BIT(5)));
 
 	dev_info(s->dev, "%s: CTRL ENABLE %lu BLOCK %lu%s%s -> %s\n", when,
 		 ctrl & CTRL_MMU_ENABLE, (ctrl & CTRL_MMU_BLOCK) >> 1,
@@ -276,6 +318,69 @@ static u32 aud_sysmmu_dump(struct aud_sysmmu *s, const char *when)
 		 (ctrl & CTRL_MMU_ENABLE) ? "translating" :
 		 "bypass (inferred: ENABLE and BLOCK clear)");
 	return ctrl;
+}
+
+/*
+ * dump_sysmmu_tlb_status(): each TLB entry and SBB entry is read by writing
+ * its index to TLB_READ / SBB_READ and reading VPN, PPN and ATTR. Only the
+ * valid entries are logged; the index writes are counted, not logged one by
+ * one. A valid entry for VPN 0xd1040 proves that the master's request
+ * reached the SysMMU and was translated.
+ */
+static void aud_sysmmu_dump_tlb(struct aud_sysmmu *s)
+{
+	const struct aud_sysmmu_regs *r = s->regs;
+	unsigned int t, way, set, line, i, valid = 0, writes = 0;
+	unsigned int num_tlb = MMU_CAPA1_NUM_TLB(s->capa1);
+	unsigned int num_sbb = 1U << MMU_CAPA_NUM_SBB_ENTRY(s->capa0);
+	bool v82 = s->version >= MMU_VERSION(8, 2, 0);
+
+	dev_info(s->dev, "TLB dump: %u TLBs, %u ports, %u SBB entries, %s read encoding\n",
+		 num_tlb, MMU_CAPA1_NUM_PORT(s->capa1), num_sbb,
+		 v82 ? "v8.2" : "v8.0");
+
+	for (t = 0; t < num_tlb; t++) {
+		u32 info = aud_sysmmu_read(s, REG_MMU_TLB_INFO(t), "TLB_INFO");
+		unsigned int ways = MMU_TLB_INFO_WAY(info);
+		unsigned int sets = MMU_TLB_INFO_SET(info);
+
+		for (way = 0; way < ways; way++)
+			for (set = 0; set < sets; set++)
+				for (line = 0; line < MMU_NUM_TLB_SUBLINE; line++) {
+					u32 sel = v82 ?
+						MMU_V82_TLB_READ_ENTRY(t, set, way, line) :
+						MMU_TLB_READ_ENTRY(t, set, way, line);
+					u32 attr;
+
+					writel(sel, s->base + r->tlb_read);
+					writes++;
+					attr = readl(s->base + r->tlb_attr);
+					if (!MMU_TLB_ENTRY_VALID(attr))
+						continue;
+					valid++;
+					dev_info(s->dev, "TLB%u [%02u][%02u] line %u: VPN %#010x (+%u), PPN %#010x, ATTR %#010x\n",
+						 t, way, set, line,
+						 readl(s->base + r->tlb_vpn), line,
+						 readl(s->base + r->tlb_ppn), attr);
+				}
+	}
+	dev_info(s->dev, "TLB dump: %u valid entries (%u writes to TLB_READ %#llx)\n",
+		 valid, writes, (unsigned long long)s->phys + r->tlb_read);
+
+	for (i = 0, valid = 0; i < num_sbb; i++) {
+		u32 vpn;
+
+		writel(i, s->base + r->sbb_read);
+		vpn = readl(s->base + r->sbb_vpn);
+		if (!MMU_SBB_ENTRY_VALID(vpn))
+			continue;
+		valid++;
+		dev_info(s->dev, "SBB [%02u]: VPN %#010x, LINK %#010x, ATTR %#010x\n",
+			 i, vpn, readl(s->base + r->sbb_link),
+			 readl(s->base + r->sbb_attr));
+	}
+	dev_info(s->dev, "SBB dump: %u valid entries (%u writes to SBB_READ %#llx)\n",
+		 valid, num_sbb, (unsigned long long)s->phys + r->sbb_read);
 }
 
 /* mode 1 */
@@ -352,8 +457,12 @@ static void aud_sysmmu_enable(struct aud_sysmmu *s)
 	s->enabled = true;
 
 	aud_sysmmu_read(s, REG_MMU_STATUS, "STATUS");
-	dev_info(s->dev, "translate: enabled, table %pad identity-maps %#lx..%#llx\n",
-		 &s->pgtable_dma, WINDOW_START, WINDOW_END - 1);
+	if (mode == MODE_FAULT)
+		dev_info(s->dev, "translate: enabled, table %pad is EMPTY: every access must fault (CTRL INT_ENABLE %u)\n",
+			 &s->pgtable_dma, !!(ctrl & BIT(2)));
+	else
+		dev_info(s->dev, "translate: enabled, table %pad identity-maps %#lx..%#llx\n",
+			 &s->pgtable_dma, WINDOW_START, WINDOW_END - 1);
 }
 
 /* mode 2: __sysmmu_disable() */
@@ -388,7 +497,7 @@ static int aud_sysmmu_runtime_resume(struct device *dev)
 	ctrl = aud_sysmmu_dump(s, "at power on");
 	if (mode == MODE_BYPASS)
 		aud_sysmmu_bypass(s, ctrl);
-	else if (mode == MODE_TRANSLATE)
+	else if (MODE_TRANSLATES(mode))
 		aud_sysmmu_enable(s);
 
 	spin_lock_irqsave(&s->lock, flags);
@@ -407,6 +516,8 @@ static int aud_sysmmu_runtime_suspend(struct device *dev)
 	spin_unlock_irqrestore(&s->lock, flags);
 
 	aud_sysmmu_dump(s, "before power off");
+	if (MODE_TRANSLATES(mode))
+		aud_sysmmu_dump_tlb(s);
 	if (s->enabled)
 		aud_sysmmu_disable(s);
 
@@ -439,18 +550,27 @@ static irqreturn_t aud_sysmmu_irq(int irq, void *data)
 	vm = __ffs(status) / 4;
 	va = readl(s->base + s->regs->fault_va + vm * 0x10);
 	info = readl(s->base + s->regs->fault_trans_info);
-	dev_err_ratelimited(s->dev,
-			    "fault: INT_STATUS %#x (VM %u, type %u), FAULT_VA %#010x, FAULT_TRANS_INFO %#010x (%s, AxID %#x)\n",
-			    status, vm, (u32)__ffs(status) % 4, va, info,
-			    (info & BIT(20)) ? "write" : "read", info & 0xffff);
+	dev_err(s->dev,
+		"fault: INT_STATUS %#x (VM %u, %s), FAULT_VA %#010x, FAULT_TRANS_INFO %#010x (%s, AxID %#x, AxLEN %#x)\n",
+		status, vm, fault_names[__ffs(status) % 4], va, info,
+		(info & BIT(20)) ? "write" : "read", info & 0xffff,
+		(info >> 16) & 0xf);
 	writel(status, s->base + REG_MMU_INT_CLEAR);
 	ret = IRQ_HANDLED;
+	if (++s->faults == MAX_FAULTS) {
+		dev_err(s->dev, "fault: %u faults, masking the interrupt until the module is reloaded\n",
+			s->faults);
+		disable_irq_nosync(s->irq);
+	}
 out:
 	spin_unlock(&s->lock);
 	return ret;
 }
 
-/* make_sysmmu_pte(paddr, SECT_FLAG, 0): prot 0 as the vendor's abox_iommu_map() */
+/*
+ * make_sysmmu_pte(paddr, SECT_FLAG, 0): prot 0 as the vendor's
+ * abox_iommu_map(). Mode 3 leaves every entry 0 (lv1ent_unmapped()).
+ */
 static int aud_sysmmu_build_table(struct aud_sysmmu *s)
 {
 	unsigned long pa;
@@ -467,11 +587,18 @@ static int aud_sysmmu_build_table(struct aud_sysmmu *s)
 	}
 
 	memset(s->pgtable, 0, LV1TABLE_SIZE);
-	for (pa = WINDOW_START; pa < WINDOW_END; pa += BIT(SECT_ORDER))
-		s->pgtable[pa >> SECT_ORDER] = (u32)(pa >> PG_ENT_SHIFT) | SECT_FLAG;
+	if (mode == MODE_TRANSLATE)
+		for (pa = WINDOW_START; pa < WINDOW_END; pa += BIT(SECT_ORDER))
+			s->pgtable[pa >> SECT_ORDER] =
+				(u32)(pa >> PG_ENT_SHIFT) | SECT_FLAG;
 	/* the table is in memory before FLPT_BASE is written (vendor: pgtable_flush()) */
 	wmb();
 
+	if (mode == MODE_FAULT) {
+		dev_info(s->dev, "page table %pad: all %u entries 0 (unmapped)\n",
+			 &s->pgtable_dma, NUM_LV1ENTRIES);
+		return 0;
+	}
 	dev_info(s->dev, "page table %pad: entries %#lx..%#llx = (pa >> 4) | 2, e.g. [%#lx] = %#010x\n",
 		 &s->pgtable_dma, WINDOW_START >> SECT_ORDER,
 		 (WINDOW_END >> SECT_ORDER) - 1, WINDOW_START >> SECT_ORDER,
@@ -565,8 +692,8 @@ static int aud_sysmmu_probe(struct platform_device *pdev)
 	struct resource *res;
 	int irq, err;
 
-	if (mode < MODE_READ || mode > MODE_TRANSLATE)
-		return dev_err_probe(dev, -EINVAL, "mode %d: 0, 1 or 2\n", mode);
+	if (mode < MODE_READ || mode > MODE_FAULT)
+		return dev_err_probe(dev, -EINVAL, "mode %d: 0, 1, 2 or 3\n", mode);
 
 	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
 	if (!s)
@@ -590,7 +717,7 @@ static int aud_sysmmu_probe(struct platform_device *pdev)
 	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (err)
 		return dev_err_probe(dev, err, "32-bit DMA\n");
-	if (mode == MODE_TRANSLATE) {
+	if (MODE_TRANSLATES(mode)) {
 		err = aud_sysmmu_build_table(s);
 		if (err)
 			return err;
@@ -601,6 +728,7 @@ static int aud_sysmmu_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	s->irq = irq;
 	err = devm_request_irq(dev, irq, aud_sysmmu_irq, 0, dev_name(dev), s);
 	if (err)
 		return dev_err_probe(dev, err, "fault interrupt\n");
@@ -618,7 +746,8 @@ static int aud_sysmmu_probe(struct platform_device *pdev)
 	dev_info(dev, "audio SysMMU at %pa, mode %d (%s), %d clocks, qos %d, %d TLB properties: no access until the AUD domain is used\n",
 		 &s->phys, mode,
 		 mode == MODE_BYPASS ? "bypass" :
-		 mode == MODE_TRANSLATE ? "translate" : "read only",
+		 mode == MODE_TRANSLATE ? "translate" :
+		 mode == MODE_FAULT ? "fault probe" : "read only",
 		 s->num_clks, s->qos, s->num_tlb_props);
 	return 0;
 }
