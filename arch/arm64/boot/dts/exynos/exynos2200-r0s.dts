@@ -2001,8 +2001,9 @@
 
 /*
  * The microphones' bias, stock l26_reg: S2MPS25 LDO26 (DTBO7:2947), the stock
- * card's MICBIAS1-3. Stock allows 1.6-1.9 V. The driver does not set a
- * voltage, so a rail found at another voltage does not register. (LDO3, the
+ * card's MICBIAS1-3, with stock's 1.6-1.9 V range (regulator-min/max-microvolt
+ * 0x186a00/0x1cfde0). The driver only switches the rail and reads its
+ * voltage, so it registers at whatever the bootloader left. (LDO3, the
  * amplifiers' VA, and their VP are in exynos2200-r0s-amps.dtsi.)
  */
 &acpm_ipc {
@@ -2011,8 +2012,8 @@
 			/* Stock l26_reg */
 			ldo26m_reg: ldo26 {
 				regulator-name = "vdd_ldo26";
-				regulator-min-microvolt = <1800000>;
-				regulator-max-microvolt = <1800000>;
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <1900000>;
 				status = "disabled";
 			};
 		};
@@ -2261,7 +2262,10 @@
 
 /*
  * The VTS block's clock controller, written by the VTS power domain around
- * a switch (vts_off, vts_cmu_init), hence the syscon.
+ * a switch (vts_off, vts_cmu_init), hence the syscon. The audio variant
+ * also puts it in pd_vts (stock pd_vts cmu_id = <0x15300000>, DT:12282);
+ * here it keeps no power domain, so it still probes while pd_vts is
+ * disabled.
  */
 &cmu_vts {
 	compatible = "samsung,exynos2200-cmu-vts", "syscon";

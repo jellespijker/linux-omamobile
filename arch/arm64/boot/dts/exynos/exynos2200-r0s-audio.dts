@@ -45,6 +45,11 @@
 	status = "okay";
 };
 
+/* CMU_VTS loses its state with pd_vts: register it with runtime PM */
+&cmu_vts {
+	power-domains = <&pd_vts>;
+};
+
 &abox {
 	status = "okay";
 };
