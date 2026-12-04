@@ -96,6 +96,17 @@ module_param(cold_cycle_probe, bool, 0644);
 MODULE_PARM_DESC(cold_cycle_probe,
 		 "Send one version query while the controller is off and report whether it answers, about 2 s (bring-up)");
 
+/*
+ * Bring-up: run the cold cycle before every retry of a failed setup too,
+ * not only before the first power-on. The driver's own retry holds BT_EN
+ * low for 150 ms (the sequencer's minimum) and, with Wi-Fi up, leaves the
+ * supplies on.
+ */
+static bool cold_cycle_retries;
+module_param(cold_cycle_retries, bool, 0644);
+MODULE_PARM_DESC(cold_cycle_retries,
+		 "Also run the cold cycle before each setup retry (bring-up)");
+
 /* Controller dump header */
 #define QCA_SSR_DUMP_HANDLE		0x0108
 #define QCA_DUMP_PACKET_SIZE		255
@@ -2055,15 +2066,18 @@ static int qca_setup(struct hci_uart *hu)
 	qca->memdump_state = QCA_MEMDUMP_IDLE;
 
 retry:
-	if (cold_cycle_ms && !retries && qcadev && qcadev->bt_power &&
-	    qcadev->bt_power->pwrseq)
+	if (cold_cycle_ms && (!retries || cold_cycle_retries) && qcadev &&
+	    qcadev->bt_power && qcadev->bt_power->pwrseq) {
+		if (retries)
+			bt_dev_info(hdev, "r0s cold cycle before retry %u", retries);
 		qca_cold_cycle(hu, qcadev);
+	}
 
 	ret = qca_power_on(hdev);
 	if (ret)
 		goto out;
 
-	if (cold_cycle_ms && !retries && hu->serdev)
+	if (cold_cycle_ms && (!retries || cold_cycle_retries) && hu->serdev)
 		bt_dev_info(hdev, "r0s cold cycle: CTS %d after power-on",
 			    serdev_device_get_cts(hu->serdev));
 
