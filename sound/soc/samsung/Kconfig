@@ -148,4 +148,24 @@ config SND_SOC_SAMSUNG_MIDAS_WM1811
 	help
 	  Say Y if you want to add support for SoC audio on the Midas boards.
 
+config SND_SOC_SAMSUNG_ABOX_LITE
+	tristate "Exynos2200 ABOX driven by the AP (no DSP firmware)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF && HAS_DMA
+	select REGMAP_MMIO
+	select MFD_SYSCON
+	help
+	  The audio block of the Exynos2200 (ABOX 4.0.1) programmed by the
+	  application processor without Samsung's ABOX DSP firmware: the
+	  RDMA/WDMA engines as PCMs, the UAIF serial ports as CPU DAIs and
+	  fixed routes between them. Used by the Galaxy S22 (r0s).
+
+config SND_SOC_SAMSUNG_ABOX_LITE_TONE
+	tristate "Exynos2200 ABOX test tone (bring-up)"
+	depends on SND_SOC_SAMSUNG_ABOX_LITE
+	help
+	  A bring-up test that plays a short -20 dBFS tone through RDMA0 and
+	  UAIF1 without ALSA, in stages, when loaded with stop_after >= 1.
+	  Not needed for normal use.
+
 endif #SND_SOC_SAMSUNG
