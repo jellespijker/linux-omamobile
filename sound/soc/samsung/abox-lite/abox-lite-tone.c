@@ -49,6 +49,8 @@
 #include <linux/mm.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/sizes.h>
+#include <linux/soc/samsung/exynos2200-sysmmu-aud.h>
 #include <sound/soc.h>
 
 #include "abox-lite-priv.h"
@@ -148,6 +150,10 @@ static bool fix_buf_window;
 module_param(fix_buf_window, bool, 0444);
 MODULE_PARM_DESC(fix_buf_window, "Place the buffer in 0x80000000-0x9fffffff, the stock IOVA window of the ABOX DMAs");
 
+static bool iova_window;
+module_param(iova_window, bool, 0444);
+MODULE_PARM_DESC(iova_window, "Give RDMA0 the stock IOVA 0x91000000 for a 1 MiB aligned buffer, mapped by exynos2200-sysmmu-aud mode=4 (WS-I)");
+
 static bool fix_cmu_qch;
 module_param(fix_cmu_qch, bool, 0444);
 MODULE_PARM_DESC(fix_cmu_qch, "Force CLOCK_REQ on the CMU_AUD Q-channels of the DMA master path during the run (restored after)");
@@ -199,6 +205,8 @@ struct tone {
 	bool qch_acp;
 	bool acp_inactive;
 	struct page *win_page;		/* fix_buf_window */
+	dma_addr_t hw_addr;		/* what BUF_STR gets: t->addr or the IOVA */
+	int (*map_window)(phys_addr_t phys, size_t size, u32 *iova);	/* iova_window */
 	unsigned int win_order;
 	void __iomem *cmu;		/* diag_cmu, fix_cmu_qch */
 	u32 cmu_saved[14];
@@ -645,7 +653,12 @@ static void tone_undo(struct tone *t)
 	if (t->uaif_setup)
 		abox_lite_uaif_teardown(t->uaif);
 	t->uaif_setup = false;
-	if (t->win_page) {
+	if (t->map_window) {
+		t->map_window(0, 0, NULL);
+		symbol_put(exynos2200_sysmmu_aud_map_window);
+		t->map_window = NULL;
+		dma_free_coherent(t->dev, SZ_1M, t->buf, t->addr);
+	} else if (t->win_page) {
 		dma_unmap_page(t->dev, t->addr, t->bytes, DMA_TO_DEVICE);
 		__free_pages(t->win_page, t->win_order);
 		t->win_page = NULL;
@@ -711,6 +724,48 @@ static int tone_alloc_window(struct tone *t)
 	return 0;
 }
 
+/*
+ * iova_window (WS-I): a 1 MiB aligned buffer mapped by the audio SysMMU
+ * (exynos2200-sysmmu-aud mode=4) at IOVA 0x91000000, the stock RDMA0
+ * buffer address (abox.h IOVA_RDMA_BUFFER(0)); BUF_STR gets the IOVA.
+ */
+static int tone_alloc_iova(struct tone *t)
+{
+	int (*map)(phys_addr_t phys, size_t size, u32 *iova);
+	u32 iova;
+	int err;
+
+	t->buf = dma_alloc_coherent(t->dev, SZ_1M, &t->addr, GFP_KERNEL);
+	if (!t->buf)
+		return -ENOMEM;
+	if (!IS_ALIGNED(t->addr, SZ_1M)) {
+		dev_err(t->dev, "stage 1: iova_window: buffer %pad not 1 MiB aligned\n",
+			&t->addr);
+		dma_free_coherent(t->dev, SZ_1M, t->buf, t->addr);
+		t->buf = NULL;
+		return -EINVAL;
+	}
+	map = symbol_get(exynos2200_sysmmu_aud_map_window);
+	if (!map) {
+		dev_err(t->dev, "stage 1: iova_window: load exynos2200-sysmmu-aud mode=4 first\n");
+		dma_free_coherent(t->dev, SZ_1M, t->buf, t->addr);
+		t->buf = NULL;
+		return -ENODEV;
+	}
+	err = map(t->addr, SZ_1M, &iova);
+	if (err) {
+		symbol_put(exynos2200_sysmmu_aud_map_window);
+		dma_free_coherent(t->dev, SZ_1M, t->buf, t->addr);
+		t->buf = NULL;
+		return err;
+	}
+	t->map_window = map;
+	t->hw_addr = iova;
+	dev_info(t->dev, "stage 1: iova_window: buffer physical %pad, IOVA %pad (BUF_STR %#x, STATUS_ADD then %#x)\n",
+		 &t->addr, &t->hw_addr, iova, (u32)(BIT(31) | (iova >> 4)));
+	return 0;
+}
+
 static int tone_run(struct tone *t)
 {
 	struct abox_lite_uaif_cfg cfg = {
@@ -753,7 +808,11 @@ static int tone_run(struct tone *t)
 
 	t->period_bytes = TONE_PERIOD_FRAMES * channels * width / 8;
 	t->bytes = t->period_bytes * TONE_PERIODS;
-	if (fix_buf_window) {
+	if (iova_window) {
+		err = tone_alloc_iova(t);
+		if (err)
+			return err;
+	} else if (fix_buf_window) {
 		err = tone_alloc_window(t);
 		if (err)
 			return err;
@@ -762,6 +821,8 @@ static int tone_run(struct tone *t)
 		if (!t->buf)
 			return -ENOMEM;
 	}
+	if (!t->map_window)
+		t->hw_addr = t->addr;
 	if (upper_32_bits(t->addr + t->bytes - 1)) {
 		dev_err(t->dev, "stage 1: buffer %pad above 4 GiB\n", &t->addr);
 		return -EINVAL;
@@ -800,7 +861,7 @@ static int tone_run(struct tone *t)
 		return 0;
 
 	/* Stage 4 */
-	err = abox_lite_dma_setup(t->rdma, t->addr, t->bytes, t->period_bytes,
+	err = abox_lite_dma_setup(t->rdma, t->hw_addr, t->bytes, t->period_bytes,
 				  &fmt, TONE_SLOT_WIDTH);
 	if (err) {
 		dev_err(t->dev, "stage 4: %d\n", err);
@@ -860,8 +921,9 @@ static int __init tone_init(void)
 	dev_info(t->dev, "stage 0: diag=%d fix_buf_update=%d fix_sidetone_width=%d fix_spus_flush=%d fix_axcache=%d fix_burst1=%d fix_qch_bus=%d fix_sifs_cnt=%u\n",
 		 diag, fix_buf_update, fix_sidetone_width, fix_spus_flush,
 		 fix_axcache, fix_burst1, fix_qch_bus, fix_sifs_cnt);
-	dev_info(t->dev, "stage 0: diag_cmu=%d fix_qch_acp=%d fix_acp_inactive=%d fix_buf_window=%d fix_cmu_qch=%d\n",
-		 diag_cmu, fix_qch_acp, fix_acp_inactive, fix_buf_window, fix_cmu_qch);
+	dev_info(t->dev, "stage 0: diag_cmu=%d fix_qch_acp=%d fix_acp_inactive=%d fix_buf_window=%d fix_cmu_qch=%d iova_window=%d\n",
+		 diag_cmu, fix_qch_acp, fix_acp_inactive, fix_buf_window, fix_cmu_qch,
+		 iova_window);
 	if (!stop_after)
 		return 0;
 
