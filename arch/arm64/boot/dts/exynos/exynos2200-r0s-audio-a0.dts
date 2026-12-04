@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy S22 (r0s): audio bring-up gate A0, boot 1. The -audio board with
+ * cmu_aud disabled, so nothing switches pd_aud on at boot; the
+ * exynos2200-audtest module powers it stage by stage.
+ */
+
+#include "exynos2200-r0s-audio.dts"
+
+&cmu_aud {
+	status = "disabled";
+};
