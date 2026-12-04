@@ -1648,3 +1648,27 @@
 		status = "disabled";
 	};
 };
+
+/*
+ * ---------------------------------------------------------------------------
+ * Panel brightness, display off/on and 60 Hz (s6e3fac-r0s-bl).
+ *
+ * The display is the bootloader's: DECON0 in command mode with DSC, its
+ * frames triggered by the panel's TE, shown through simple-framebuffer.
+ * This node hands DSIM0's command path to one driver, which sends the
+ * S6E3FAC's DCS commands while DECON0's hardware trigger is paused. Ranges
+ * from the stock device tree: drmdecon0 "main" 0x19F00000 (0xffff) and
+ * drmdsim_0 "dsi" 0x19EB0000 (0x300). Both are claimed while it is bound,
+ * so a /proc/iomem-aware tool (r0s-panel-rate.py) refuses to touch them.
+ * Nothing powers or clocks DPUB: it stays as the bootloader left it.
+ * ---------------------------------------------------------------------------
+ */
+/ {
+	soc@0 {
+		panel_bl: backlight@19f00000 {
+			compatible = "samsung,r0s-s6e3fac-backlight";
+			reg = <0x19f00000 0x10000>, <0x19eb0000 0x300>;
+			reg-names = "decon", "dsim";
+		};
+	};
+};
