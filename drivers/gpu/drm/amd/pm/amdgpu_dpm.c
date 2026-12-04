@@ -43,7 +43,7 @@ int amdgpu_dpm_get_sclk(struct amdgpu_device *adev, bool low)
 	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
 	int ret = 0;
 
-	if (!pp_funcs->get_sclk)
+	if (!pp_funcs || !pp_funcs->get_sclk)
 		return 0;
 
 	mutex_lock(&adev->pm.mutex);
@@ -59,7 +59,7 @@ int amdgpu_dpm_get_mclk(struct amdgpu_device *adev, bool low)
 	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
 	int ret = 0;
 
-	if (!pp_funcs->get_mclk)
+	if (!pp_funcs || !pp_funcs->get_mclk)
 		return 0;
 
 	mutex_lock(&adev->pm.mutex);
@@ -1001,7 +1001,7 @@ struct amd_vce_state *amdgpu_dpm_get_vce_clock_state(struct amdgpu_device *adev,
 	const struct amd_pm_funcs *pp_funcs = adev->powerplay.pp_funcs;
 	struct amd_vce_state *vstate = NULL;
 
-	if (!pp_funcs->get_vce_clock_state)
+	if (!pp_funcs || !pp_funcs->get_vce_clock_state)
 		return NULL;
 
 	mutex_lock(&adev->pm.mutex);
@@ -1675,6 +1675,10 @@ int amdgpu_dpm_get_smu_prv_buf_details(struct amdgpu_device *adev,
 
 int amdgpu_dpm_is_overdrive_supported(struct amdgpu_device *adev)
 {
+	/* no DPM backend at all (e.g. Samsung Xclipse 920): no overdrive */
+	if (!adev->powerplay.pp_handle)
+		return false;
+
 	if (is_support_sw_smu(adev)) {
 		struct smu_context *smu = adev->powerplay.pp_handle;
 
@@ -1697,6 +1701,10 @@ int amdgpu_dpm_is_overdrive_supported(struct amdgpu_device *adev)
 
 int amdgpu_dpm_is_overdrive_enabled(struct amdgpu_device *adev)
 {
+	/* no DPM backend at all (e.g. Samsung Xclipse 920): no overdrive */
+	if (!adev->powerplay.pp_handle)
+		return false;
+
 	if (is_support_sw_smu(adev)) {
 		struct smu_context *smu = adev->powerplay.pp_handle;
 
