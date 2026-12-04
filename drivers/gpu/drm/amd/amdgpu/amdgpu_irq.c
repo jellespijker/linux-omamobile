@@ -49,6 +49,7 @@
 #include <drm/amdgpu_drm.h>
 #include <drm/drm_drv.h>
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_ih.h"
 #include "atom.h"
 #include "amdgpu_connectors.h"
@@ -282,6 +283,10 @@ void amdgpu_restore_msix(struct amdgpu_device *adev)
 {
 	u16 ctrl;
 
+	/* MSI-X is PCI's; a platform IRQ has nothing to restore */
+	if (!amdgpu_bus_is_pci(adev))
+		return;
+
 	pci_read_config_word(adev->pdev, adev->pdev->msix_cap + PCI_MSIX_FLAGS, &ctrl);
 	if (!(ctrl & PCI_MSIX_FLAGS_ENABLE))
 		return;
@@ -304,10 +309,41 @@ void amdgpu_restore_msix(struct amdgpu_device *adev)
  * Returns:
  * 0 on success or error code on failure
  */
+/* A platform device has one wired interrupt line, taken from the device tree. */
+static int amdgpu_irq_init_platform(struct amdgpu_device *adev)
+{
+	int r;
+
+	adev->irq.msi_enabled = false;
+
+	INIT_WORK(&adev->irq.ih1_work, amdgpu_irq_handle_ih1);
+	INIT_WORK(&adev->irq.ih2_work, amdgpu_irq_handle_ih2);
+	INIT_WORK(&adev->irq.ih_soft_work, amdgpu_irq_handle_ih_soft);
+
+	r = amdgpu_bus_irq(adev);
+	if (r < 0)
+		return r;
+
+	adev->irq.irq = r;
+	r = request_irq(adev->irq.irq, amdgpu_irq_handler, 0,
+			adev_to_drm(adev)->driver->name, adev_to_drm(adev));
+	if (r)
+		return r;
+
+	adev->irq.installed = true;
+	adev_to_drm(adev)->max_vblank_count = 0x00ffffff;
+
+	dev_dbg(adev->dev, "irq %u initialized.\n", adev->irq.irq);
+	return 0;
+}
+
 int amdgpu_irq_init(struct amdgpu_device *adev)
 {
 	unsigned int irq, flags;
 	int r;
+
+	if (!amdgpu_bus_is_pci(adev))
+		return amdgpu_irq_init_platform(adev);
 
 	/* Enable MSI if not disabled by module parameter */
 	adev->irq.msi_enabled = false;

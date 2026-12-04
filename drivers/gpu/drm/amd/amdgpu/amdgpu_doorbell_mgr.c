@@ -23,6 +23,7 @@
  */
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 
 /**
  * amdgpu_mm_rdoorbell - read a doorbell dword
@@ -192,6 +193,7 @@ int amdgpu_doorbell_create_kernel_doorbells(struct amdgpu_device *adev)
  */
 int amdgpu_doorbell_init(struct amdgpu_device *adev)
 {
+	int r;
 
 	/* No doorbell on SI hardware generation */
 	if (adev->asic_type < CHIP_BONAIRE) {
@@ -201,14 +203,17 @@ int amdgpu_doorbell_init(struct amdgpu_device *adev)
 		return 0;
 	}
 
-	if (pci_resource_flags(adev->pdev, 2) & IORESOURCE_UNSET)
+	if (amdgpu_bus_is_pci(adev) &&
+	    (pci_resource_flags(adev->pdev, 2) & IORESOURCE_UNSET))
 		return -EINVAL;
 
 	amdgpu_asic_init_doorbell_index(adev);
 
 	/* doorbell bar mapping */
-	adev->doorbell.base = pci_resource_start(adev->pdev, 2);
-	adev->doorbell.size = pci_resource_len(adev->pdev, 2);
+	r = amdgpu_bus_get_window(adev, AMDGPU_BUS_WIN_DOORBELL,
+				  &adev->doorbell.base, &adev->doorbell.size);
+	if (r)
+		return r;
 
 	adev->doorbell.num_kernel_doorbells =
 		min_t(u32, adev->doorbell.size / sizeof(u32),

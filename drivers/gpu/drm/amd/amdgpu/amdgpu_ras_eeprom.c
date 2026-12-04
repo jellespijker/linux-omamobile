@@ -23,6 +23,7 @@
 
 #include "amdgpu_ras_eeprom.h"
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_ras.h"
 #include <linux/bits.h>
 #include "atom.h"
@@ -1476,7 +1477,7 @@ int amdgpu_ras_eeprom_init(struct amdgpu_ras_eeprom_control *control)
 	unsigned char buf[RAS_TABLE_HEADER_SIZE] = { 0 };
 	struct amdgpu_ras_eeprom_table_header *hdr = &control->tbl_hdr;
 	struct amdgpu_ras *ras = amdgpu_ras_get_context(adev);
-	int dev_var = adev->pdev->device & 0xF;
+	int dev_var = amdgpu_bus_device_id(adev) & 0xF;
 	uint32_t vram_type = adev->gmc.vram_type;
 	int res;
 

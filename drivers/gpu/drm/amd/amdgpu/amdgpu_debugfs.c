@@ -30,6 +30,7 @@
 #include <linux/pm_runtime.h>
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_pm.h"
 #include "amdgpu_dm_debugfs.h"
 #include "amdgpu_ras.h"
@@ -1026,10 +1027,10 @@ static ssize_t amdgpu_debugfs_gca_config_read(struct file *f, char __user *buf,
 	config[no_regs++] = adev->external_rev_id;
 
 	/* rev==3 */
-	config[no_regs++] = adev->pdev->device;
-	config[no_regs++] = adev->pdev->revision;
-	config[no_regs++] = adev->pdev->subsystem_device;
-	config[no_regs++] = adev->pdev->subsystem_vendor;
+	config[no_regs++] = amdgpu_bus_device_id(adev);
+	config[no_regs++] = amdgpu_bus_revision(adev);
+	config[no_regs++] = amdgpu_bus_subsystem_device_id(adev);
+	config[no_regs++] = amdgpu_bus_subsystem_vendor_id(adev);
 
 	/* rev==4 APU flag */
 	config[no_regs++] = adev->flags & AMD_IS_APU ? 1 : 0;

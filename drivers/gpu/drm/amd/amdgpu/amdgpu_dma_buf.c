@@ -32,6 +32,7 @@
  */
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_display.h"
 #include "amdgpu_gem.h"
 #include "amdgpu_dma_buf.h"
@@ -97,8 +98,10 @@ static int amdgpu_dma_buf_attach(struct dma_buf *dmabuf,
 	    bo->flags & AMDGPU_GEM_CREATE_GFX12_DCC)
 		attach->peer2peer = false;
 
+	/* PCI P2P needs a PCI exporter; a platform GPU shares through memory */
 	if (!amdgpu_dmabuf_is_xgmi_accessible(attach_adev, bo) &&
-	    pci_p2pdma_distance(adev->pdev, attach->dev, false) < 0)
+	    (!amdgpu_bus_is_pci(adev) ||
+	     pci_p2pdma_distance(adev->pdev, attach->dev, false) < 0))
 		attach->peer2peer = false;
 
 	/*
