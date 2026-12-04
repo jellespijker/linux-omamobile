@@ -21,6 +21,7 @@
 struct clk;
 struct pinctrl;
 struct pinctrl_state;
+struct platform_device;
 struct snd_pcm_substream;
 
 struct abox_lite_dma;
@@ -38,6 +39,10 @@ struct abox_lite {
 	struct clk *clk_audif;
 	struct clk *clk_bus;
 	struct clk *clk_cnt;
+	/* DSP SRAM, optional reg "sram"; only abox-lite-fw.c touches it */
+	void __iomem *sram;
+	phys_addr_t sram_phys;
+	resource_size_t sram_size;
 
 	/* Serialises the route registers and the child tables */
 	struct mutex lock;
@@ -147,6 +152,10 @@ struct abox_lite_dma *abox_lite_get_dma(struct abox_lite *abox, bool capture,
 					unsigned int id);
 struct abox_lite_uaif *abox_lite_get_uaif(struct abox_lite *abox,
 					  unsigned int id);
+
+/* Signed firmware hand-off to the hypervisor (abox-lite-fw.c) */
+int abox_lite_fw_probe(struct abox_lite *abox, struct platform_device *pdev);
+void abox_lite_fw_enable(struct abox_lite *abox);
 
 /* DMA engine */
 int abox_lite_dma_claim(struct abox_lite_dma *dma);

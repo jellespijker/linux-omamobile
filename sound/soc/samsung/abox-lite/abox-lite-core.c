@@ -14,7 +14,9 @@
  * (abox_soc_4.c apply_patch(), abox_restore_register()), the idle routes of
  * the stock mixer paths, and the DRAM (system power) request
  * (abox_request_dram_on()). The DSP cores are never powered: no PMU
- * 0x36c0/0x3700/0x3880 write, no firmware, no IPC, no ABOX GIC.
+ * 0x36c0/0x3700/0x3880 write, no firmware run, no IPC, no ABOX GIC (the
+ * optional fw_verify hand-off only places the signed image in SRAM for the
+ * hypervisor's check).
  *
  * Bring-up aids, as module parameters (writable at run time):
  *  trace_delay_ms   announce each SFR, SYSREG, PMU and clock access ("about
@@ -27,6 +29,9 @@
  *                   6 system power); 0 runs it all. A stopped sequence leaves
  *                   the block unusable for streams until the next resume.
  *  syspower         make the DRAM request (default on, as the vendor).
+ *  fw_verify,       (abox-lite-fw.c) hand the stock signed calliope_sram.bin
+ *  fw_stop_after    to the hypervisor between steps 5 and 6, once per boot,
+ *                   for the AUD S2MPU; the DSP cores still stay off.
  *
  * Every register write cites its vendor source; the register definitions
  * are in abox-lite-regs.h.
@@ -631,6 +636,14 @@ static int abox_lite_runtime_resume(struct device *dev)
 	if (stop == 5)
 		return 0;
 
+	/*
+	 * 5b. Optional signed-firmware hand-off to the hypervisor
+	 * (abox-lite-fw.c, fw_verify=1), in the vendor's place: abox.c
+	 * abox_enable() downloads the firmware after abox_restore_register()
+	 * and before abox_request_dram_on(). Never powers the DSP cores.
+	 */
+	abox_lite_fw_enable(abox);
+
 	/* 6. System (DRAM) power request, abox.c:3419 */
 	if (READ_ONCE(syspower)) {
 		err = abox_lite_syspower(abox, true);
@@ -1067,6 +1080,11 @@ static int abox_lite_probe(struct platform_device *pdev)
 	abox->sysreg = devm_ioremap(dev, res->start, resource_size(res));
 	if (!abox->sysreg)
 		return -ENOMEM;
+
+	/* DSP SRAM for the optional firmware hand-off; mapped, not accessed */
+	err = abox_lite_fw_probe(abox, pdev);
+	if (err)
+		return dev_err_probe(dev, err, "sram\n");
 
 	abox->pmu = syscon_regmap_lookup_by_phandle(dev->of_node,
 						    "samsung,pmu-syscon");
