@@ -19,6 +19,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -150,6 +151,7 @@ static int abox_lite_uaif_clocks_on(struct abox_lite_uaif *uaif,
 {
 	struct abox_lite *abox = uaif->abox;
 	unsigned long mux_rate, bclk_rate, got;
+	struct clk *parent;
 	int err;
 
 	if (master) {
@@ -176,8 +178,11 @@ static int abox_lite_uaif_clocks_on(struct abox_lite_uaif *uaif,
 	}
 
 	got = clk_get_rate(uaif->clk_bclk);
-	dev_info(uaif->dev, "UAIF%u: mux %lu Hz, bclk %lu Hz (asked %lu)\n",
-		 uaif->id, clk_get_rate(uaif->clk_mux), got, bclk_rate);
+	parent = clk_get_parent(uaif->clk_mux);
+	/* A consumer must sample through IOCLK_AUDIOCDCLKn (HW.md 5.3, mux index 4) */
+	dev_info(uaif->dev, "UAIF%u: mux %lu Hz from %s, bclk %lu Hz (asked %lu)\n",
+		 uaif->id, clk_get_rate(uaif->clk_mux),
+		 parent ? __clk_get_name(parent) : "?", got, bclk_rate);
 	if (master && (got > bclk_rate + bclk_rate / 1000 ||
 		       got < bclk_rate - bclk_rate / 1000))
 		dev_warn(uaif->dev, "UAIF%u: bit clock off by more than 0.1%%: the pitch will be wrong\n",
