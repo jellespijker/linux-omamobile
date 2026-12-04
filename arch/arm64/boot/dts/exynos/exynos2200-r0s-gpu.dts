@@ -7,7 +7,7 @@
  * is described here that is not there.
  */
 
-#include "exynos2200-r0s-radio.dts"
+#include "exynos2200-r0s-radio-cpuidle.dts"
 
 &pd_g3dcore {
 	status = "okay";
