@@ -105,6 +105,23 @@ config EXYNOS2200_G3D_TEST
 	  To compile this driver as a module, choose M here: the module
 	  will be called exynos2200-g3d-test.
 
+config EXYNOS2200_AUDTEST
+	tristate "Exynos 2200 audio power and clock test (bring-up)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on PM && OF && COMMON_CLK && MFD_SYSCON
+	default m if ARCH_EXYNOS
+	help
+	  A bring-up test for the Exynos 2200 (Galaxy S22) audio block
+	  without any audio driver: it binds to the ABOX node only when
+	  loaded with bind=1, holds the audio power domain on through
+	  runtime PM, enables the ABOX clocks, releases the audio pads from
+	  retention and reads one identification register of ABOX, staged
+	  by its stop_after parameter. It must never be loaded together with
+	  an ABOX driver.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-audtest.
+
 config EXYNOS2200_CPUPM
 	tristate "Exynos 2200 CPU power-down handshake with the firmware"
 	depends on (ARCH_EXYNOS && ARM64) || COMPILE_TEST

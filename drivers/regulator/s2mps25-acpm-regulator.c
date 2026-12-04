@@ -40,9 +40,14 @@
 /* S2MPS25_REG_CHIP_ID and S2MPS26_REG_CHIP_ID, on the common page */
 #define S2MPS2X_REG_CHIP_ID		0x0e
 
-/* S2MPS25_REG_LDO23M_CTRL, S2MPS25_REG_LDO25M_CTRL, S2MPS25_REG_LDO28M_CTRL */
+/*
+ * S2MPS25_REG_LDO3M_CTRL, S2MPS25_REG_LDO23M_CTRL, S2MPS25_REG_LDO25M_CTRL,
+ * S2MPS25_REG_LDO26M_CTRL, S2MPS25_REG_LDO28M_CTRL
+ */
+#define S2MPS25_REG_LDO3M_CTRL		0xb1
 #define S2MPS25_REG_LDO23M_CTRL		0xcf
 #define S2MPS25_REG_LDO25M_CTRL		0xd1
+#define S2MPS25_REG_LDO26M_CTRL		0xd2
 #define S2MPS25_REG_LDO28M_CTRL		0xd4
 /* S2MPS26_REG_LDO17S_CTRL */
 #define S2MPS26_REG_LDO17S_CTRL		0xec
@@ -156,16 +161,21 @@ static const struct regulator_ops s2mps2x_ldo_ops = {
 }
 
 /*
- * LDO23M, LDO25M and LDO28M are in the vendor driver's voltage group 2
- * (LDO_DESC(..., 2, _REG(_LDOxxM_CTRL), 2, ...) in s2mps25_regulator.c):
+ * LDO3M, LDO23M, LDO25M, LDO26M and LDO28M are in the vendor driver's
+ * voltage group 2 (LDO_DESC(..., 2, _REG(_LDOxxM_CTRL), 2, ...) in
+ * s2mps25_regulator.c, both the EVT0 and the later table):
  * S2MPS25_LDO_MIN2 (1500000) and S2MPS25_LDO_STEP2 (12500), so 1.8 V is
  * selector 24. LDO23M and LDO25M feed the rear light sensor (stock
  * vbus_1p8-supply and vdd_1p8-supply of als_rear@29); LDO23M is also the
- * NFC controller's pvdd in stock.
+ * NFC controller's pvdd in stock. LDO3M ("vdd_ldo3", always on in stock) is
+ * the VA supply of both CS35L41 amplifiers, LDO26M ("vdd_ldo26") the bias of
+ * the three microphones (MICBIAS1..3 of the stock sound card).
  */
 static const struct regulator_desc s2mps25_descs[] = {
+	S2MPS2X_LDO("LDO3M", "ldo3", S2MPS25_REG_LDO3M_CTRL, 1500000, 12500),
 	S2MPS2X_LDO("LDO23M", "ldo23", S2MPS25_REG_LDO23M_CTRL, 1500000, 12500),
 	S2MPS2X_LDO("LDO25M", "ldo25", S2MPS25_REG_LDO25M_CTRL, 1500000, 12500),
+	S2MPS2X_LDO("LDO26M", "ldo26", S2MPS25_REG_LDO26M_CTRL, 1500000, 12500),
 	S2MPS2X_LDO("LDO28M", "ldo28", S2MPS25_REG_LDO28M_CTRL, 1500000, 12500),
 };
 
