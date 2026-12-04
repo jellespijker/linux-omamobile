@@ -110,3 +110,7 @@
 &cs35l41_l {
 	status = "okay";
 };
+
+&sound {
+	status = "okay";
+};
