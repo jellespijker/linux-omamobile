@@ -5682,6 +5682,12 @@ static const struct {
  * starts the RLC on this chip, and RLC_CGCG_CGLS_CTRL/RLC_PG_CNTL are left
  * as the firmware sets them.
  */
+/* see gfx_v10_0_compute_mqd_init() */
+static bool xclipse_sgpu_pq_control;
+module_param(xclipse_sgpu_pq_control, bool, 0444);
+MODULE_PARM_DESC(xclipse_sgpu_pq_control,
+		 "Xclipse 920 experiment: compute queues with the vendor's CP_HQD_PQ_CONTROL (UNORD_DISPATCH 0, RPTR_BLOCK_SIZE 0; default off)");
+
 /*
  * The vendor retries the start SMC ten times and holds the GC in reset
  * (SMC_CMD_REG write of RSMU_HARD_RESETB_GC) between tries
@@ -5772,6 +5778,151 @@ err_ib:
 err_wb:
 	amdgpu_wb_free(adev, index);
 	return r ? r : ns;
+}
+
+/*
+ * Xclipse compute dispatch test (xclipse.c debugfs, amdgpu_xclipse_dispatch):
+ * one wave of a five-instruction shader that stores the value of user SGPR
+ * 2 at the address in user SGPRs 0-1, dispatched from a kernel IB (VMID 0)
+ * on @ring, which may be the GFX ring or a compute ring. It reproduces in
+ * the kernel what hangs for user space on the compute rings (Mesa keeps
+ * radeonsi's internal compute off them). Assembled with LLVM for gfx1030:
+ *
+ *   v_mov_b32 v0, 0                    7e000280
+ *   v_mov_b32 v1, s2                   7e020202
+ *   global_store_dword v0, v1, s[0:1]  dc708000 00000100
+ *   s_waitcnt_vscnt null, 0x0          bbfd0000
+ *   s_endpgm                           bf810000
+ *
+ * The register setup follows a dispatch from a kernel IB in mainline
+ * gfx_v9_0.c (gfx_v9_0_do_edc_gpr_workarounds()) with the GFX10 fields
+ * user space sets (wave32, MEM_ORDERED); the CU mask is opened in full.
+ * Returns 0 if the value arrived, -ETIMEDOUT if the fence did not signal
+ * (the queue is then hung: reboot), -EIO if it signalled without the value.
+ */
+static const u32 gfx_v10_0_xclipse_store_shader[] = {
+	0x7e000280, 0x7e020202, 0xdc708000, 0x00000100, 0xbbfd0000, 0xbf810000,
+	/* s_code_end padding, for the instruction prefetch */
+	0xbf9f0000, 0xbf9f0000, 0xbf9f0000, 0xbf9f0000,
+};
+
+#define XCLIPSE_DISPATCH_SHADER_OFFSET	256	/* in the IB, 256-byte aligned */
+
+static void gfx_v10_0_xclipse_sh_reg(struct amdgpu_ib *ib, u32 reg, u32 val)
+{
+	ib->ptr[ib->length_dw++] = PACKET3(PACKET3_SET_SH_REG, 1);
+	ib->ptr[ib->length_dw++] = reg - PACKET3_SET_SH_REG_START;
+	ib->ptr[ib->length_dw++] = val;
+}
+
+int gfx_v10_0_xclipse_dispatch_test(struct amdgpu_ring *ring, u32 magic,
+				    long timeout_ms)
+{
+	struct amdgpu_device *adev = ring->adev;
+	struct dma_fence *f = NULL;
+	struct amdgpu_ib ib;
+	unsigned int index;
+	u64 dst, shader;
+	u32 rsrc1, got;
+	long r;
+
+	memset(&ib, 0, sizeof(ib));
+	r = amdgpu_wb_get(adev, &index);
+	if (r)
+		return r;
+	dst = adev->wb.gpu_addr + (index * 4);
+	adev->wb.wb[index] = cpu_to_le32(0xdeadbeef);
+
+	r = amdgpu_ib_get(adev, NULL, XCLIPSE_DISPATCH_SHADER_OFFSET +
+			  sizeof(gfx_v10_0_xclipse_store_shader),
+			  AMDGPU_IB_POOL_DIRECT, &ib);
+	if (r)
+		goto err_wb;
+
+	shader = ib.gpu_addr + XCLIPSE_DISPATCH_SHADER_OFFSET;
+	if (shader & 0xff) {
+		r = -EINVAL;
+		goto err_ib;
+	}
+	memcpy((u8 *)ib.ptr + XCLIPSE_DISPATCH_SHADER_OFFSET,
+	       gfx_v10_0_xclipse_store_shader,
+	       sizeof(gfx_v10_0_xclipse_store_shader));
+
+	/* 2 VGPRs (granule 8 in wave32: 0), denormals as user space, ordered */
+	rsrc1 = REG_SET_FIELD(0, COMPUTE_PGM_RSRC1, VGPRS, 0);
+	rsrc1 = REG_SET_FIELD(rsrc1, COMPUTE_PGM_RSRC1, FLOAT_MODE, 0xc0);
+	rsrc1 = REG_SET_FIELD(rsrc1, COMPUTE_PGM_RSRC1, DX10_CLAMP, 1);
+	rsrc1 = REG_SET_FIELD(rsrc1, COMPUTE_PGM_RSRC1, MEM_ORDERED, 1);
+
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_LO),
+				 lower_32_bits(shader >> 8));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_HI),
+				 upper_32_bits(shader >> 8));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_RSRC1),
+				 rsrc1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_RSRC2),
+				 REG_SET_FIELD(0, COMPUTE_PGM_RSRC2, USER_SGPR, 3));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_RSRC3), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_TMPRING_SIZE), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_RESOURCE_LIMITS), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_STATIC_THREAD_MGMT_SE0),
+				 0xffffffff);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_START_X), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_START_Y), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_START_Z), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_NUM_THREAD_X), 1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_NUM_THREAD_Y), 1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_NUM_THREAD_Z), 1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_0),
+				 lower_32_bits(dst));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_1),
+				 upper_32_bits(dst));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_2),
+				 magic);
+
+	/* one 1x1x1 group, wave32 */
+	ib.ptr[ib.length_dw++] = PACKET3(PACKET3_DISPATCH_DIRECT, 3);
+	ib.ptr[ib.length_dw++] = 1;
+	ib.ptr[ib.length_dw++] = 1;
+	ib.ptr[ib.length_dw++] = 1;
+	ib.ptr[ib.length_dw++] =
+		REG_SET_FIELD(REG_SET_FIELD(0, COMPUTE_DISPATCH_INITIATOR,
+					    COMPUTE_SHADER_EN, 1),
+			      COMPUTE_DISPATCH_INITIATOR, CS_W32_EN, 1);
+
+	/* CS partial flush, as gfx_v9_0_do_edc_gpr_workarounds() */
+	ib.ptr[ib.length_dw++] = PACKET3(PACKET3_EVENT_WRITE, 0);
+	ib.ptr[ib.length_dw++] = EVENT_TYPE(7) | EVENT_INDEX(4);
+
+	if (WARN_ON(ib.length_dw * 4 > XCLIPSE_DISPATCH_SHADER_OFFSET)) {
+		r = -EINVAL;
+		goto err_ib;
+	}
+
+	r = amdgpu_ib_schedule(ring, 1, &ib, NULL, &f);
+	if (r)
+		goto err_ib;
+
+	r = dma_fence_wait_timeout(f, false, msecs_to_jiffies(timeout_ms));
+	got = le32_to_cpu(adev->wb.wb[index]);
+	if (r == 0) {
+		dev_err(adev->dev, "xclipse: dispatch test on %s: no fence after %ld ms; value %#x; CP_STAT %#x GRBM_STATUS %#x\n",
+			ring->name, timeout_ms, got,
+			RREG32_SOC15(GC, 0, mmCP_STAT),
+			RREG32_SOC15(GC, 0, mmGRBM_STATUS));
+		r = -ETIMEDOUT;
+	} else if (r > 0) {
+		dev_info(adev->dev, "xclipse: dispatch test on %s: value %#x, want %#x: %s\n",
+			 ring->name, got, magic, got == magic ? "PASS" : "FAIL");
+		r = got == magic ? 0 : -EIO;
+	}
+
+err_ib:
+	amdgpu_ib_free(&ib, NULL);
+	dma_fence_put(f);
+err_wb:
+	amdgpu_wb_free(adev, index);
+	return r;
 }
 
 /* job timeout without a GPU reset (xclipse.c): stop ME, PFP and MEC */
@@ -7251,6 +7402,20 @@ static int gfx_v10_0_compute_mqd_init(struct amdgpu_device *adev, void *m,
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, UNORD_DISPATCH, 1);
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, TUNNEL_DISPATCH,
 			    prop->allow_tunneling);
+	/*
+	 * Xclipse, experiment (amdgpu.xclipse_sgpu_pq_control=1): the vendor's
+	 * queue control (sgpu gfx_v10_0.c: gfx_v10_0_compute_mqd_init():
+	 * UNORD_DISPATCH 0, and RPTR_BLOCK_SIZE written as
+	 * "(order_base_2(AMDGPU_GPU_PAGE_SIZE / 4) - 1) << 8", which the field
+	 * mask turns into 0). With PIO mapping this register is the part of
+	 * the compute MQD that differs from mainline on the hardware
+	 * (gfx_v10_0_kiq_init_register() writes it; queue priorities and
+	 * quantum are not written there in either driver).
+	 */
+	if (amdgpu_is_xclipse(adev) && xclipse_sgpu_pq_control) {
+		tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, RPTR_BLOCK_SIZE, 0);
+		tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, UNORD_DISPATCH, 0);
+	}
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, PRIV_STATE, 1);
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, KMD_QUEUE, 1);
 	mqd->cp_hqd_pq_control = tmp;

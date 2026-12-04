@@ -75,6 +75,9 @@ bool xclipse_job_timedout(struct amdgpu_ring *ring, struct amdgpu_job *job);
 
 /* gfx_v10_0.c: halt the CP (ME, PFP, MEC) */
 void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev);
+/* gfx_v10_0.c: one-wave compute dispatch on @ring that stores @magic */
+int gfx_v10_0_xclipse_dispatch_test(struct amdgpu_ring *ring, u32 magic,
+				    long timeout_ms);
 /* gfx_v10_0.c: ns for an IB of n WRITE_DATA packets on the GFX ring */
 s64 gfx_v10_0_xclipse_time_ib(struct amdgpu_device *adev, unsigned int n);
 

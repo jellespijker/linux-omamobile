@@ -590,6 +590,53 @@ out_pm:
 	return r ? r : len;
 }
 
+/*
+ * dri/<minor>/amdgpu_xclipse_dispatch: write a ring number to run the
+ * compute dispatch test there (gfx_v10_0_xclipse_dispatch_test()): 0 is
+ * the GFX ring, 1..4 compute rings 0..3. The ring's scheduler is held
+ * meanwhile. A hang leaves that queue hung (no GPU reset): reboot after.
+ */
+static ssize_t xclipse_dispatch_write(struct file *file, const char __user *buf,
+				      size_t len, loff_t *ppos)
+{
+	struct amdgpu_device *adev = file_inode(file)->i_private;
+	struct amdgpu_ring *ring;
+	unsigned int n;
+	int r;
+
+	r = kstrtouint_from_user(buf, len, 0, &n);
+	if (r)
+		return r;
+	if (n > adev->gfx.num_compute_rings)
+		return -EINVAL;
+	ring = n ? &adev->gfx.compute_ring[n - 1] : &adev->gfx.gfx_ring[0];
+	if (!adev->accel_working || !amdgpu_ring_sched_ready(ring))
+		return -EBUSY;
+
+	r = pm_runtime_resume_and_get(adev->dev);
+	if (r)
+		return r;
+	r = down_write_killable(&adev->reset_domain->sem);
+	if (r)
+		goto out_pm;
+
+	drm_sched_wqueue_stop(&ring->sched);
+	amdgpu_fence_wait_empty(ring);
+	r = gfx_v10_0_xclipse_dispatch_test(ring, 0xcafe0000 | n, 2000);
+	drm_sched_wqueue_start(&ring->sched);
+
+	up_write(&adev->reset_domain->sem);
+out_pm:
+	pm_runtime_put_autosuspend(adev->dev);
+	return r ? r : len;
+}
+
+static const struct file_operations xclipse_dispatch_fops = {
+	.owner = THIS_MODULE,
+	.write = xclipse_dispatch_write,
+	.llseek = default_llseek,
+};
+
 static const struct file_operations xclipse_gpu_khz_fops = {
 	.owner = THIS_MODULE,
 	.open = xclipse_gpu_khz_open,
@@ -607,6 +654,9 @@ void xclipse_debugfs_init(struct amdgpu_device *adev)
 	debugfs_create_file("amdgpu_xclipse_gpu_khz", 0644,
 			    adev_to_drm(adev)->primary->debugfs_root, adev,
 			    &xclipse_gpu_khz_fops);
+	debugfs_create_file("amdgpu_xclipse_dispatch", 0200,
+			    adev_to_drm(adev)->primary->debugfs_root, adev,
+			    &xclipse_dispatch_fops);
 #endif
 	xclipse_ih_debugfs_init(adev);
 	xclipse_pm_debugfs_init(adev);
