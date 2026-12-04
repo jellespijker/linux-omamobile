@@ -168,4 +168,14 @@ config SND_SOC_SAMSUNG_ABOX_LITE_TONE
 	  UAIF1 without ALSA, in stages, when loaded with stop_after >= 1.
 	  Not needed for normal use.
 
+config SND_SOC_SAMSUNG_EXYNOS2200_SLIF
+	tristate "Exynos2200 Serial LIF digital microphone interface"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF && PM
+	select MFD_SYSCON
+	help
+	  Say Y or M to support the Serial LIF of the Exynos2200 (Galaxy S22):
+	  the codec that takes the PDM microphones through the VTS block's
+	  pads and sends them to the ABOX as TDM.
+
 endif #SND_SOC_SAMSUNG
