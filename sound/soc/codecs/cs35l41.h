@@ -31,6 +31,8 @@ struct cs35l41_private {
 	struct regmap *regmap;
 	struct regulator_bulk_data supplies[CS35L41_NUM_SUPPLIES];
 	int irq;
+	/* ASP slot width from set_tdm_slot(), 0: the sample's physical width */
+	int slot_width;
 	/* GPIO for /RST */
 	struct gpio_desc *reset_gpio;
 };

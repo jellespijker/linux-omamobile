@@ -2313,3 +2313,132 @@
 };
 
 /* ---- END audio/ws0-contracts ---- */
+
+/* ---- BEGIN audio/wsk-amps: CS35L41 speaker amplifiers (disabled) ---- */
+#include "exynos2200-r0s-amps.dtsi"
+/* ---- END audio/wsk-amps ---- */
+
+/* ---- BEGIN audio/ws0-contracts: sound card (disabled until A3) ---- */
+
+/*
+ * The card (SPEC S6), after the amplifiers so it can give them ports.
+ * audio-graph-card2: the one generic card that puts both amplifiers on one
+ * link (simple-audio-card takes one codec per link, simple-card.c
+ * simple_count_noml()), with per-codec TDM masks on their endpoints. It
+ * uses a link's CPU DAI node as the platform: the UAIF registers the PCM of
+ * its samsung,abox-dma engine.
+ *
+ * Speaker link: UAIF1 is clock and frame master, dsp_a, 4 x 32-bit slots at
+ * 48 kHz (stock mixer_paths.xml "UAIF1" 48 kHz/32-bit/4 ch; DTBO7 uaif1 link
+ * with no bitclock-master): BCLK 6.144 MHz, which mclk-fs = 128 also asks of
+ * the amplifiers as their SCLK (stock rainbow_prince.c sets SCLK = BCLK);
+ * the UAIF ignores that sysclk call. Stock slots (mixer_paths.xml 340-343):
+ * left amplifier ASPRX1 = slot 0, right amplifier ASPRX1 = slot 1. The
+ * amplifiers take at most 2 channels.
+ *
+ * Microphone link: the Serial LIF is clock and frame master, dsp_a with an
+ * inverted bit clock, 4 x 16-bit slots (DTBO7 uaif6 link, mixer_paths.xml
+ * "UAIF6").
+ */
+/ {
+	sound: sound {
+		compatible = "audio-graph-card2";
+		label = "Galaxy S22";
+		links = <&uaif1_port>, <&uaif6_port>;
+		widgets = "Speaker", "Speaker",
+			  "Speaker", "Earpiece";
+		routing = "Speaker", "Right SPK",
+			  "Earpiece", "Left SPK";
+		status = "disabled";
+
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* The two amplifiers as one codec side of the speaker link */
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					mamp0_ep: endpoint { remote-endpoint = <&uaif1_ep>; };
+				};
+
+				port@1 {
+					reg = <1>;
+					mamp1_ep: endpoint { remote-endpoint = <&amp_r_ep>; };
+				};
+
+				port@2 {
+					reg = <2>;
+					mamp2_ep: endpoint { remote-endpoint = <&amp_l_ep>; };
+				};
+			};
+		};
+	};
+};
+
+&abox_uaif1 {
+	uaif1_port: port {
+		mclk-fs = <128>;
+
+		uaif1_ep: endpoint {
+			remote-endpoint = <&mamp0_ep>;
+			dai-format = "dsp_a";
+			bitclock-master;
+			frame-master;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+		};
+	};
+};
+
+&cs35l41_r {
+	port {
+		amp_r_ep: endpoint {
+			remote-endpoint = <&mamp1_ep>;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <0 1 0 0>;
+		};
+	};
+};
+
+&cs35l41_l {
+	port {
+		amp_l_ep: endpoint {
+			remote-endpoint = <&mamp2_ep>;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <1 0 0 0>;
+		};
+	};
+};
+
+&abox_uaif6 {
+	uaif6_port: port {
+		uaif6_ep: endpoint {
+			remote-endpoint = <&slif_ep>;
+			dai-format = "dsp_a";
+			bitclock-inversion;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <16>;
+		};
+	};
+};
+
+&slif {
+	port {
+		slif_ep: endpoint {
+			remote-endpoint = <&uaif6_ep>;
+			bitclock-master;
+			frame-master;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <16>;
+		};
+	};
+};
+
+/* ---- END audio/ws0-contracts: sound card ---- */
