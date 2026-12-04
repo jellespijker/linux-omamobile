@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B) with its GPU described
+ *
+ * exynos2200-r0s-radio.dts plus the Xclipse 920 GPU, its power domain and
+ * its firmware region. They are in the plain board file, disabled; nothing
+ * is described here that is not there.
+ */
+
+#include "exynos2200-r0s-radio.dts"
+
+&pd_g3dcore {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
