@@ -88,6 +88,24 @@ config TYPEC_HD3SS3220
 	  If you choose to build this driver as a dynamically linked module, the
 	  module will be called hd3ss3220.ko.
 
+config TYPEC_MAX77705_USBC
+	tristate "Maxim MAX77705 USB Type-C status, role and OTG VBUS driver"
+	depends on I2C && OF
+	depends on USB_ROLE_SWITCH
+	depends on REGULATOR
+	select REGMAP_I2C
+	default m if ARCH_EXYNOS
+	help
+	  Follows the attach state the USB Type-C/PD firmware of the Maxim
+	  MAX77705 (Samsung Galaxy S22, r0s) reports, by polling its status
+	  registers: switches the USB controller between device and host
+	  through the USB role switch and turns on the charger's OTG boost
+	  for VBUS. Both are off by default (module parameters role_switch
+	  and vbus); without them the driver only reports the CC state.
+
+	  If you choose to build this driver as a dynamically linked module,
+	  the module will be called max77705-usbc.ko.
+
 config TYPEC_STUSB160X
 	tristate "STMicroelectronics STUSB160x Type-C controller driver"
 	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
