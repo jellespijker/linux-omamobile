@@ -93,8 +93,12 @@
  * up to stage N with 48 kHz, 16 bit, 4 slots; 0 to stop) and regs reads the
  * registers back (only from stage 3, with both domains on): the ones the
  * vendor's debug dump reads (slif_check_reg(): SFR 0x100-0x138 and 0x150,
- * DMIC_AUD 0x0-0x10), and with read_fifo=1 also the MSIF FIFO words 0x200-
- * 0x21c, which no vendor code reads.
+ * DMIC_AUD 0x0-0x10; SYSREG_AUD 0x504-0x53c), CMU_AUD's muxes, dividers and
+ * Q-channels of this path with their DBG_NFO state (read by the vendor's
+ * aud_save, cal-if pmucal), and with read_fifo=1 also the MSIF FIFO words
+ * 0x200-0x21c, which no vendor code reads. The same readback goes to the log
+ * dump_ms and 8 x dump_ms after stage 7, so that a stream that dies early
+ * still leaves it. The microphone bias switches are logged.
  */
 
 #include <linux/bitfield.h>
@@ -133,6 +137,10 @@ MODULE_PARM_DESC(trace_delay_ms, "Announce each hardware access and wait this lo
 static bool read_fifo;
 module_param(read_fifo, bool, 0644);
 MODULE_PARM_DESC(read_fifo, "debugfs regs: also read the MSIF FIFO words (not read by the vendor)");
+
+static unsigned int dump_ms = 20;
+module_param(dump_ms, uint, 0644);
+MODULE_PARM_DESC(dump_ms, "Log the registers this long and 8x this long after stage 7; 0: never");
 
 static bool test_micbias = true;
 module_param(test_micbias, bool, 0644);
@@ -329,8 +337,13 @@ struct slif {
 	struct clk *clks[CLK_NUM];
 	struct dev_pm_domain_list *pds;
 	struct pinctrl *pinctrl;
-	struct regulator *test_micbias;
+	struct regmap *cmu_aud;		/* optional, readback only */
+	struct regulator *micbias;
+	bool micbias_on;
+	bool test_micbias_on;
 	struct dentry *debugfs;
+	struct delayed_work dump_work;
+	unsigned int dumps;
 
 	/* Serialises the stages, the shadow and the controls */
 	struct mutex lock;
@@ -681,6 +694,28 @@ static void slif_pads_release(struct slif *slif)
 	slif->pinctrl = NULL;
 }
 
+/* The microphone bias, from DAPM (card) or the self test; logged */
+static int slif_micbias_set(struct slif *slif, bool on, const char *who)
+{
+	int ret = 0;
+
+	if (on == slif->micbias_on)
+		return 0;
+	slif_announce(slif, "microphone bias %s", on ? "on" : "off");
+	if (on)
+		ret = regulator_enable(slif->micbias);
+	else
+		regulator_disable(slif->micbias);
+	if (ret) {
+		dev_err(slif->dev, "microphone bias: %d\n", ret);
+		return ret;
+	}
+	slif->micbias_on = on;
+	dev_info(slif->dev, "microphone bias %s (%s), regulator reads %d\n",
+		 on ? "on" : "off", who, regulator_is_enabled(slif->micbias));
+	return 0;
+}
+
 /* ---- stages ---- */
 
 static int slif_stage_check(struct slif *slif, enum slif_stage next)
@@ -919,6 +954,11 @@ static int slif_start(struct slif *slif, enum slif_stage last)
 				SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN,
 				SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN);
 		slif_stage_done(slif, SLIF_STAGE_RUN);
+		if (dump_ms) {
+			slif->dumps = 0;
+			schedule_delayed_work(&slif->dump_work,
+					      msecs_to_jiffies(dump_ms));
+		}
 	}
 
 	return 0;
@@ -940,6 +980,7 @@ static void slif_stop(struct slif *slif)
 	slif_sfr_update(slif, SFR_INPUT_EN, SLIF_INPUT_EN_DMIC, 0);
 	slif_sfr_update(slif, SFR_CTRL,
 			SLIF_CTRL_MASTER_IF_EN | SLIF_CTRL_SPU_EN, 0);
+	cancel_delayed_work(&slif->dump_work);
 	slif->stage = SLIF_STAGE_PARAMS;
 	dev_info(slif->dev, "stopped\n");
 }
@@ -949,10 +990,9 @@ static void slif_close(struct slif *slif)
 {
 	slif_stop(slif);
 
-	if (slif->test_micbias) {
-		regulator_disable(slif->test_micbias);
-		regulator_put(slif->test_micbias);
-		slif->test_micbias = NULL;
+	if (slif->test_micbias_on) {
+		slif_micbias_set(slif, false, "test");
+		slif->test_micbias_on = false;
 	}
 
 	slif_pads_release(slif);
@@ -1244,8 +1284,19 @@ static const struct snd_kcontrol_new slif_dmic_switch[SLIF_NUM_DMIC] = {
 	SOC_DAPM_SINGLE_VIRT("Switch", 1),
 };
 
+static int slif_micbias_event(struct snd_soc_dapm_widget *w,
+			      struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
+	struct slif *slif = snd_soc_component_get_drvdata(cmpnt);
+
+	guard(mutex)(&slif->lock);
+	return slif_micbias_set(slif, SND_SOC_DAPM_EVENT_ON(event), "DAPM");
+}
+
 static const struct snd_soc_dapm_widget slif_dapm_widgets[] = {
-	SND_SOC_DAPM_REGULATOR_SUPPLY("micbias", 0, 0),
+	SND_SOC_DAPM_SUPPLY("micbias", SND_SOC_NOPM, 0, 0, slif_micbias_event,
+			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
 	SND_SOC_DAPM_INPUT("DMIC1"),
 	SND_SOC_DAPM_INPUT("DMIC2"),
 	SND_SOC_DAPM_INPUT("DMIC3"),
@@ -1298,19 +1349,11 @@ static int slif_test_run(struct slif *slif, u64 val)
 	if (ret)
 		return ret;
 
-	if (slif->stage >= SLIF_STAGE_PADS && test_micbias && !slif->test_micbias) {
-		struct regulator *reg = regulator_get(slif->dev, "micbias");
-
-		if (IS_ERR(reg))
-			return PTR_ERR(reg);
-		slif_announce(slif, "microphone bias on");
-		ret = regulator_enable(reg);
-		if (ret) {
-			regulator_put(reg);
+	if (slif->stage >= SLIF_STAGE_PADS && test_micbias && !slif->test_micbias_on) {
+		ret = slif_micbias_set(slif, true, "test");
+		if (ret)
 			return ret;
-		}
-		slif->test_micbias = reg;
-		dev_info(slif->dev, "test: microphone bias on\n");
+		slif->test_micbias_on = true;
 	}
 
 	if (val >= SLIF_STAGE_PARAMS && slif->stage < SLIF_STAGE_PARAMS) {
@@ -1359,62 +1402,157 @@ static int slif_test_set(void *data, u64 val)
 
 DEFINE_DEBUGFS_ATTRIBUTE(slif_test_fops, slif_test_get, slif_test_set, "%llu\n");
 
-static int slif_regs_show(struct seq_file *m, void *unused)
+/* One sink for the readback: debugfs (seq_file) or the kernel log */
+struct slif_out {
+	struct seq_file *m;
+	struct device *dev;
+	const char *tag;
+};
+
+static void slif_out(struct slif_out *o, const char *fmt, ...)
+	__printf(2, 3);
+
+static void slif_out(struct slif_out *o, const char *fmt, ...)
 {
-	struct slif *slif = m->private;
-	struct regulator *reg;
-	unsigned int off, d;
+	struct va_format vaf;
+	va_list args;
+
+	va_start(args, fmt);
+	if (o->m) {
+		seq_vprintf(o->m, fmt, args);
+	} else {
+		vaf.fmt = fmt;
+		vaf.va = &args;
+		dev_info(o->dev, "%s: %pV", o->tag, &vaf);
+	}
+	va_end(args);
+}
+
+/*
+ * CMU_AUD registers of this path that the vendor reads: the aud_save list
+ * (cal-if/s5e9925/pmucal/flexpmu_cal_local_s5e9925.h) saves the muxes,
+ * dividers and Q-channel controls and reads (PMUCAL_READ) the Q-channels'
+ * DBG_NFO state at +0x4000.
+ */
+static const u16 slif_cmu_aud_regs[] = {
+	0x0640, 0x0650,		/* PLL_CON0 MUX_CLKVTS_AUD_DMIC0/1_USER */
+	0x1018, 0x101c,		/* MUX_CLK_AUD_SERIAL_LIF, _CORE */
+	0x1038,			/* MUX_CLK_AUD_UAIF6 */
+	0x1838, 0x183c,		/* DIV_CLK_AUD_SERIAL_LIF, _CORE */
+	0x1858,			/* DIV_CLK_AUD_UAIF6 */
+	0x3008, 0x300c, 0x3010,	/* DMYQCH_CON_DMIC_AUD0..2_QCH_DMIC */
+	0x3014,			/* QCH_CON_SERIAL_LIF_QCH_BCLK */
+	0x309c,			/* QCH_CON_ABOX_QCH_BCLK6 */
+	0x30e8, 0x30ec, 0x30f0,	/* QCH_CON_DMIC_AUD0..2_QCH_PCLK */
+	0x3120, 0x3124, 0x317c,	/* QCH_CON_SERIAL_LIF_QCH_ACLK, PCLK, CCLK */
+};
+
+/* slif_check_reg() reads these of SYSREG_AUD */
+static const u16 slif_sysreg_aud_regs[] = {
+	0x504, 0x508, 0x50c, 0x520, 0x530, 0x534, 0x538, 0x53c,
+};
+
+static void slif_dump(struct slif *slif, struct slif_out *o)
+{
+	unsigned int off, d, val;
 	int ret;
 
-	guard(mutex)(&slif->lock);
-	seq_printf(m, "stage %d (%s)\n", slif->stage, slif_stage_names[slif->stage]);
+	slif_out(o, "stage %d (%s)\n", slif->stage, slif_stage_names[slif->stage]);
 	if (slif->stage < SLIF_STAGE_REGS) {
-		seq_puts(m, "registers not read: both domains on from stage 3\n");
-		return 0;
+		slif_out(o, "registers not read: both domains on from stage 3\n");
+		return;
 	}
 
 	/* slif_check_reg(): SFR 0x100-0x138, 0x150; DMIC_AUD 0x0-0x10 */
 	for (off = SLIF_CTRL; off <= SLIF_CHANNEL_MAP; off += 4)
-		seq_printf(m, "SLIF+0x%03x: 0x%08x\n", off,
-			   slif_readl(slif, slif->sfr_base, "SLIF", off));
-	seq_printf(m, "SLIF+0x%03x: 0x%08x\n", SLIF_DBG_INFO0,
-		   slif_readl(slif, slif->sfr_base, "SLIF", SLIF_DBG_INFO0));
-
-	for (d = 0; d < SLIF_NUM_DMIC; d++)
-		for (off = DMIC_AUD_ENABLE; off <= DMIC_AUD_MAX_SCALE_GAIN; off += 4)
-			seq_printf(m, "%s+0x%02x: 0x%08x\n", slif_dm_blk[d], off,
-				   slif_readl(slif, slif->dm_base[d],
-					      slif_dm_blk[d], off));
+		slif_out(o, "SLIF+0x%03x: 0x%08x\n", off,
+			 slif_readl(slif, slif->sfr_base, "SLIF", off));
+	slif_out(o, "SLIF+0x%03x: 0x%08x\n", SLIF_DBG_INFO0,
+		 slif_readl(slif, slif->sfr_base, "SLIF", SLIF_DBG_INFO0));
 
 	if (read_fifo)
 		for (off = 0; off < 8; off++)
-			seq_printf(m, "SLIF+0x%03x: 0x%08x\n", SLIF_MSIF_FIFO(off),
-				   slif_readl(slif, slif->sfr_base, "SLIF",
-					      SLIF_MSIF_FIFO(off)));
+			slif_out(o, "SLIF+0x%03x: 0x%08x\n", SLIF_MSIF_FIFO(off),
+				 slif_readl(slif, slif->sfr_base, "SLIF",
+					    SLIF_MSIF_FIFO(off)));
 
-	/* The clock framework's view: rates and parents, no CMU reads */
+	for (d = 0; d < SLIF_NUM_DMIC; d++)
+		for (off = DMIC_AUD_ENABLE; off <= DMIC_AUD_MAX_SCALE_GAIN; off += 4)
+			slif_out(o, "%s+0x%02x: 0x%08x\n", slif_dm_blk[d], off,
+				 slif_readl(slif, slif->dm_base[d],
+					    slif_dm_blk[d], off));
+
+	for (d = 0; d < ARRAY_SIZE(slif_sysreg_aud_regs); d++) {
+		off = slif_sysreg_aud_regs[d];
+		slif_announce(slif, "read SYSREG_AUD+0x%03x", off);
+		if (!regmap_read(slif->sysreg_aud, off, &val))
+			slif_out(o, "SYSREG_AUD+0x%03x: 0x%08x\n", off, val);
+	}
+
+	if (slif->cmu_aud)
+		for (d = 0; d < ARRAY_SIZE(slif_cmu_aud_regs); d++) {
+			off = slif_cmu_aud_regs[d];
+			slif_announce(slif, "read CMU_AUD+0x%04x", off);
+			if (regmap_read(slif->cmu_aud, off, &val))
+				continue;
+			if (off >= 0x3000) {
+				unsigned int dbg = 0;
+
+				slif_announce(slif, "read CMU_AUD+0x%04x", off + 0x4000);
+				regmap_read(slif->cmu_aud, off + 0x4000, &dbg);
+				slif_out(o, "CMU_AUD+0x%04x: 0x%08x  DBG_NFO+0x%04x: 0x%08x\n",
+					 off, val, off + 0x4000, dbg);
+			} else {
+				slif_out(o, "CMU_AUD+0x%04x: 0x%08x\n", off, val);
+			}
+		}
+
+	/* The clock framework's view: rates and parents */
 	for (d = 0; d < CLK_NUM; d++) {
 		struct clk_hw *hw;
 
 		if (!slif->clks[d])
 			continue;
 		hw = __clk_get_hw(slif->clks[d]);
-		seq_printf(m, "clock %s: %lu Hz, parent %s\n", slif_clk_names[d],
-			   clk_get_rate(slif->clks[d]),
-			   clk_hw_get_parent(hw) ?
-			   clk_hw_get_name(clk_hw_get_parent(hw)) : "none");
+		slif_out(o, "clock %s: %lu Hz, parent %s\n", slif_clk_names[d],
+			 clk_get_rate(slif->clks[d]),
+			 clk_hw_get_parent(hw) ?
+			 clk_hw_get_name(clk_hw_get_parent(hw)) : "none");
 	}
 
-	reg = regulator_get(slif->dev, "micbias");
-	if (!IS_ERR(reg)) {
-		ret = regulator_is_enabled(reg);
-		seq_printf(m, "micbias: %s\n", ret > 0 ? "on" : ret ? "error" : "off");
-		regulator_put(reg);
-	}
+	ret = regulator_is_enabled(slif->micbias);
+	slif_out(o, "micbias: driver %s, regulator %s\n",
+		 slif->micbias_on ? "on" : "off",
+		 ret > 0 ? "on" : ret ? "error" : "off");
+	slif_out(o, "format 0x%x, %u TDM slots, %s\n", slif->fmt, slif->slots,
+		 slif->card_open ? "card stream" : "self test");
+}
 
-	seq_printf(m, "format 0x%x, %u TDM slots, %s\n", slif->fmt, slif->slots,
-		   slif->card_open ? "card stream" : "self test");
+static int slif_regs_show(struct seq_file *m, void *unused)
+{
+	struct slif *slif = m->private;
+	struct slif_out o = { .m = m };
+
+	guard(mutex)(&slif->lock);
+	slif_dump(slif, &o);
 	return 0;
+}
+
+/* dump_ms after stage 7, and again 8 x dump_ms after it, into the log */
+static void slif_dump_work(struct work_struct *work)
+{
+	struct slif *slif = container_of(to_delayed_work(work), struct slif,
+					 dump_work);
+	char tag[24];
+	struct slif_out o = { .dev = slif->dev, .tag = tag };
+
+	guard(mutex)(&slif->lock);
+	if (slif->stage != SLIF_STAGE_RUN)
+		return;
+	snprintf(tag, sizeof(tag), "dump %u ms", dump_ms * (slif->dumps ? 8 : 1));
+	slif_dump(slif, &o);
+	if (!slif->dumps++)
+		schedule_delayed_work(&slif->dump_work, msecs_to_jiffies(7 * dump_ms));
 }
 DEFINE_SHOW_ATTRIBUTE(slif_regs);
 
@@ -1423,6 +1561,7 @@ static void slif_debugfs_remove(void *data)
 	struct slif *slif = data;
 
 	debugfs_remove_recursive(slif->debugfs);
+	cancel_delayed_work_sync(&slif->dump_work);
 	guard(mutex)(&slif->lock);
 	slif_close(slif);
 }
@@ -1482,6 +1621,15 @@ static int slif_probe(struct platform_device *pdev)
 	slif->sysreg_aud = syscon_regmap_lookup_by_compatible("samsung,exynos2200-aud-sysreg");
 	if (IS_ERR(slif->sysreg_aud))
 		return dev_err_probe(dev, PTR_ERR(slif->sysreg_aud), "SYSREG_AUD\n");
+	slif->cmu_aud = syscon_regmap_lookup_by_compatible("samsung,exynos2200-cmu-aud");
+	if (IS_ERR(slif->cmu_aud)) {
+		dev_warn(dev, "no CMU_AUD syscon: its readback is left out\n");
+		slif->cmu_aud = NULL;
+	}
+	slif->micbias = devm_regulator_get(dev, "micbias");
+	if (IS_ERR(slif->micbias))
+		return dev_err_probe(dev, PTR_ERR(slif->micbias), "micbias\n");
+	INIT_DELAYED_WORK(&slif->dump_work, slif_dump_work);
 	slif->pmu = exynos_get_pmu_regmap();
 	if (IS_ERR(slif->pmu))
 		return dev_err_probe(dev, PTR_ERR(slif->pmu), "PMU\n");
