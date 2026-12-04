@@ -1658,10 +1658,10 @@
 		 * in the stock device tree's s2mpu instance-names; the driver
 		 * logs each fault the hypervisor reports.
 		 */
-		interrupts = <GIC_SPI 489 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 513 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 545 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 551 IRQ_TYPE_LEVEL_HIGH>;
+		interrupts = <GIC_SPI 489 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 513 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 545 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 551 IRQ_TYPE_LEVEL_HIGH 0>;
 		interrupt-names = "s2mpu-hsi0", "s2mpu-hsi1", "s2mpu-ufd",
 				  "s2mpu-ufs";
 		samsung,s2mpu-instances = <30 31 32 33>;
