@@ -17,7 +17,7 @@
 #include "clk-exynos-arm64.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR_TOP			(CLK_GOUT_CMU_VTS_DMIC + 1)
+#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK0 + 1)
 #define CLKS_NR_ALIVE			(CLK_DOUT_ALIVE_DSP_NOC + 1)
 #define CLKS_NR_PERIS			(CLK_DOUT_PERIS_DDD_CTRL + 1)
 #define CLKS_NR_CMGP			(CLK_DOUT_CMGP_USI6 + 1)
@@ -1727,8 +1727,9 @@ static const struct samsung_div_clock top_div_clks[] __initconst = {
 	    "gout_cmu_aud_cpu", CLK_CON_DIV_DIV_CLKCMU_AUD_CPU, 0, 3),
 	DIV(CLK_DOUT_CMU_DIV_AUD_CPU_SM, "dout_cmu_div_aud_cpu_sm",
 	    "gout_cmu_aud_cpu_sm", CLK_CON_DIV_DIV_CLKCMU_AUD_CPU_SM, 0, 3),
+	/* Behind its own gate, as CLK_DIV(DIV_CLKCMU_CIS_CLK0, GATE_...) */
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK0, "dout_cmu_div_cis_clk0",
-	    "mout_cmu_mux_cis_clk0", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK0, 0, 5),
+	    "gout_cmu_cis_clk0", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK0, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK1, "dout_cmu_div_cis_clk1",
 	    "mout_cmu_mux_cis_clk1", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK1, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK2, "dout_cmu_div_cis_clk2",
@@ -1947,7 +1948,20 @@ static const struct samsung_gate_clock top_ro_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GATE_CLKCMU_VTS_DMIC, 21, 0, 0),
 };
 
+/*
+ * The front camera's master clock gate (CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0,
+ * CG_VAL bit 21, vendor cmucal-sfr.c; MUX -> GATE -> DIV per cmucal-node.c).
+ * Unlike the AUD gates nothing else depends on it, so it is switched: the
+ * camera module that uses CIS_CLK0 enables it through the divider.
+ */
+static const struct samsung_gate_clock top_gate_clks[] __initconst = {
+	GATE(CLK_GOUT_CMU_CIS_CLK0, "gout_cmu_cis_clk0", "mout_cmu_mux_cis_clk0",
+	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0, 21, 0, 0),
+};
+
 static const struct samsung_cmu_info top_cmu_info __initconst = {
+	.gate_clks		= top_gate_clks,
+	.nr_gate_clks		= ARRAY_SIZE(top_gate_clks),
 	.ro_gate_clks		= top_ro_gate_clks,
 	.nr_ro_gate_clks	= ARRAY_SIZE(top_ro_gate_clks),
 	.pll_clks		= top_pll_clks,
