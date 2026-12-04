@@ -2137,7 +2137,8 @@ int amdgpu_ttm_init(struct amdgpu_device *adev)
 	}
 	adev->mman.initialized = true;
 
-	if (!adev->gmc.is_app_apu) {
+	/* Samsung Xclipse 920: no VRAM at all, everything is GTT (gmc_v10_0.c) */
+	if (!adev->gmc.is_app_apu && !amdgpu_is_xclipse(adev)) {
 		/* Initialize VRAM pool with all of VRAM divided into pages */
 		r = amdgpu_vram_mgr_init(adev);
 		if (r) {
@@ -2315,7 +2316,7 @@ void amdgpu_ttm_fini(struct amdgpu_device *adev)
 		adev->mman.aper_base_kaddr = NULL;
 	}
 
-	if (!adev->gmc.is_app_apu)
+	if (!adev->gmc.is_app_apu && !amdgpu_is_xclipse(adev))
 		amdgpu_vram_mgr_fini(adev);
 	amdgpu_gtt_mgr_fini(adev);
 	amdgpu_preempt_mgr_fini(adev);

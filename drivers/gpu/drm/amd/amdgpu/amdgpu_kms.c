@@ -825,13 +825,17 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 	case AMDGPU_INFO_VRAM_GTT: {
 		struct drm_amdgpu_info_vram_gtt vram_gtt;
 
-		vram_gtt.vram_size = adev->gmc.real_vram_size -
-			atomic64_read(&adev->vram_pin_size) -
-			AMDGPU_VM_RESERVED_VRAM;
-		vram_gtt.vram_cpu_accessible_size =
-			min(adev->gmc.visible_vram_size -
-			    atomic64_read(&adev->visible_pin_size),
-			    vram_gtt.vram_size);
+		memset(&vram_gtt, 0, sizeof(vram_gtt));
+		/* no VRAM (Samsung Xclipse 920): report 0, not an underflow */
+		if (adev->gmc.real_vram_size) {
+			vram_gtt.vram_size = adev->gmc.real_vram_size -
+				atomic64_read(&adev->vram_pin_size) -
+				AMDGPU_VM_RESERVED_VRAM;
+			vram_gtt.vram_cpu_accessible_size =
+				min(adev->gmc.visible_vram_size -
+				    atomic64_read(&adev->visible_pin_size),
+				    vram_gtt.vram_size);
+		}
 		vram_gtt.gtt_size = ttm_manager_type(&adev->mman.bdev, TTM_PL_TT)->size;
 		vram_gtt.gtt_size -= atomic64_read(&adev->gart_pin_size);
 		return copy_to_user(out, &vram_gtt,
@@ -845,6 +849,9 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 			&adev->mman.vram_mgr.manager;
 
 		memset(&mem, 0, sizeof(mem));
+		/* no VRAM (Samsung Xclipse 920): leave the VRAM heaps at 0 */
+		if (!adev->gmc.real_vram_size)
+			goto gtt_only;
 		mem.vram.total_heap_size = adev->gmc.real_vram_size;
 		mem.vram.usable_heap_size = adev->gmc.real_vram_size -
 			atomic64_read(&adev->vram_pin_size) -
@@ -864,6 +871,7 @@ int amdgpu_info_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 		mem.cpu_accessible_vram.max_allocation =
 			mem.cpu_accessible_vram.usable_heap_size * 3 / 4;
 
+gtt_only:
 		mem.gtt.total_heap_size = gtt_man->size;
 		mem.gtt.usable_heap_size = mem.gtt.total_heap_size -
 			atomic64_read(&adev->gart_pin_size);
