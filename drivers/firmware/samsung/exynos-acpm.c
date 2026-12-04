@@ -823,6 +823,7 @@ static int acpm_dvfs_get_domain_info(struct acpm_handle *handle,
 	struct acpm_fvmap_header hdr;
 	void __iomem *fvmap;
 	loff_t levels;
+	unsigned int i;
 
 	if (!acpm->fvmap_offset)
 		return -EOPNOTSUPP;
@@ -850,6 +851,20 @@ static int acpm_dvfs_get_domain_info(struct acpm_handle *handle,
 					   readl(fvmap + levels +
 						 (hdr.num_of_lv - 1) *
 						 sizeof(u32)));
+
+		/*
+		 * Every level, as the vendor kernel reads them
+		 * (fvmap_get_freq_volt_table() in
+		 * drivers/soc/samsung/cal-if/fvmap.c walks
+		 * fv_table->table[0..num_of_lv - 1]).
+		 */
+		info->nr_levels = min_t(u32, hdr.num_of_lv,
+					ACPM_DVFS_MAX_LEVELS);
+		for (i = 0; i < info->nr_levels; i++)
+			info->levels_khz[i] =
+				FIELD_GET(ACPM_FVMAP_RATE,
+					  readl(fvmap + levels +
+						i * sizeof(u32)));
 	}
 
 	return 0;
