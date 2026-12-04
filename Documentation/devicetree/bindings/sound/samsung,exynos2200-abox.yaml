@@ -33,16 +33,23 @@ properties:
     const: samsung,exynos2200-abox
 
   reg:
+    minItems: 3
     items:
       - description: ABOX registers (SFR)
       - description: AUD system registers (SYSREG_AUD)
       - description: ABOX timer
+      - description:
+          DSP SRAM. Only used to place Samsung's signed DSP image for the
+          hypervisor's signature check, which opens the audio stage-2 memory
+          protection; the DSP cores are not started.
 
   reg-names:
+    minItems: 3
     items:
       - const: sfr
       - const: sysreg
       - const: timer
+      - const: sram
 
   clocks:
     items:
