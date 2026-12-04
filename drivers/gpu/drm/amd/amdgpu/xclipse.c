@@ -12,7 +12,12 @@
  *   sgpu/nv.c                          nv_set_ip_blocks(), CHIP_VANGOGH_LITE
  *   sgpu/nbio_v2_3.c                   the NBIO writes sgpu makes
  */
+#include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 #include <linux/dma-fence.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -440,6 +445,159 @@ bool xclipse_job_timedout(struct amdgpu_ring *ring, struct amdgpu_job *job)
 	amdgpu_fence_driver_force_completion(ring, hw);
 	drm_dev_wedged_event(adev_to_drm(adev), DRM_WEDGE_RECOVERY_REBIND, NULL);
 	return true;
+}
+
+/*
+ * G3D clock. After power-on PLL_G3D is bypassed (the power domain leaves
+ * PLL_CON0_PLL_G3D bit 4 = 0, oscillator), and nothing raises it unless
+ * the driver asks ACPM for a rate. The vendor does that once all IP blocks
+ * are up, after the firmware start and before first use: sgpu
+ * amdgpu_device.c amdgpu_device_init() runs amdgpu_device_fw_loading(),
+ * amdgpu_device_ip_init(), then sgpu_devfreq_init() -> sgpu_governor.c
+ * sgpu_governor_init(), which sets cal_dfs_set_rate(cal_id, initial_freq)
+ * with initial_freq = cal_dfs_get_boot_freq() (an ECT value, not in the
+ * sources). Here: GFX late_init, before the IB tests, through the node's
+ * "clocks" (clk-acpm G3D domain 13). The power domain is on (held since
+ * probe), as ACPM needs. The stock DT range is 303000..1306000 kHz.
+ */
+static unsigned int xclipse_gpu_khz = 605000;
+module_param(xclipse_gpu_khz, uint, 0444);
+MODULE_PARM_DESC(xclipse_gpu_khz,
+		 "Xclipse 920 G3D clock to request at probe, kHz (default 605000; 0 = leave it alone). Needs clk_acpm.exynos2200_gpu_max_khz.");
+
+#define XCLIPSE_CLK_PROBE_PACKETS	4096
+
+static struct clk *xclipse_clk;
+
+static s64 xclipse_clk_probe_ns(struct amdgpu_device *adev)
+{
+	s64 best = S64_MAX, ns;
+	int i;
+
+	/* best of three, so one scheduling hiccup does not count */
+	for (i = 0; i < 3; i++) {
+		ns = gfx_v10_0_xclipse_time_ib(adev, XCLIPSE_CLK_PROBE_PACKETS);
+		if (ns < 0)
+			return ns;
+		best = min(best, ns);
+	}
+	return best;
+}
+
+static int xclipse_set_gpu_khz(struct amdgpu_device *adev, unsigned int khz)
+{
+	int r;
+
+	if (!xclipse_clk)
+		return -ENODEV;
+
+	r = clk_set_rate(xclipse_clk, (unsigned long)khz * 1000);
+	dev_info(adev->dev, "xclipse: G3D clock: requested %u kHz: %d, now reported %lu kHz\n",
+		 khz, r, clk_get_rate(xclipse_clk) / 1000);
+	return r;
+}
+
+void xclipse_clk_init(struct amdgpu_device *adev)
+{
+	s64 before, after;
+	struct clk *clk;
+
+	clk = devm_clk_get_optional(adev->dev, NULL);
+	if (IS_ERR_OR_NULL(clk)) {
+		dev_warn(adev->dev, "xclipse: no G3D clock (%d): the GPU stays at its power-on clock\n",
+			 PTR_ERR_OR_ZERO(clk));
+		return;
+	}
+	xclipse_clk = clk;
+	dev_info(adev->dev, "xclipse: G3D clock reported %lu kHz\n",
+		 clk_get_rate(clk) / 1000);
+
+	if (!xclipse_gpu_khz) {
+		dev_info(adev->dev, "xclipse: G3D clock left alone (amdgpu.xclipse_gpu_khz=0)\n");
+		return;
+	}
+
+	/* self-check: the same IB before and after the rate change */
+	before = xclipse_clk_probe_ns(adev);
+	xclipse_set_gpu_khz(adev, xclipse_gpu_khz);
+	after = xclipse_clk_probe_ns(adev);
+	dev_info(adev->dev, "xclipse: clock check, IB of %u WRITE_DATA: %lld us before, %lld us after\n",
+		 XCLIPSE_CLK_PROBE_PACKETS,
+		 before < 0 ? before : before / 1000, after < 0 ? after : after / 1000);
+}
+
+#if defined(CONFIG_DEBUG_FS)
+/*
+ * dri/<minor>/amdgpu_xclipse_gpu_khz: read the reported rate; write a rate
+ * in kHz to request it, which also times the probe IB with the GFX
+ * scheduler held (as amdgpu_debugfs_test_ib_show() does) and logs it.
+ */
+static int xclipse_gpu_khz_show(struct seq_file *m, void *unused)
+{
+	seq_printf(m, "%lu\n", xclipse_clk ? clk_get_rate(xclipse_clk) / 1000 : 0);
+	return 0;
+}
+
+static int xclipse_gpu_khz_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, xclipse_gpu_khz_show, inode->i_private);
+}
+
+static ssize_t xclipse_gpu_khz_write(struct file *file, const char __user *buf,
+				     size_t len, loff_t *ppos)
+{
+	struct amdgpu_device *adev = file_inode(file)->i_private;
+	struct amdgpu_ring *ring = &adev->gfx.gfx_ring[0];
+	unsigned int khz;
+	s64 ns;
+	int r;
+
+	r = kstrtouint_from_user(buf, len, 0, &khz);
+	if (r)
+		return r;
+
+	r = pm_runtime_resume_and_get(adev->dev);
+	if (r)
+		return r;
+	r = down_write_killable(&adev->reset_domain->sem);
+	if (r)
+		goto out_pm;
+
+	r = xclipse_set_gpu_khz(adev, khz);
+	if (!r && adev->accel_working && amdgpu_ring_sched_ready(ring)) {
+		drm_sched_wqueue_stop(&ring->sched);
+		amdgpu_fence_wait_empty(ring);
+		ns = xclipse_clk_probe_ns(adev);
+		drm_sched_wqueue_start(&ring->sched);
+		dev_info(adev->dev, "xclipse: clock check at %u kHz: %lld us\n",
+			 khz, ns < 0 ? ns : ns / 1000);
+	}
+
+	up_write(&adev->reset_domain->sem);
+out_pm:
+	pm_runtime_put(adev->dev);
+	return r ? r : len;
+}
+
+static const struct file_operations xclipse_gpu_khz_fops = {
+	.owner = THIS_MODULE,
+	.open = xclipse_gpu_khz_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+	.write = xclipse_gpu_khz_write,
+};
+#endif
+
+/* from amdgpu_debugfs_init(), once the DRM minor's debugfs root exists */
+void xclipse_debugfs_init(struct amdgpu_device *adev)
+{
+#if defined(CONFIG_DEBUG_FS)
+	debugfs_create_file("amdgpu_xclipse_gpu_khz", 0644,
+			    adev_to_drm(adev)->primary->debugfs_root, adev,
+			    &xclipse_gpu_khz_fops);
+#endif
+	xclipse_ih_debugfs_init(adev);
 }
 
 /**

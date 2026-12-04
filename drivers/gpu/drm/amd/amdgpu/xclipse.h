@@ -74,5 +74,11 @@ bool xclipse_job_timedout(struct amdgpu_ring *ring, struct amdgpu_job *job);
 
 /* gfx_v10_0.c: halt the CP (ME, PFP, MEC) */
 void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev);
+/* gfx_v10_0.c: ns for an IB of n WRITE_DATA packets on the GFX ring */
+s64 gfx_v10_0_xclipse_time_ib(struct amdgpu_device *adev, unsigned int n);
+
+/* G3D clock: boot level and the debugfs knob */
+void xclipse_clk_init(struct amdgpu_device *adev);
+void xclipse_debugfs_init(struct amdgpu_device *adev);
 
 #endif /* __XCLIPSE_H__ */

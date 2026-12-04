@@ -5704,6 +5704,63 @@ static int gfx_v10_0_xclipse_fw_boot(struct amdgpu_device *adev)
 #endif
 }
 
+/*
+ * Xclipse clock self-check (xclipse.c): time an IB of @n WRITE_DATA packets
+ * (CP and memory path work that scales with the G3D clock) on the GFX
+ * ring, end to end through its fence. Returns nanoseconds or an error.
+ * The caller makes sure nothing else uses the ring.
+ */
+s64 gfx_v10_0_xclipse_time_ib(struct amdgpu_device *adev, unsigned int n)
+{
+	struct amdgpu_ring *ring = &adev->gfx.gfx_ring[0];
+	struct dma_fence *f = NULL;
+	struct amdgpu_ib ib;
+	unsigned int index, i;
+	u64 gpu_addr;
+	ktime_t t0;
+	s64 ns;
+	long r;
+
+	memset(&ib, 0, sizeof(ib));
+	r = amdgpu_wb_get(adev, &index);
+	if (r)
+		return r;
+	gpu_addr = adev->wb.gpu_addr + (index * 4);
+
+	r = amdgpu_ib_get(adev, NULL, n * 5 * 4, AMDGPU_IB_POOL_DIRECT, &ib);
+	if (r)
+		goto err_wb;
+
+	for (i = 0; i < n; i++) {
+		ib.ptr[i * 5 + 0] = PACKET3(PACKET3_WRITE_DATA, 3);
+		/* confirm only the last write, so the CP streams the rest */
+		ib.ptr[i * 5 + 1] = WRITE_DATA_DST_SEL(5) |
+				    (i == n - 1 ? WR_CONFIRM : 0);
+		ib.ptr[i * 5 + 2] = lower_32_bits(gpu_addr);
+		ib.ptr[i * 5 + 3] = upper_32_bits(gpu_addr);
+		ib.ptr[i * 5 + 4] = i;
+	}
+	ib.length_dw = n * 5;
+
+	t0 = ktime_get();
+	r = amdgpu_ib_schedule(ring, 1, &ib, NULL, &f);
+	if (r)
+		goto err_ib;
+	r = dma_fence_wait_timeout(f, false, msecs_to_jiffies(10000));
+	ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+	if (r == 0)
+		r = -ETIMEDOUT;
+	else if (r > 0)
+		r = le32_to_cpu(adev->wb.wb[index]) == n - 1 ? 0 : -EINVAL;
+
+err_ib:
+	amdgpu_ib_free(&ib, NULL);
+	dma_fence_put(f);
+err_wb:
+	amdgpu_wb_free(adev, index);
+	return r ? r : ns;
+}
+
 /* job timeout without a GPU reset (xclipse.c): stop ME, PFP and MEC */
 void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev)
 {
@@ -10317,6 +10374,9 @@ static int gfx_v10_0_late_init(struct amdgpu_ip_block *ip_block)
 
 	if (!amdgpu_is_xclipse(adev))
 		return 0;
+
+	/* G3D clock, where sgpu sets its boot level (xclipse_clk_init()) */
+	xclipse_clk_init(adev);
 
 	r = amdgpu_ib_ring_tests(adev);
 	if (r) {

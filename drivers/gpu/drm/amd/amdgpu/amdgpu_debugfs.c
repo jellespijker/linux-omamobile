@@ -2147,7 +2147,7 @@ int amdgpu_debugfs_init(struct amdgpu_device *adev)
 			   &adev->pm.smu_debug_mask);
 
 	if (amdgpu_is_xclipse(adev))
-		xclipse_ih_debugfs_init(adev);
+		xclipse_debugfs_init(adev);
 
 	debugfs_create_x64("unique_id", 0444, root, &adev->unique_id);
 	debugfs_create_x8("unitid", 0444, root, &adev->unitid);
