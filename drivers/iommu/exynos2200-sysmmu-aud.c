@@ -29,6 +29,10 @@
  *   3  probe: as 2, but with an all-invalid table, so the master's first
  *      access must raise a page fault (or a page-table-walk fault) on the
  *      non-secure fault interrupt: proof that its requests reach the SysMMU
+ *   4  window: as 2, but IOVA 0x91000000..0x91ffffff (the stock RDMA buffer
+ *      window, vendor abox.h IOVA_RDMA_BUFFER_BASE) is unmapped until a
+ *      client maps a buffer there with exynos2200_sysmmu_aud_map_window();
+ *      tests whether the ABOX only forwards addresses in its DRAM window
  * In modes 2 and 3 the state dump before power off also reads out the TLB
  * and SBB entries as the vendor's dump_sysmmu_tlb_status() does.
  * Every access is logged; trace_delay_ms announces each one and waits.
@@ -56,6 +60,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -63,10 +68,11 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/soc/samsung/exynos2200-sysmmu-aud.h>
 
 static int mode;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0: read only (default), 1: bypass, 2: translate (static identity map of 0x80000000-0xffffffff), 3: translate with an empty table (fault probe)");
+MODULE_PARM_DESC(mode, "0: read only (default), 1: bypass, 2: translate (static identity map of 0x80000000-0xffffffff), 3: translate with an empty table (fault probe), 4: as 2 with the 0x91000000 window mapped by the client");
 
 static unsigned int trace_delay_ms;
 module_param(trace_delay_ms, uint, 0644);
@@ -76,7 +82,8 @@ MODULE_PARM_DESC(trace_delay_ms, "Announce each register access and wait this ma
 #define MODE_BYPASS	1
 #define MODE_TRANSLATE	2
 #define MODE_FAULT	3
-#define MODE_TRANSLATES(m)	((m) == MODE_TRANSLATE || (m) == MODE_FAULT)
+#define MODE_WINDOW	4
+#define MODE_TRANSLATES(m)	((m) >= MODE_TRANSLATE)
 /* faults logged before the interrupt is masked (a stalled master re-faults) */
 #define MAX_FAULTS	8
 
@@ -214,7 +221,15 @@ struct aud_sysmmu {
 	bool powered;
 	int irq;
 	unsigned int faults;
+
+	/* mode 4: serializes the window against resume and suspend */
+	struct mutex hw_lock;
+	phys_addr_t win_phys;
+	size_t win_size;
 };
+
+static DEFINE_MUTEX(aud_sysmmu_instance_lock);
+static struct aud_sysmmu *aud_sysmmu_instance;
 
 static void aud_sysmmu_trace(struct aud_sysmmu *s, const char *what,
 			     u32 off, const char *name)
@@ -461,8 +476,11 @@ static void aud_sysmmu_enable(struct aud_sysmmu *s)
 		dev_info(s->dev, "translate: enabled, table %pad is EMPTY: every access must fault (CTRL INT_ENABLE %u)\n",
 			 &s->pgtable_dma, !!(ctrl & BIT(2)));
 	else
-		dev_info(s->dev, "translate: enabled, table %pad identity-maps %#lx..%#llx\n",
-			 &s->pgtable_dma, WINDOW_START, WINDOW_END - 1);
+		dev_info(s->dev, "translate: enabled, table %pad identity-maps %#lx..%#llx%s\n",
+			 &s->pgtable_dma, WINDOW_START, WINDOW_END - 1,
+			 mode == MODE_WINDOW ? (s->win_size ?
+				", the 0x91000000 window remapped" :
+				", the 0x91000000 window unmapped (no map_window yet)") : "");
 }
 
 /* mode 2: __sysmmu_disable() */
@@ -493,6 +511,7 @@ static int aud_sysmmu_runtime_resume(struct device *dev)
 		dev_err(dev, "clocks: %d\n", err);
 		return err;
 	}
+	mutex_lock(&s->hw_lock);
 
 	ctrl = aud_sysmmu_dump(s, "at power on");
 	if (mode == MODE_BYPASS)
@@ -503,6 +522,7 @@ static int aud_sysmmu_runtime_resume(struct device *dev)
 	spin_lock_irqsave(&s->lock, flags);
 	s->powered = true;
 	spin_unlock_irqrestore(&s->lock, flags);
+	mutex_unlock(&s->hw_lock);
 	return 0;
 }
 
@@ -511,6 +531,7 @@ static int aud_sysmmu_runtime_suspend(struct device *dev)
 	struct aud_sysmmu *s = dev_get_drvdata(dev);
 	unsigned long flags;
 
+	mutex_lock(&s->hw_lock);
 	spin_lock_irqsave(&s->lock, flags);
 	s->powered = false;
 	spin_unlock_irqrestore(&s->lock, flags);
@@ -521,10 +542,72 @@ static int aud_sysmmu_runtime_suspend(struct device *dev)
 	if (s->enabled)
 		aud_sysmmu_disable(s);
 
+	mutex_unlock(&s->hw_lock);
 	clk_bulk_disable_unprepare(s->num_clks, s->clks);
 	dev_info(dev, "suspended\n");
 	return 0;
 }
+
+/*
+ * Mode 4: point the window's 1 MiB sections at @phys, unmap the rest of
+ * the window, and, if the SysMMU is translating, invalidate its TLBs as
+ * the vendor's samsung_sysmmu_iotlb_sync() path does (__sysmmu_tlb_invalidate_all()).
+ */
+int exynos2200_sysmmu_aud_map_window(phys_addr_t phys, size_t size, u32 *iova)
+{
+	struct aud_sysmmu *s;
+	unsigned int first = EXYNOS2200_SYSMMU_AUD_WINDOW >> SECT_ORDER;
+	unsigned int n = EXYNOS2200_SYSMMU_AUD_WINDOW_SIZE >> SECT_ORDER;
+	unsigned int i, used;
+	int err = 0;
+
+	mutex_lock(&aud_sysmmu_instance_lock);
+	s = aud_sysmmu_instance;
+	if (!s || mode != MODE_WINDOW) {
+		mutex_unlock(&aud_sysmmu_instance_lock);
+		pr_err("exynos2200-sysmmu-aud: map_window: needs the module loaded with mode=4\n");
+		return -ENODEV;
+	}
+	size = ALIGN(size, BIT(SECT_ORDER));
+	if (!IS_ALIGNED(phys, BIT(SECT_ORDER)) ||
+	    size > EXYNOS2200_SYSMMU_AUD_WINDOW_SIZE ||
+	    (size && phys + size > BIT_ULL(32 + PG_ENT_SHIFT))) {
+		dev_err(s->dev, "map_window: %pa + %#zx: not 1 MiB aligned or too large\n",
+			&phys, size);
+		mutex_unlock(&aud_sysmmu_instance_lock);
+		return -EINVAL;
+	}
+
+	mutex_lock(&s->hw_lock);
+	used = size >> SECT_ORDER;
+	for (i = 0; i < n; i++)
+		s->pgtable[first + i] = i < used ?
+			(u32)((phys + ((phys_addr_t)i << SECT_ORDER)) >> PG_ENT_SHIFT) | SECT_FLAG : 0;
+	/* the entries are in memory before the TLBs are invalidated */
+	wmb();
+	s->win_phys = size ? phys : 0;
+	s->win_size = size;
+	if (size)
+		dev_info(s->dev, "map_window: IOVA %#x..%#x -> physical %pa (entries [%#x..%#x] = %#010x..)\n",
+			 EXYNOS2200_SYSMMU_AUD_WINDOW,
+			 EXYNOS2200_SYSMMU_AUD_WINDOW + (u32)size - 1, &phys,
+			 first, first + used - 1, s->pgtable[first]);
+	else
+		dev_info(s->dev, "map_window: IOVA %#x..%#x unmapped\n",
+			 EXYNOS2200_SYSMMU_AUD_WINDOW,
+			 EXYNOS2200_SYSMMU_AUD_WINDOW + EXYNOS2200_SYSMMU_AUD_WINDOW_SIZE - 1);
+	if (s->enabled)
+		aud_sysmmu_write_all_vm(s, s->regs->all_inv, 0x1, "ALL_INV");
+	else
+		dev_info(s->dev, "map_window: SysMMU not enabled yet: no invalidation\n");
+	mutex_unlock(&s->hw_lock);
+	mutex_unlock(&aud_sysmmu_instance_lock);
+
+	if (iova)
+		*iova = EXYNOS2200_SYSMMU_AUD_WINDOW;
+	return err;
+}
+EXPORT_SYMBOL_GPL(exynos2200_sysmmu_aud_map_window);
 
 /*
  * The non-secure fault interrupt (stock SPI 77, interrupt 0). The vendor's
@@ -587,10 +670,14 @@ static int aud_sysmmu_build_table(struct aud_sysmmu *s)
 	}
 
 	memset(s->pgtable, 0, LV1TABLE_SIZE);
-	if (mode == MODE_TRANSLATE)
+	if (mode == MODE_TRANSLATE || mode == MODE_WINDOW)
 		for (pa = WINDOW_START; pa < WINDOW_END; pa += BIT(SECT_ORDER))
 			s->pgtable[pa >> SECT_ORDER] =
 				(u32)(pa >> PG_ENT_SHIFT) | SECT_FLAG;
+	/* mode 4: the RDMA window stays unmapped until map_window() */
+	if (mode == MODE_WINDOW)
+		memset(&s->pgtable[EXYNOS2200_SYSMMU_AUD_WINDOW >> SECT_ORDER], 0,
+		       (EXYNOS2200_SYSMMU_AUD_WINDOW_SIZE >> SECT_ORDER) * sizeof(u32));
 	/* the table is in memory before FLPT_BASE is written (vendor: pgtable_flush()) */
 	wmb();
 
@@ -692,14 +779,15 @@ static int aud_sysmmu_probe(struct platform_device *pdev)
 	struct resource *res;
 	int irq, err;
 
-	if (mode < MODE_READ || mode > MODE_FAULT)
-		return dev_err_probe(dev, -EINVAL, "mode %d: 0, 1, 2 or 3\n", mode);
+	if (mode < MODE_READ || mode > MODE_WINDOW)
+		return dev_err_probe(dev, -EINVAL, "mode %d: 0..4\n", mode);
 
 	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
 	s->dev = dev;
 	spin_lock_init(&s->lock);
+	mutex_init(&s->hw_lock);
 
 	s->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(s->base))
@@ -747,8 +835,13 @@ static int aud_sysmmu_probe(struct platform_device *pdev)
 		 &s->phys, mode,
 		 mode == MODE_BYPASS ? "bypass" :
 		 mode == MODE_TRANSLATE ? "translate" :
-		 mode == MODE_FAULT ? "fault probe" : "read only",
+		 mode == MODE_FAULT ? "fault probe" :
+		 mode == MODE_WINDOW ? "window" : "read only",
 		 s->num_clks, s->qos, s->num_tlb_props);
+
+	mutex_lock(&aud_sysmmu_instance_lock);
+	aud_sysmmu_instance = s;
+	mutex_unlock(&aud_sysmmu_instance_lock);
 	return 0;
 }
 
@@ -756,6 +849,9 @@ static void aud_sysmmu_remove(struct platform_device *pdev)
 {
 	struct aud_sysmmu *s = platform_get_drvdata(pdev);
 
+	mutex_lock(&aud_sysmmu_instance_lock);
+	aud_sysmmu_instance = NULL;
+	mutex_unlock(&aud_sysmmu_instance_lock);
 	if (!pm_runtime_status_suspended(&pdev->dev))
 		dev_warn(&pdev->dev, "removed while the AUD domain is in use\n");
 	aud_sysmmu_unlink(s);
