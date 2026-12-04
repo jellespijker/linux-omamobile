@@ -8,6 +8,7 @@ dtb-$(CONFIG_ARCH_EXYNOS) += \
 	exynos2200-r0s-bt.dtb		\
 	exynos2200-r0s-gpu.dtb		\
 	exynos2200-r0s-radio.dtb	\
+	exynos2200-r0s-radio-cpuidle.dtb \
 	exynos5433-tm2.dtb		\
 	exynos5433-tm2e.dtb		\
 	exynos7-espresso.dtb		\

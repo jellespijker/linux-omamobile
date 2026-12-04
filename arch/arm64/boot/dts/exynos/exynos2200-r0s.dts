@@ -26,8 +26,14 @@
 		/*
 		 * The stock bootloader's own arguments never reach this kernel:
 		 * it is started by an intermediate loader with this tree.
+		 *
+		 * SUSPEND: mem_sleep_default=s2idle. If the firmware offers PSCI
+		 * SYSTEM_SUSPEND, "mem" would mean "deep", and this kernel has
+		 * none of the SoC sleep sequence stock runs before it
+		 * (exynos-pm.c exynos_prepare_sys_powerdown(): PMU wakeup
+		 * masks, PMUCAL SYS_SLEEP), so nothing could wake the phone.
 		 */
-		bootargs = "console=tty0 panic=10 clk_ignore_unused pd_ignore_unused arm64.nomte arm64.nompam audit=0 quiet loglevel=3";
+		bootargs = "console=tty0 panic=10 clk_ignore_unused pd_ignore_unused arm64.nomte arm64.nompam audit=0 quiet loglevel=3 mem_sleep_default=s2idle";
 
 		framebuffer: framebuffer {
 			compatible = "simple-framebuffer";
@@ -346,7 +352,24 @@
  * entry and 56 to 93 million rejections per core. The cores then never
  * idle at all, which heats the phone. Leave them with WFI only until the
  * power-down path is understood.
+ *
+ * SUSPEND: the vendor kernel arms the firmware first (exynos-cpupm.c,
+ * notify_cpupm_init_to_el3()) and writes a power-mode hint to the PMU around
+ * every entry (pmucal_cpu_disable()/enable()); the suspend-param itself is
+ * stock's 0x10000. The cpupm node below does that; it stays disabled here
+ * and exynos2200-r0s-radio-cpuidle.dts turns it on with the idle states.
  */
+/ {
+	cpupm: cpupm@15870000 {
+		compatible = "samsung,exynos2200-cpupm";
+		/* PMU_INTR_GEN: GRP1_INTR_BID in flexpmu_cal_cpu_s5e9925.h */
+		reg = <0x0 0x15870000 0x0 0x2000>;
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		/* stock exynos-cpupm: cpu-state-spare-addr, in el3mon below */
+		samsung,cpu-state-spare-addr = <0xbffff054>;
+		status = "disabled";
+	};
+};
 &cpu0 {
 	/delete-property/ cpu-idle-states;
 };

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B) with Wi-Fi and the C2 idle state
+ *
+ * exynos2200-r0s-radio.dts plus the PSCI core power-down idle state (C2)
+ * and the firmware handshake it needs (cpupm node, exynos2200-cpupm
+ * driver). For testing: blacklist exynos2200_cpupm to boot with C2 still
+ * refused by the firmware, as before.
+ *
+ * Values from the stock device tree (firmware S901BXXSIFYI3, base0.dts
+ * /cpus/idle-states): arm,psci-suspend-param <0x10000> for all three, and
+ * entry/exit/min-residency in us of klein-cpu-sleep 70/160/2000 (cpu0-3),
+ * matterhorn-cpu-sleep 150/190/2500 (cpu4-6) and montblanc-cpu-sleep
+ * 235/220/3500 (cpu7). exynos2200.dtsi has the big and prime timings
+ * swapped and an exit latency of 170 for the little cores.
+ *
+ * local-timer-stop: stock runs its clockevents on the always-on MCT
+ * (mct_alive use-clockevent-only, the arch timer use-clocksource-only), so
+ * its states lack the property. Here the arch timer is each core's
+ * clockevent, and a powered-down core loses it, so the tick has to be
+ * handed to the broadcast timer (the MCT's global comparator).
+ */
+
+#include "exynos2200-r0s-radio.dts"
+
+&little_cpu_sleep {
+	entry-latency-us = <70>;
+	exit-latency-us = <160>;
+	min-residency-us = <2000>;
+	local-timer-stop;
+};
+
+&big_cpu_sleep {
+	entry-latency-us = <150>;
+	exit-latency-us = <190>;
+	min-residency-us = <2500>;
+	local-timer-stop;
+};
+
+&prime_cpu_sleep {
+	entry-latency-us = <235>;
+	exit-latency-us = <220>;
+	min-residency-us = <3500>;
+	local-timer-stop;
+};
+
+&cpu0 {
+	cpu-idle-states = <&little_cpu_sleep>;
+};
+
+&cpu1 {
+	cpu-idle-states = <&little_cpu_sleep>;
+};
+
+&cpu4 {
+	cpu-idle-states = <&big_cpu_sleep>;
+};
+
+&cpu5 {
+	cpu-idle-states = <&big_cpu_sleep>;
+};
+
+&cpu6 {
+	cpu-idle-states = <&big_cpu_sleep>;
+};
+
+&cpu7 {
+	cpu-idle-states = <&prime_cpu_sleep>;
+};
+
+&cpupm {
+	status = "okay";
+};
