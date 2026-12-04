@@ -49,6 +49,7 @@
 #include <linux/efi.h>
 #include "amdgpu.h"
 #include "amdgpu_bus.h"
+#include "xclipse.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_i2c.h"
 #include "atom.h"
@@ -2077,6 +2078,14 @@ static int amdgpu_device_ip_early_init(struct amdgpu_device *adev)
 		r = vi_set_ip_blocks(adev);
 		if (r)
 			return r;
+		break;
+	case CHIP_XCLIPSE920:
+		/* no IP discovery table: hard-coded IP list (xclipse.c) */
+		r = xclipse_set_ip_blocks(adev);
+		if (r) {
+			adev->num_ip_blocks = 0;
+			return r;
+		}
 		break;
 	default:
 		r = amdgpu_discovery_set_ip_blocks(adev);
