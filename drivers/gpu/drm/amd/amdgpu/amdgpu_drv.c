@@ -54,6 +54,7 @@
 #include "amdgpu_userq.h"
 #include "amdgpu_userq_fence.h"
 #include "../amdxcp/amdgpu_xcp_drv.h"
+#include "amdgpu_bus.h"
 
 /*
  * KMS wrapper.
@@ -2389,7 +2390,7 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
 	struct drm_device *ddev;
 	struct amdgpu_device *adev;
 	unsigned long flags = ent->driver_data;
-	int ret, retry = 0, i;
+	int ret, i;
 	bool supports_atomic = false;
 
 	if ((pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA ||
@@ -2430,11 +2431,10 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
 	if (!amdgpu_support_enabled(&pdev->dev, flags & AMD_ASIC_MASK))
 		return -ENODEV;
 
-	adev = devm_drm_dev_alloc(&pdev->dev, &amdgpu_kms_driver, typeof(*adev), ddev);
+	adev = amdgpu_drv_alloc(&pdev->dev);
 	if (IS_ERR(adev))
 		return PTR_ERR(adev);
 
-	adev->dev  = &pdev->dev;
 	adev->pdev = pdev;
 	ddev = adev_to_drm(adev);
 
@@ -2447,11 +2447,81 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
 
 	pci_set_drvdata(pdev, ddev);
 
+	ret = amdgpu_drv_probe_common(adev, flags);
+	if (ret)
+		goto err_pci;
+
+	if (adev->pm.rpm_mode != AMDGPU_RUNPM_NONE) {
+		pci_wake_from_d3(pdev, TRUE);
+
+		/*
+		 * For runpm implemented via BACO, PMFW will handle the
+		 * timing for BACO in and out:
+		 *   - put ASIC into BACO state only when both video and
+		 *     audio functions are in D3 state.
+		 *   - pull ASIC out of BACO state when either video or
+		 *     audio function is in D0 state.
+		 * Also, at startup, PMFW assumes both functions are in
+		 * D0 state.
+		 *
+		 * So if snd driver was loaded prior to amdgpu driver
+		 * and audio function was put into D3 state, there will
+		 * be no PMFW-aware D-state transition(D0->D3) on runpm
+		 * suspend. Thus the BACO will be not correctly kicked in.
+		 *
+		 * Via amdgpu_get_secondary_funcs(), the audio dev is put
+		 * into D0 state. Then there will be a PMFW-aware D-state
+		 * transition(D0->D3) on runpm suspend.
+		 */
+		if (amdgpu_device_supports_baco(adev) &&
+		    !(adev->flags & AMD_IS_APU) &&
+		    adev->asic_type >= CHIP_NAVI10)
+			amdgpu_get_secondary_funcs(adev);
+	}
+
+	return 0;
+
+err_pci:
+	pci_disable_device(pdev);
+	return ret;
+}
+
+/**
+ * amdgpu_drv_alloc - allocate the drm device of an amdgpu GPU on any bus
+ * @dev: the bus device (PCI or platform)
+ *
+ * The bus front end sets adev->pdev or adev->plat and the drvdata next.
+ */
+struct amdgpu_device *amdgpu_drv_alloc(struct device *dev)
+{
+	struct amdgpu_device *adev;
+
+	adev = devm_drm_dev_alloc(dev, &amdgpu_kms_driver, typeof(*adev), ddev);
+	if (IS_ERR(adev))
+		return adev;
+
+	adev->dev = dev;
+	return adev;
+}
+
+/**
+ * amdgpu_drv_probe_common - bring up and register an allocated amdgpu device
+ * @adev: device from amdgpu_drv_alloc(), with its bus fields set
+ * @flags: asic flags (asic_type | AMD_IS_APU ...)
+ *
+ * Everything amdgpu_pci_probe() did after enabling the PCI device, apart
+ * from the PCI-only wake and secondary-function handling.
+ */
+int amdgpu_drv_probe_common(struct amdgpu_device *adev, unsigned long flags)
+{
+	struct drm_device *ddev = adev_to_drm(adev);
+	int ret, retry = 0;
+
 	amdgpu_init_debug_options(adev);
 
 	ret = amdgpu_driver_load_kms(adev, flags);
 	if (ret)
-		goto err_pci;
+		return ret;
 
 retry_init:
 	ret = drm_dev_register(ddev, flags);
@@ -2461,16 +2531,16 @@ retry_init:
 		msleep(5000);
 		goto retry_init;
 	} else if (ret) {
-		goto err_pci;
+		return ret;
 	}
 
-	ret = amdgpu_xcp_dev_register(adev, ent);
+	ret = amdgpu_xcp_dev_register(adev, flags);
 	if (ret)
-		goto err_pci;
+		return ret;
 
 	ret = amdgpu_amdkfd_drm_client_create(adev);
 	if (ret)
-		goto err_pci;
+		return ret;
 
 	/*
 	 * 1. don't init fbdev on hw without DCE
@@ -2508,46 +2578,20 @@ retry_init:
 		pm_runtime_allow(ddev->dev);
 
 		pm_runtime_put_autosuspend(ddev->dev);
-
-		pci_wake_from_d3(pdev, TRUE);
-
-		/*
-		 * For runpm implemented via BACO, PMFW will handle the
-		 * timing for BACO in and out:
-		 *   - put ASIC into BACO state only when both video and
-		 *     audio functions are in D3 state.
-		 *   - pull ASIC out of BACO state when either video or
-		 *     audio function is in D0 state.
-		 * Also, at startup, PMFW assumes both functions are in
-		 * D0 state.
-		 *
-		 * So if snd driver was loaded prior to amdgpu driver
-		 * and audio function was put into D3 state, there will
-		 * be no PMFW-aware D-state transition(D0->D3) on runpm
-		 * suspend. Thus the BACO will be not correctly kicked in.
-		 *
-		 * Via amdgpu_get_secondary_funcs(), the audio dev is put
-		 * into D0 state. Then there will be a PMFW-aware D-state
-		 * transition(D0->D3) on runpm suspend.
-		 */
-		if (amdgpu_device_supports_baco(adev) &&
-		    !(adev->flags & AMD_IS_APU) &&
-		    adev->asic_type >= CHIP_NAVI10)
-			amdgpu_get_secondary_funcs(adev);
 	}
 
 	return 0;
-
-err_pci:
-	pci_disable_device(pdev);
-	return ret;
 }
 
-static void
-amdgpu_pci_remove(struct pci_dev *pdev)
+/**
+ * amdgpu_drv_remove_common - tear down what amdgpu_drv_probe_common() set up
+ * @adev: amdgpu device
+ *
+ * The bus front end disables the bus device afterwards.
+ */
+void amdgpu_drv_remove_common(struct amdgpu_device *adev)
 {
-	struct drm_device *dev = pci_get_drvdata(pdev);
-	struct amdgpu_device *adev = drm_to_adev(dev);
+	struct drm_device *dev = adev_to_drm(adev);
 
 	amdgpu_ras_eeprom_check_and_recover(adev);
 	amdgpu_xcp_dev_unplug(adev);
@@ -2561,6 +2605,15 @@ amdgpu_pci_remove(struct pci_dev *pdev)
 	}
 
 	amdgpu_driver_unload_kms(dev);
+}
+
+static void
+amdgpu_pci_remove(struct pci_dev *pdev)
+{
+	struct drm_device *dev = pci_get_drvdata(pdev);
+	struct amdgpu_device *adev = drm_to_adev(dev);
+
+	amdgpu_drv_remove_common(adev);
 
 	amdgpu_discovery_sysfs_early_fini(pdev);
 
@@ -2573,11 +2626,9 @@ amdgpu_pci_remove(struct pci_dev *pdev)
 	pci_wait_for_pending_transaction(pdev);
 }
 
-static void
-amdgpu_pci_shutdown(struct pci_dev *pdev)
+void amdgpu_drv_shutdown_common(struct amdgpu_device *adev)
 {
-	struct drm_device *dev = pci_get_drvdata(pdev);
-	struct amdgpu_device *adev = drm_to_adev(dev);
+	struct drm_device *dev = adev_to_drm(adev);
 
 	if (amdgpu_ras_intr_triggered())
 		return;
@@ -2596,6 +2647,14 @@ amdgpu_pci_shutdown(struct pci_dev *pdev)
 	amdgpu_device_prepare(dev);
 	amdgpu_device_suspend(dev, true);
 	adev->mp1_state = PP_MP1_STATE_NONE;
+}
+
+static void
+amdgpu_pci_shutdown(struct pci_dev *pdev)
+{
+	struct drm_device *dev = pci_get_drvdata(pdev);
+
+	amdgpu_drv_shutdown_common(drm_to_adev(dev));
 }
 
 static int amdgpu_pmops_prepare(struct device *dev)
@@ -3216,9 +3275,21 @@ static int __init amdgpu_init(void)
 			"reporting any bugs unrelated to overdrive.\n");
 	}
 
-	/* let modprobe override vga console setting */
-	return pci_register_driver(&amdgpu_kms_pci_driver);
+	r = amdgpu_platform_register();
+	if (r)
+		goto error_fini_kfd;
 
+	/* let modprobe override vga console setting */
+	r = pci_register_driver(&amdgpu_kms_pci_driver);
+	if (r)
+		goto error_unregister_platform;
+
+	return 0;
+
+error_unregister_platform:
+	amdgpu_platform_unregister();
+error_fini_kfd:
+	amdgpu_amdkfd_fini();
 error_fini_sync:
 	amdgpu_sync_fini();
 	return r;
@@ -3228,6 +3299,7 @@ static void __exit amdgpu_exit(void)
 {
 	amdgpu_amdkfd_fini();
 	pci_unregister_driver(&amdgpu_kms_pci_driver);
+	amdgpu_platform_unregister();
 	amdgpu_unregister_atpx_handler();
 	amdgpu_acpi_release();
 	amdgpu_sync_fini();

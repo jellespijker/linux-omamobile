@@ -172,8 +172,7 @@ int amdgpu_xcp_get_inst_details(struct amdgpu_xcp *xcp,
 				enum AMDGPU_XCP_IP_BLOCK ip,
 				uint32_t *inst_mask);
 
-int amdgpu_xcp_dev_register(struct amdgpu_device *adev,
-				const struct pci_device_id *ent);
+int amdgpu_xcp_dev_register(struct amdgpu_device *adev, unsigned long flags);
 void amdgpu_xcp_dev_unplug(struct amdgpu_device *adev);
 int amdgpu_xcp_open_device(struct amdgpu_device *adev,
 			   struct amdgpu_fpriv *fpriv,
