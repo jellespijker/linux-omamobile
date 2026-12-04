@@ -610,6 +610,7 @@ struct amdgpu_init_level {
 #define AMDGPU_MAX_DF_PERFMONS 4
 struct amdgpu_reset_domain;
 struct amdgpu_fru_info;
+struct amdgpu_bus_platform;
 
 enum amdgpu_enforce_isolation_mode {
 	AMDGPU_ENFORCE_ISOLATION_DISABLE = 0,
@@ -620,7 +621,10 @@ enum amdgpu_enforce_isolation_mode {
 
 struct amdgpu_device {
 	struct device			*dev;
+	/* NULL on a platform device: see amdgpu_bus.h before using it */
 	struct pci_dev			*pdev;
+	/* Set only on a platform device (amdgpu_platform.c) */
+	struct amdgpu_bus_platform	*plat;
 	/* The two ends of the physical PCIe link outside the device. */
 	struct pci_dev			*link_dev;
 	struct pci_dev			*link_partner;
