@@ -350,4 +350,8 @@ AMD_GPU_RAS_FULL_PATH := $(FULL_AMD_PATH)/ras
 include $(AMD_GPU_RAS_FULL_PATH)/Makefile
 amdgpu-y += $(AMD_GPU_RAS_FILES)
 
+# Samsung Xclipse 920
+amdgpu-$(CONFIG_DRM_AMDGPU_XCLIPSE_FW) += xclipse_fw.o
+obj-$(CONFIG_DRM_XCLIPSE_FWTEST) += xclipse_fwtest.o
+
 obj-$(CONFIG_DRM_AMDGPU)+= amdgpu.o
