@@ -153,6 +153,10 @@ struct abox_lite_dma *abox_lite_get_dma(struct abox_lite *abox, bool capture,
 struct abox_lite_uaif *abox_lite_get_uaif(struct abox_lite *abox,
 					  unsigned int id);
 
+/* Parking the DSP cores in a WFI loop, opt-in (abox-lite-cpu.c) */
+void abox_lite_cpu_enable(struct abox_lite *abox);
+void abox_lite_cpu_disable(struct abox_lite *abox);
+
 /* Signed firmware hand-off to the hypervisor (abox-lite-fw.c) */
 int abox_lite_fw_probe(struct abox_lite *abox, struct platform_device *pdev);
 void abox_lite_fw_enable(struct abox_lite *abox);

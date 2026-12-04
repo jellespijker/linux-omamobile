@@ -29,6 +29,8 @@
  *                   6 system power); 0 runs it all. A stopped sequence leaves
  *                   the block unusable for streams until the next resume.
  *  syspower         make the DRAM request (default on, as the vendor).
+ *  cpu_park,        (abox-lite-cpu.c) experiment: park the DSP cores in a
+ *  cpu_stop_after   WFI loop at the end of the enable sequence.
  *  fw_verify,       (abox-lite-fw.c) hand the stock signed calliope_sram.bin
  *  fw_stop_after    to the hypervisor between steps 5 and 6, once per boot,
  *                   for the AUD S2MPU; the DSP cores still stay off.
@@ -655,6 +657,13 @@ static int abox_lite_runtime_resume(struct device *dev)
 		dev_info(dev, "enable 6: system power request skipped (syspower=0)\n");
 	}
 
+	/*
+	 * 7. Optional, cpu_park=1 (abox-lite-cpu.c): the cores in a WFI loop,
+	 * where abox_enable() powers them (abox.c:3422-3423, after the DRAM
+	 * request).
+	 */
+	abox_lite_cpu_enable(abox);
+
 	abox->init_done = true;
 	return 0;
 
@@ -674,6 +683,10 @@ static int abox_lite_runtime_suspend(struct device *dev)
 	struct abox_lite *abox = dev_get_drvdata(dev);
 
 	dev_info(dev, "disable\n");
+
+	/* Parked cores off first, while the DRAM request still stands */
+	if (READ_ONCE(abox->powered))
+		abox_lite_cpu_disable(abox);
 
 	if (abox->syspower_on) {
 		/* abox.c:3454 abox_request_dram_on(false) */
