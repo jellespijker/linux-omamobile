@@ -1351,10 +1351,12 @@ static const struct samsung_mux_clock top_mux_clks[] __initconst = {
 	MUX(CLK_MOUT_CMU_CP_MPLL_CLK_USER, "mout_cmu_cp_mpll_clk_user",
 	    mout_cmu_cp_mpll_clk_user_parents, PLL_CON0_MUX_CP_MPLL_CLK_USER,
 	    4, 1),
-	MUX(CLK_MOUT_CMU_AUD_AUDIF0, "mout_cmu_aud_audif0",
-	    mout_cmu_aud_audif0_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF0, 0, 1),
-	MUX(CLK_MOUT_CMU_AUD_AUDIF1, "mout_cmu_aud_audif1",
-	    mout_cmu_aud_audif1_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF1, 0, 1),
+	MUX_F(CLK_MOUT_CMU_AUD_AUDIF0, "mout_cmu_aud_audif0",
+	      mout_cmu_aud_audif0_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF0, 0, 1,
+	      CLK_SET_RATE_PARENT, 0),
+	MUX_F(CLK_MOUT_CMU_AUD_AUDIF1, "mout_cmu_aud_audif1",
+	      mout_cmu_aud_audif1_p, CLK_CON_MUX_CLKCMU_AUD_AUDIF1, 0, 1,
+	      CLK_SET_RATE_PARENT, 0),
 	MUX(CLK_MOUT_CMU_AUD_CPU, "mout_cmu_aud_cpu", mout_cmu_aud_cpu_p,
 	    CLK_CON_MUX_CLKCMU_AUD_CPU, 0, 1),
 	MUX(CLK_MOUT_CMU_CPUCL0_DBG_NOC, "mout_cmu_cpucl0_dbg_noc",
@@ -4199,13 +4201,22 @@ AUD_UAIF_P(6, "mout_aud_audif1_user", "aud_ioclk_cdclk6");
  * request: the vendor ABOX driver selects them by rate (clk_set_rate() of
  * "mux" to the AUDIF rate for a clock master, to 100 MHz, the pad clock,
  * for a slave; abox_if.c: abox_uaif_hw_params()).
+ *
+ * The AUDIF0/1 USER muxes pass a rate request up through CMU_TOP's output
+ * mux to its AUDIF divider (CLK_SET_RATE_PARENT on both, not on the
+ * divider): the ABOX node's "audif" is the USER mux, while the vendor
+ * driver sets DIV_CLKCMU_AUD_AUDIF0 (stock "audif", abox.c:
+ * abox_register_bclk_usage(), 73.728 MHz). The shared PLLs above are never
+ * changed.
  */
 static const struct samsung_mux_clock aud_mux_clks[] __initconst = {
 	MUX(0, "mout_aud_pll", mout_aud_pll_p, PLL_CON0_PLL_AUD, 4, 1),
-	MUX(CLK_MOUT_AUD_AUDIF0_USER, "mout_aud_audif0_user",
-	    mout_aud_audif0_user_p, PLL_CON0_MUX_CLKCMU_AUD_AUDIF0_USER, 4, 1),
-	MUX(CLK_MOUT_AUD_AUDIF1_USER, "mout_aud_audif1_user",
-	    mout_aud_audif1_user_p, PLL_CON0_MUX_CLKCMU_AUD_AUDIF1_USER, 4, 1),
+	MUX_F(CLK_MOUT_AUD_AUDIF0_USER, "mout_aud_audif0_user",
+	      mout_aud_audif0_user_p, PLL_CON0_MUX_CLKCMU_AUD_AUDIF0_USER, 4, 1,
+	      CLK_SET_RATE_PARENT, 0),
+	MUX_F(CLK_MOUT_AUD_AUDIF1_USER, "mout_aud_audif1_user",
+	      mout_aud_audif1_user_p, PLL_CON0_MUX_CLKCMU_AUD_AUDIF1_USER, 4, 1,
+	      CLK_SET_RATE_PARENT, 0),
 	MUX(CLK_MOUT_AUD_CPU_USER, "mout_aud_cpu_user", mout_aud_cpu_user_p,
 	    PLL_CON0_MUX_CLKCMU_AUD_CPU_USER, 4, 1),
 	MUX(CLK_MOUT_AUD_NOC_USER, "mout_aud_noc_user", mout_aud_noc_user_p,
