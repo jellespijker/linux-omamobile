@@ -120,10 +120,18 @@ static int abox_lite_uaif_ctrl1(const struct abox_lite_uaif_cfg *cfg, u32 *ctrl1
 	return 0;
 }
 
+/*
+ * The clock role reaches a CPU DAI from its own point of view: ASoC flips
+ * a link's codec-centric dai_fmt for CPU DAIs and passes a DAI's own
+ * ext_fmt unflipped (soc-core.c: snd_soc_runtime_set_dai_fmt();
+ * audio-graph-card2 sets ext_fmt from "bitclock-master"/"frame-master" on
+ * the DAI's endpoint). So SND_SOC_DAIFMT_BP_FP means this UAIF drives
+ * both clocks (CTRL0 MODE 1); the vendor's CBS_CFS (abox_if.c:436-445)
+ * is the same thing in the old codec-centric naming.
+ */
 static bool abox_lite_uaif_is_master(unsigned int daifmt)
 {
-	/* The codec consumes both clocks: ABOX drives them (CTRL0 MODE 1) */
-	return (daifmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_CBC_CFC;
+	return (daifmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_BP_FP;
 }
 
 static void abox_lite_uaif_clocks_off(struct abox_lite_uaif *uaif)
@@ -351,17 +359,22 @@ static int abox_lite_uaif_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	};
 	u32 ctrl1;
 
+	/* This DAI's own role: BP_FP provider, BC_FC consumer; no mixed modes */
 	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
-	case SND_SOC_DAIFMT_CBC_CFC:
-	case SND_SOC_DAIFMT_CBP_CFP:
+	case SND_SOC_DAIFMT_BP_FP:
+	case SND_SOC_DAIFMT_BC_FC:
 		break;
 	default:
+		dev_err(uaif->dev, "UAIF%u: clock role %#x not supported\n",
+			uaif->id, fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK);
 		return -EINVAL;
 	}
 	/* Checked now, written at hw_params when the block is powered */
 	if (abox_lite_uaif_ctrl1(&cfg, &ctrl1))
 		return -EINVAL;
 	uaif->daifmt = fmt;
+	dev_info(uaif->dev, "UAIF%u: format %#x, ABOX clock %s\n", uaif->id, fmt,
+		 abox_lite_uaif_is_master(fmt) ? "provider" : "consumer");
 	return 0;
 }
 
@@ -399,9 +412,21 @@ static int abox_lite_uaif_startup(struct snd_pcm_substream *substream,
 	err = abox_lite_uaif_claim(uaif);
 	if (err)
 		return err;
+	/* A stream fits in the TDM frame: at most one channel per slot */
+	if (uaif->slots) {
+		err = snd_pcm_hw_constraint_minmax(substream->runtime,
+						   SNDRV_PCM_HW_PARAM_CHANNELS,
+						   1, uaif->slots);
+		if (err < 0)
+			goto err_release;
+	}
 	err = abox_lite_pm_get(uaif->abox);
 	if (err)
-		abox_lite_uaif_release(uaif);
+		goto err_release;
+	return 0;
+
+err_release:
+	abox_lite_uaif_release(uaif);
 	return err;
 }
 
@@ -440,7 +465,8 @@ static int abox_lite_uaif_hw_params(struct snd_pcm_substream *substream,
 		.rate = params_rate(params),
 		.slots = uaif->slots ?: params_channels(params),
 		.slot_width = uaif->slot_width ?: params_physical_width(params),
-		.bclk = uaif->sysclk,
+		/* mclk-fs is the bit clock; a consumer port takes the codec's */
+		.bclk = abox_lite_uaif_is_master(uaif->daifmt) ? uaif->sysclk : 0,
 	};
 	int err;
 
