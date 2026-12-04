@@ -13,10 +13,12 @@
  *   sgpu/nbio_v2_3.c                   the NBIO writes sgpu makes
  */
 #include <linux/delay.h>
+#include <linux/dma-fence.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <uapi/linux/kfd_ioctl.h>
+#include <drm/drm_drv.h>
 #if IS_ENABLED(CONFIG_ARM64)
 #include <linux/arm-smccc.h>
 #endif
@@ -28,6 +30,8 @@
 #include "gmc_v10_0.h"
 #include "gfx_v10_0.h"
 #include "amdgpu_bus.h"
+#include "amdgpu_job.h"
+#include "amdgpu_ring.h"
 #include "xclipse.h"
 #include "xclipse_fw.h"
 
@@ -384,6 +388,58 @@ int xclipse_load_firmware(struct amdgpu_device *adev)
 #else
 	return -ENODEV;
 #endif
+}
+
+/*
+ * GPU job timeout. There is no GPU reset on this chip yet (sgpu's
+ * MARINER_GOPHER reset, a GC hard reset through the secure monitor and a
+ * new firmware start, is not ported). Instead of the full recovery, which
+ * can only fail and leaves the device without schedulers:
+ *
+ * 1. Process the ring's fence and log what the CP and the interrupt path
+ *    look like, so a busy GPU and a lost interrupt can be told apart.
+ * 2. Give the job XCLIPSE_LATE_MS more. If it has completed (a long job,
+ *    not a hang), carry on: the scheduler takes the job back.
+ * 3. Otherwise the CP is stuck: halt it so it stops touching memory, fail
+ *    every outstanding fence of the ring (-ETIME for the job, -ECANCELED for
+ *    the rest, so user space sees an error and can restart), refuse new
+ *    submissions (accel_working, CS returns -EBUSY) and tell user space the
+ *    device needs rebinding (drm wedged event). Unload and reload amdgpu,
+ *    or reboot, to use the GPU again.
+ */
+#define XCLIPSE_LATE_MS		500
+
+bool xclipse_job_timedout(struct amdgpu_ring *ring, struct amdgpu_job *job)
+{
+	struct amdgpu_device *adev = ring->adev;
+	struct dma_fence *hw = job->hw_fence ? &job->hw_fence->base : NULL;
+
+	amdgpu_fence_process(ring);
+	dev_err(adev->dev,
+		"xclipse: %s timeout: fence in memory %u, processed %u, emitted %u; rptr %#llx wptr %#llx; CP_STAT %#x GRBM_STATUS %#x GRBM_STATUS2 %#x; IH rptr %u wptr %#x\n",
+		ring->name, le32_to_cpu(*ring->fence_drv.cpu_addr),
+		atomic_read(&ring->fence_drv.last_seq), ring->fence_drv.sync_seq,
+		amdgpu_ring_get_rptr(ring), amdgpu_ring_get_wptr(ring),
+		RREG32_SOC15(GC, 0, mmCP_STAT), RREG32_SOC15(GC, 0, mmGRBM_STATUS),
+		RREG32_SOC15(GC, 0, mmGRBM_STATUS2), adev->irq.ih.rptr,
+		/* GIH_RB_WPTR, 0x2f44 in GC segment 1 (gc_10_4_0_offset.h) */
+		RREG32(adev->reg_offset[GC_HWIP][0][1] + 0x2f44));
+
+	if (hw && (dma_fence_is_signaled(hw) ||
+		   dma_fence_wait_timeout(hw, false,
+					  msecs_to_jiffies(XCLIPSE_LATE_MS)) > 0)) {
+		dev_warn(adev->dev, "xclipse: %s: the job completed late; no hang, carrying on\n",
+			 ring->name);
+		return true;
+	}
+
+	dev_err(adev->dev, "xclipse: %s is hung and this chip has no GPU reset: halting the CP, failing outstanding work; reload amdgpu or reboot\n",
+		ring->name);
+	adev->accel_working = false;
+	gfx_v10_0_xclipse_halt_cp(adev);
+	amdgpu_fence_driver_force_completion(ring, hw);
+	drm_dev_wedged_event(adev_to_drm(adev), DRM_WEDGE_RECOVERY_REBIND, NULL);
+	return true;
 }
 
 /**

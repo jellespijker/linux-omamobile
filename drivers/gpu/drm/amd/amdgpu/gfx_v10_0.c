@@ -5704,6 +5704,12 @@ static int gfx_v10_0_xclipse_fw_boot(struct amdgpu_device *adev)
 #endif
 }
 
+/* job timeout without a GPU reset (xclipse.c): stop ME, PFP and MEC */
+void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev)
+{
+	gfx_v10_0_cp_enable(adev, false);
+}
+
 static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev)
 {
 	unsigned int i;

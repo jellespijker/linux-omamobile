@@ -28,6 +28,7 @@
 #include <drm/drm_drv.h>
 
 #include "amdgpu.h"
+#include "xclipse.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_reset.h"
 #include "amdgpu_dev_coredump.h"
@@ -118,6 +119,10 @@ static enum drm_gpu_sched_stat amdgpu_job_timedout(struct drm_sched_job *s_job)
 			s_job->sched->name);
 		goto exit;
 	}
+
+	/* Samsung Xclipse 920: no GPU reset, see xclipse_job_timedout() */
+	if (amdgpu_is_xclipse(adev) && xclipse_job_timedout(ring, job))
+		goto exit;
 
 	dev_err(adev->dev, "ring %s timeout, signaled seq=%u, emitted seq=%u\n",
 		job->base.sched->name, atomic_read(&ring->fence_drv.last_seq),
