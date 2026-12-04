@@ -208,6 +208,12 @@
 				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 			};
 
+			/* gph5-2, the second sensor enable: pull-up 3 as the hub */
+			chub_sensor_io_en: chub-sensor-io-en-pins {
+				samsung,pins = "gph5-2";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+			};
+
 			/* The same pads in the hub's I2C functions (fw 0x16978) */
 			chub_i2c3_bus: chub-i2c3-bus-pins {
 				samsung,pins = "gph1-2", "gph1-3";
@@ -246,6 +252,31 @@
 		regulator-always-on;
 	};
 
+	/*
+	 * CHUB pin 22 (gph5-2): output low in the hub's board pin table (fw
+	 * 0x16978 entry 13), driven high with pull-up 3 by its sensor power
+	 * routine (fw 0x3f6e/0x3f76) right after pin 24 went high and the
+	 * bus pads were set up; then the routine waits 150 ms (fw 0x3fba)
+	 * before its I3C init (fw 0xc8a6) and first sensor access. Nothing
+	 * drives it low again (the power-off routine at fw 0x441a only parks
+	 * pins 8-11), so: an enable after the supply (a load switch, level
+	 * shifter or the sensors' VDDIO) [inferred]. S1 left it an input and
+	 * every chip NACKed. Same low-then-high as pin 24.
+	 */
+	sensor_io: regulator-chub-sensors-io {
+		compatible = "regulator-fixed";
+		regulator-name = "chub_sensor_io";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gph5 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&sensor_ldo>;
+		startup-delay-us = <150000>;
+		pinctrl-0 = <&chub_sensor_io_en>;
+		pinctrl-names = "default";
+		regulator-always-on;
+	};
+
 	/* I3C_CHUB's pads (the hub's I3C channel 0): LSM6DSO */
 	i2c_chub_imu: i2c-chub-imu {
 		compatible = "i2c-gpio";
@@ -262,7 +293,7 @@
 			compatible = "st,lsm6dso";
 			reg = <0x6a>;
 			vdd-supply = <&sensor_ldo>;
-			vddio-supply = <&sensor_ldo>;
+			vddio-supply = <&sensor_io>;
 			status = "disabled";
 		};
 	};
@@ -282,7 +313,7 @@
 			compatible = "asahi-kasei,ak09918";
 			reg = <0x0c>;
 			vdd-supply = <&sensor_ldo>;
-			vid-supply = <&sensor_ldo>;
+			vid-supply = <&sensor_io>;
 			status = "disabled";
 		};
 
@@ -290,7 +321,7 @@
 			compatible = "st,lps22hh";
 			reg = <0x5d>;
 			vdd-supply = <&sensor_ldo>;
-			vddio-supply = <&sensor_ldo>;
+			vddio-supply = <&sensor_io>;
 			status = "disabled";
 		};
 	};
