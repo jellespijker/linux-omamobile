@@ -26,6 +26,10 @@
 #define ABOX_LITE_QCHANNEL_DISABLE	0x0048	/* one bit per enum qchannel */
 /* enum qchannel (abox.h:322-340): ABOX_BCLK_UAIF0 = 2 ... ABOX_BCLK_UAIF6 = 8 */
 #define ABOX_LITE_QCH_BCLK_UAIF(n)	BIT(2 + (n))
+#define ABOX_LITE_QCH_ACLK		BIT(1)	/* ABOX_ACLK */
+#define ABOX_LITE_QCH_XCLK(n)		BIT(18 + (n))	/* ABOX_XCLK0..2 */
+#define ABOX_LITE_TICK_DIV_RATIO	0x0050	/* soc_4.h:30, never written by the AP */
+#define ABOX_LITE_TICK_GEN		0x0054	/* soc_4.h:31, never written by the AP */
 
 /*
  * Routing (soc_4.h:32-40, 67-107): ROUTE_UAIF_SPK, 8 bits per UAIF from
@@ -76,6 +80,13 @@
 /* SIFS count value: one register per SIFS, bits 23:0 (soc_4.h:136-142, 251-256) */
 #define ABOX_LITE_SPUS_SIFS_CNT(k)	(0x02a0 + (k) * 4)
 #define ABOX_LITE_SIFS_CNT_MASK		GENMASK(23, 0)
+/* Flush (soc_4.h:131, 216-235; abox.c: abox_cleanup_spus_flush()) */
+#define ABOX_LITE_SPUS_CTRL_FLUSH	0x0270
+#define ABOX_LITE_MIXP_LD_FLUSH		BIT(29)
+#define ABOX_LITE_MIXP_FLUSH		BIT(28)
+#define ABOX_LITE_STMIX_LD_FLUSH	BIT(13)
+#define ABOX_LITE_STMIX_FLUSH		BIT(12)
+#define ABOX_LITE_SIFS_FLUSH(k)		BIT((k) - 1)	/* k = 1..6 */
 /* DUMMY_START controls (soc_4.h:143, 257-272) */
 #define ABOX_LITE_SPUS_LATENCY_CTRL0	0x02d0
 
@@ -113,6 +124,7 @@
 
 /* Sidetone control (soc_4.h:985, 1019-1059) */
 #define ABOX_LITE_SIDETONE_CTRL		0xb000
+#define ABOX_LITE_SDTN_OUT_BITWIDTH	GENMASK(6, 5)	/* width / 8 - 1 */
 
 /*
  * UAIF, relative to the UAIF's block (0x0c00 + 0x20 n on 4.0.1;
@@ -120,6 +132,8 @@
  */
 #define ABOX_LITE_UAIF_CTRL0		0x00
 #define ABOX_LITE_UAIF_CTRL1		0x04
+#define ABOX_LITE_UAIF_CTRL2		0x08
+#define ABOX_LITE_UAIF_STATUS		0x1c	/* 4.0.1: ERROR_OF_MIC 1, ERROR_OF_SPK 0 */
 /* CTRL0 */
 #define ABOX_LITE_START_FIFO_DIFF_MIC	GENMASK(31, 28)
 #define ABOX_LITE_START_FIFO_DIFF_SPK	GENMASK(27, 24)
@@ -145,13 +159,17 @@
  * WDMA 0x3000 + 0x100 n; soc_4.h:602-834).
  */
 #define ABOX_LITE_DMA_CTRL		0x00
+#define ABOX_LITE_DMA_BUF_CTRL		0x04	/* BUF_UPDATE / RESTART bit 0 */
 #define ABOX_LITE_DMA_BUF_STR		0x08
 #define ABOX_LITE_DMA_BUF_END		0x0c
 #define ABOX_LITE_DMA_BUF_OFFSET	0x10
 #define ABOX_LITE_DMA_STR_POINT		0x14
 #define ABOX_LITE_DMA_VOL_FACTOR	0x18
 #define ABOX_LITE_DMA_BIT_CTRL		0x24
+#define ABOX_LITE_DMA_SBANK_LIMIT	0x20
+#define ABOX_LITE_DMA_RAW_CNT		0x2c
 #define ABOX_LITE_DMA_STATUS		0x30
+#define ABOX_LITE_DMA_STATUS_ADD	0x38	/* current address 30:0 */
 #define ABOX_LITE_DMA_BLOCK_SIZE	0x100
 /* CTRL */
 #define ABOX_LITE_DMA_AXCACHE		GENMASK(31, 28)

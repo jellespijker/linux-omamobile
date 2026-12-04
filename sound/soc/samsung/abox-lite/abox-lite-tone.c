@@ -94,6 +94,43 @@ static bool hold;
 module_param(hold, bool, 0444);
 MODULE_PARM_DESC(hold, "Below stage 6, keep the state until rmmod");
 
+static bool diag;
+module_param(diag, bool, 0444);
+MODULE_PARM_DESC(diag, "Stages 5 and 6: dump the path's registers before the start, after it and after 500 ms (reads only)");
+
+/*
+ * Fix candidates for "RDMA0 PROGRESS but no data" (A2 run 2057), one per
+ * run, all off by default. Each is applied after stage 4 and before
+ * RDMA0 is enabled.
+ */
+static bool fix_buf_update;
+module_param(fix_buf_update, bool, 0444);
+MODULE_PARM_DESC(fix_buf_update, "Write RDMA0 BUF_CTRL BUF_UPDATE (bit 0) after the buffer registers");
+
+static bool fix_sidetone_width;
+module_param(fix_sidetone_width, bool, 0444);
+MODULE_PARM_DESC(fix_sidetone_width, "SIDETONE_CTRL OUT_BITWIDTH = slot width (STMIX output width, as format_put_ipc)");
+
+static bool fix_spus_flush;
+module_param(fix_spus_flush, bool, 0444);
+MODULE_PARM_DESC(fix_spus_flush, "Flush MIXP, STMIX and SIFS1-6 before the start (abox_cleanup_spus_flush)");
+
+static int fix_axcache = -1;
+module_param(fix_axcache, int, 0444);
+MODULE_PARM_DESC(fix_axcache, "RDMA0 AXCACHE 0-15 instead of the vendor default 0xb (-1: default)");
+
+static bool fix_burst1;
+module_param(fix_burst1, bool, 0444);
+MODULE_PARM_DESC(fix_burst1, "RDMA0 BURST_LEN 1 instead of 4 (abox_rdma.c small-bank/sync value)");
+
+static bool fix_qch_bus;
+module_param(fix_qch_bus, bool, 0444);
+MODULE_PARM_DESC(fix_qch_bus, "Disable the ACLK and XCLK0-2 Q-channels (keep the bus/DMA master clocks requested) during the run");
+
+static unsigned int fix_sifs_cnt;
+module_param(fix_sifs_cnt, uint, 0444);
+MODULE_PARM_DESC(fix_sifs_cnt, "SIFS0 count value instead of 0 (767: abox_cmpnt.c set_cnt_val() for 73.728 MHz, 4 x 32 bit, 48 kHz)");
+
 /* sin(2 pi k / 48) in Q31 */
 static const s32 tone_sine[TONE_CYCLE] = {
 	0, 280302863, 555809667, 821806413,
@@ -133,6 +170,7 @@ struct tone {
 	bool uaif_setup;
 	bool routed;
 	bool dma_setup;
+	bool qch_bus;
 };
 
 static struct tone tone;
@@ -175,6 +213,128 @@ static void tone_sample(struct tone *t, const char *what, unsigned int n,
 	}
 }
 
+static const struct {
+	unsigned int reg;
+	const char *name;
+} tone_diag_regs[] = {
+	{ ABOX_LITE_SYSPOWER_CTRL, "SYSPOWER_CTRL" },
+	{ ABOX_LITE_SYSPOWER_STATUS, "SYSPOWER_STATUS" },
+	{ ABOX_LITE_DYN_CLOCK_OFF, "DYN_CLOCK_OFF" },
+	{ ABOX_LITE_DYN_CLOCK_OFF1, "DYN_CLOCK_OFF1" },
+	{ ABOX_LITE_DYN_CLOCK_OFF2, "DYN_CLOCK_OFF2" },
+	{ ABOX_LITE_QCHANNEL_DISABLE, "QCHANNEL_DISABLE" },
+	{ ABOX_LITE_TICK_DIV_RATIO, "TICK_DIV_RATIO" },
+	{ ABOX_LITE_TICK_GEN, "TICK_GEN" },
+	{ ABOX_LITE_ROUTE_CTRL0, "ROUTE_CTRL0" },
+	{ ABOX_LITE_SPUS_CTRL_FC0, "SPUS_CTRL_FC0" },
+	{ ABOX_LITE_SPUS_MIXP_FORMAT, "SPUS_CTRL_MIXP_FORMAT" },
+	{ ABOX_LITE_SPUS_SIFS_CH_CTRL0, "SPUS_CTRL_SIFS_CH_CTRL0" },
+	{ ABOX_LITE_SPUS_SIFS_CNT(0), "SPUS_CTRL_SIFS_CNT0" },
+	{ ABOX_LITE_SPUS_LATENCY_CTRL0, "SPUS_LATENCY_CTRL0" },
+	{ ABOX_LITE_SPUS_LATENCY_CTRL0 + 4, "SPUS_LATENCY_CTRL1" },
+	{ ABOX_LITE_SPUS_SBANK_RDMA(0), "SPUS_SBANK_RDMA0" },
+	{ ABOX_LITE_SPUS_SBANK_MIXP, "SPUS_SBANK_MIXP" },
+	{ ABOX_LITE_SPUS_SBANK_STMIX, "SPUS_SBANK_STMIX" },
+	{ 0x0c20 + ABOX_LITE_UAIF_CTRL0, "UAIF1_CTRL0" },
+	{ 0x0c20 + ABOX_LITE_UAIF_CTRL1, "UAIF1_CTRL1" },
+	{ 0x0c20 + ABOX_LITE_UAIF_CTRL2, "UAIF1_CTRL2" },
+	{ 0x0c20 + ABOX_LITE_UAIF_STATUS, "UAIF1_STATUS" },
+	{ 0x1000 + ABOX_LITE_DMA_CTRL, "RDMA0_CTRL0" },
+	{ 0x1000 + ABOX_LITE_DMA_BUF_CTRL, "RDMA0_BUF_CTRL" },
+	{ 0x1000 + ABOX_LITE_DMA_BUF_STR, "RDMA0_BUF_STR" },
+	{ 0x1000 + ABOX_LITE_DMA_BUF_END, "RDMA0_BUF_END" },
+	{ 0x1000 + ABOX_LITE_DMA_BUF_OFFSET, "RDMA0_BUF_OFFSET" },
+	{ 0x1000 + ABOX_LITE_DMA_STR_POINT, "RDMA0_STR_POINT" },
+	{ 0x1000 + ABOX_LITE_DMA_VOL_FACTOR, "RDMA0_VOL_FACTOR" },
+	{ 0x1000 + ABOX_LITE_DMA_SBANK_LIMIT, "RDMA0_SBANK_LIMIT" },
+	{ 0x1000 + ABOX_LITE_DMA_BIT_CTRL, "RDMA0_BIT_CTRL" },
+	{ 0x1000 + ABOX_LITE_DMA_RAW_CNT, "RDMA0_RAW_CNT" },
+	{ 0x1000 + ABOX_LITE_DMA_STATUS, "RDMA0_STATUS" },
+	{ 0x1000 + ABOX_LITE_DMA_STATUS_ADD, "RDMA0_STATUS_ADD" },
+	{ ABOX_LITE_SIDETONE_CTRL, "SIDETONE_CTRL" },
+};
+
+/* Read-only register dump of the path (abox_soc_4.h registers) */
+static void tone_diag(struct tone *t, const char *when)
+{
+	unsigned int i;
+	u32 val;
+	int err;
+
+	if (!diag)
+		return;
+	for (i = 0; i < ARRAY_SIZE(tone_diag_regs); i++) {
+		err = abox_lite_diag_read(t->abox, tone_diag_regs[i].reg, &val);
+		dev_info(t->dev, "diag %s: %#06x %-24s %#010x%s\n", when,
+			 tone_diag_regs[i].reg, tone_diag_regs[i].name, val,
+			 err ? " (not read)" : "");
+	}
+}
+
+/* The fix candidates, after stage 4, before RDMA0 starts */
+static void tone_fixes(struct tone *t)
+{
+	struct abox_lite *abox = t->abox;
+	u32 ctrl = t->rdma->ctrl;
+
+	if (fix_buf_update) {
+		/* soc_4.h ABOX_DMA_BUF_UPDATE; no vendor AP code writes it (firmware's) */
+		dev_info(t->dev, "fix: RDMA0 BUF_CTRL BUF_UPDATE\n");
+		abox_lite_write(abox, 0x1000 + ABOX_LITE_DMA_BUF_CTRL, BIT(0),
+				"RDMA0 BUF_CTRL");
+	}
+	if (fix_sidetone_width) {
+		/* abox_cmpnt.c:456-459 format_put_ipc() for SET_SIFS0_FORMAT */
+		dev_info(t->dev, "fix: SIDETONE_CTRL OUT_BITWIDTH %u bit\n", TONE_SLOT_WIDTH);
+		abox_lite_write(abox, ABOX_LITE_SIDETONE_CTRL,
+				FIELD_PREP(ABOX_LITE_SDTN_OUT_BITWIDTH, TONE_SLOT_WIDTH / 8 - 1),
+				"SIDETONE_CTRL");
+	}
+	if (fix_spus_flush) {
+		/* abox.c: abox_cleanup_spus_flush() (4.0.0 cleanup) */
+		dev_info(t->dev, "fix: SPUS flush\n");
+		abox_lite_write(abox, ABOX_LITE_SPUS_CTRL_FLUSH,
+				ABOX_LITE_MIXP_LD_FLUSH | ABOX_LITE_MIXP_FLUSH |
+				ABOX_LITE_STMIX_LD_FLUSH | ABOX_LITE_STMIX_FLUSH |
+				ABOX_LITE_SIFS_FLUSH(1) | ABOX_LITE_SIFS_FLUSH(2) |
+				ABOX_LITE_SIFS_FLUSH(3) | ABOX_LITE_SIFS_FLUSH(4) |
+				ABOX_LITE_SIFS_FLUSH(5) | ABOX_LITE_SIFS_FLUSH(6),
+				"SPUS_CTRL_FLUSH");
+	}
+	if (fix_axcache >= 0 && fix_axcache <= 15) {
+		dev_info(t->dev, "fix: RDMA0 AXCACHE %#x\n", fix_axcache);
+		ctrl = (ctrl & ~ABOX_LITE_DMA_AXCACHE) |
+		       FIELD_PREP(ABOX_LITE_DMA_AXCACHE, fix_axcache);
+	}
+	if (fix_burst1) {
+		dev_info(t->dev, "fix: RDMA0 BURST_LEN 1\n");
+		ctrl = (ctrl & ~ABOX_LITE_DMA_BURST_LEN) |
+		       FIELD_PREP(ABOX_LITE_DMA_BURST_LEN, 1);
+	}
+	if (ctrl != t->rdma->ctrl) {
+		abox_lite_write(abox, 0x1000 + ABOX_LITE_DMA_CTRL, ctrl, "RDMA0 CTRL");
+		t->rdma->ctrl = ctrl;
+	}
+	if (fix_qch_bus) {
+		/* enum qchannel (abox.h:322-340); the vendor writes only BCLK_UAIFn and CCLK_ACP */
+		dev_info(t->dev, "fix: Q-channels ACLK, XCLK0-2 disabled\n");
+		abox_lite_update(abox, ABOX_LITE_QCHANNEL_DISABLE,
+				 ABOX_LITE_QCH_ACLK | ABOX_LITE_QCH_XCLK(0) |
+				 ABOX_LITE_QCH_XCLK(1) | ABOX_LITE_QCH_XCLK(2),
+				 ABOX_LITE_QCH_ACLK | ABOX_LITE_QCH_XCLK(0) |
+				 ABOX_LITE_QCH_XCLK(1) | ABOX_LITE_QCH_XCLK(2),
+				 "QCHANNEL_DISABLE bus");
+		t->qch_bus = true;
+	}
+	if (fix_sifs_cnt) {
+		/* abox_cmpnt.c:3264-3307 sifsx_cnt_val(), set_cnt_val() */
+		dev_info(t->dev, "fix: SIFS0 count %u\n", fix_sifs_cnt);
+		abox_lite_write(abox, ABOX_LITE_SPUS_SIFS_CNT(TONE_SIFS),
+				fix_sifs_cnt & ABOX_LITE_SIFS_CNT_MASK,
+				"SPUS_CTRL_SIFS_CNT0");
+	}
+}
+
 /* abox.c: abox_cleanup_sifs_cnt_val(), the per-SIFS part, for SIFS0/RDMA0 */
 static void tone_errata(struct tone *t)
 {
@@ -194,6 +354,7 @@ static void tone_play(struct tone *t)
 	size_t total = 0, pos, last = 0;
 	unsigned int frame_bytes = channels * width / 8;
 	ktime_t start, now;
+	bool diag_done;
 	s64 us;
 	u32 status;
 	int err;
@@ -206,12 +367,15 @@ static void tone_play(struct tone *t)
 	if (errata)
 		tone_errata(t);
 
+	tone_diag(t, "before start");
 	dev_info(t->dev, "stage 6: RDMA0 enable, %u ms at -%u dBFS, slots %#x\n",
 		 duration_ms, level_db, slot_mask);
 	err = abox_lite_dma_start(t->rdma, true);
 	start = ktime_get();
 	if (err)
 		dev_err(t->dev, "stage 6: RDMA0 did not start (no PROGRESS)\n");
+	tone_diag(t, "after start");
+	diag_done = false;
 
 	do {
 		msleep(50);
@@ -222,6 +386,10 @@ static void tone_play(struct tone *t)
 		last = pos;
 		dev_info(t->dev, "stage 6: %lld ms: STATUS %#010x, position %zu\n",
 			 ktime_ms_delta(now, start), status, pos);
+		if (!diag_done && ktime_ms_delta(now, start) >= 500) {
+			tone_diag(t, "500 ms");
+			diag_done = true;
+		}
 	} while (ktime_ms_delta(now, start) < duration_ms);
 
 	us = ktime_us_delta(now, start);
@@ -229,6 +397,7 @@ static void tone_play(struct tone *t)
 		 total, us, us ? div64_u64((u64)total * USEC_PER_SEC, (u64)us * frame_bytes) : 0);
 
 	abox_lite_dma_stop(t->rdma, true);
+	tone_diag(t, "after stop");
 	abox_lite_uaif_enable(t->uaif, false, false);
 	dev_info(t->dev, "stage 6: tone stopped\n");
 }
@@ -238,6 +407,14 @@ static void tone_undo(struct tone *t)
 	if (t->dma_setup && READ_ONCE(t->abox->powered))
 		abox_lite_dma_stop(t->rdma, true);
 	t->dma_setup = false;
+	if (t->qch_bus && READ_ONCE(t->abox->powered)) {
+		usleep_range(10000, 11000);
+		abox_lite_update(t->abox, ABOX_LITE_QCHANNEL_DISABLE,
+				 ABOX_LITE_QCH_ACLK | ABOX_LITE_QCH_XCLK(0) |
+				 ABOX_LITE_QCH_XCLK(1) | ABOX_LITE_QCH_XCLK(2), 0,
+				 "QCHANNEL_DISABLE bus");
+	}
+	t->qch_bus = false;
 	if (t->routed)
 		abox_lite_unroute_playback(t->abox, TONE_RDMA, TONE_SIFS, TONE_UAIF);
 	t->routed = false;
@@ -351,9 +528,13 @@ static int tone_run(struct tone *t)
 	if (stop_after < 5)
 		return 0;
 
+	tone_fixes(t);
+
 	if (stop_after == 5) {
 		dev_info(t->dev, "stage 5: RDMA0 enable with UAIF1 off\n");
+		tone_diag(t, "before start");
 		err = abox_lite_dma_start(t->rdma, true);
+		tone_diag(t, "after start");
 		tone_sample(t, "stage 5", 5, 20);
 		abox_lite_dma_stop(t->rdma, true);
 		dev_info(t->dev, "stage 5: done%s\n", err ? " (no PROGRESS)" : "");
@@ -393,6 +574,9 @@ static int __init tone_init(void)
 	dev_info(t->dev, "stage 0: RDMA0 and UAIF1 found; stop_after=%u duration_ms=%u level=-%u dBFS slot_mask=%#x %ux%u errata=%d hold=%d\n",
 		 stop_after, duration_ms, level_db, slot_mask, channels, width,
 		 errata, hold);
+	dev_info(t->dev, "stage 0: diag=%d fix_buf_update=%d fix_sidetone_width=%d fix_spus_flush=%d fix_axcache=%d fix_burst1=%d fix_qch_bus=%d fix_sifs_cnt=%u\n",
+		 diag, fix_buf_update, fix_sidetone_width, fix_spus_flush,
+		 fix_axcache, fix_burst1, fix_qch_bus, fix_sifs_cnt);
 	if (!stop_after)
 		return 0;
 
