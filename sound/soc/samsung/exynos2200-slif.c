@@ -65,6 +65,9 @@
  * 5 in hw_params and 6-7 when the capture is unmuted (prepare).
  *
  * Differences from the vendor driver, each on purpose:
+ *  - CONFIG_MASTER WS_MODE (bit 20) is set (0x0010200b for the UAIF6 link):
+ *    without it UAIF6 never received a frame on the phone; the vendor's
+ *    VTS-side Serial LIF reference sets it (see slif_sfr_regs[]).
  *  - vts_clk_aud_set_rate(5) in slif_soc_dma_en() sets rates of the VTS
  *    driver's own clocks (stock vts node: clk_sys, dmic_if, dmic_sync), which
  *    feed the VTS DMIC_IF blocks and not this path; the binding has none of
@@ -168,6 +171,7 @@ MODULE_PARM_DESC(test_micbias, "debugfs test: switch the microphone bias on at s
 #define SLIF_CONFIG_MASTER		0x104
 #define SLIF_CONFIG_SLAVE		0x108
 #define  SLIF_CONFIG_BCLK_POLAR		BIT(24)
+#define  SLIF_CONFIG_WS_MODE		BIT(20)
 #define  SLIF_CONFIG_WS_POLAR		BIT(8)
 #define  SLIF_CONFIG_OP_D		GENMASK(4, 3)
 #define  SLIF_CONFIG_OP_C		GENMASK(2, 0)
@@ -256,7 +260,16 @@ struct slif_reg {
 
 static const struct slif_reg slif_sfr_regs[SFR_NUM] = {
 	[SFR_CTRL]		= { SLIF_CTRL, 0x0, 0x0 },
-	[SFR_CONFIG_MASTER]	= { SLIF_CONFIG_MASTER, 0x2010, 0x2010 },
+	/*
+	 * WS_MODE (bit 20) set: the vendor's AUD driver never sets it, but
+	 * without it UAIF6 (dsp_a) never saw a frame on the phone, and with it
+	 * all three microphones recorded (2026-12-04). The vendor's VTS-side
+	 * Serial LIF reference sets it too: CONFIG_MASTER 0x00102009 in the
+	 * commented sfr_slif_vts writes of V vts/vts.c. For this link the
+	 * register reads 0x0010200b from stage 5.
+	 */
+	[SFR_CONFIG_MASTER]	= { SLIF_CONFIG_MASTER, 0x2010,
+				    0x2010 | SLIF_CONFIG_WS_MODE },
 	[SFR_CONFIG_SLAVE]	= { SLIF_CONFIG_SLAVE, 0x2010, 0x2010 },
 	[SFR_CONFIG_DONE]	= { SLIF_CONFIG_DONE, 0x0, 0x0 },
 	[SFR_INPUT_EN]		= { SLIF_INPUT_EN, 0x0, 0x0 },
