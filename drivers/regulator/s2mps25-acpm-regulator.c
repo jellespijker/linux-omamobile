@@ -40,7 +40,9 @@
 /* S2MPS25_REG_CHIP_ID and S2MPS26_REG_CHIP_ID, on the common page */
 #define S2MPS2X_REG_CHIP_ID		0x0e
 
-/* S2MPS25_REG_LDO28M_CTRL */
+/* S2MPS25_REG_LDO23M_CTRL, S2MPS25_REG_LDO25M_CTRL, S2MPS25_REG_LDO28M_CTRL */
+#define S2MPS25_REG_LDO23M_CTRL		0xcf
+#define S2MPS25_REG_LDO25M_CTRL		0xd1
 #define S2MPS25_REG_LDO28M_CTRL		0xd4
 /* S2MPS26_REG_LDO17S_CTRL */
 #define S2MPS26_REG_LDO17S_CTRL		0xec
@@ -154,10 +156,16 @@ static const struct regulator_ops s2mps2x_ldo_ops = {
 }
 
 /*
- * LDO28M is one of the vendor driver's "IV" LDOs: S2MPS25_LDO_MIN2
- * (1500000) and S2MPS25_LDO_STEP2 (12500), so 1.8 V is selector 24.
+ * LDO23M, LDO25M and LDO28M are in the vendor driver's voltage group 2
+ * (LDO_DESC(..., 2, _REG(_LDOxxM_CTRL), 2, ...) in s2mps25_regulator.c):
+ * S2MPS25_LDO_MIN2 (1500000) and S2MPS25_LDO_STEP2 (12500), so 1.8 V is
+ * selector 24. LDO23M and LDO25M feed the rear light sensor (stock
+ * vbus_1p8-supply and vdd_1p8-supply of als_rear@29); LDO23M is also the
+ * NFC controller's pvdd in stock.
  */
 static const struct regulator_desc s2mps25_descs[] = {
+	S2MPS2X_LDO("LDO23M", "ldo23", S2MPS25_REG_LDO23M_CTRL, 1500000, 12500),
+	S2MPS2X_LDO("LDO25M", "ldo25", S2MPS25_REG_LDO25M_CTRL, 1500000, 12500),
 	S2MPS2X_LDO("LDO28M", "ldo28", S2MPS25_REG_LDO28M_CTRL, 1500000, 12500),
 };
 
@@ -233,11 +241,15 @@ static int s2mps2x_probe(struct platform_device *pdev)
 			 desc->min_uV +
 			 FIELD_GET(S2MPS2X_LDO_VSEL_MASK, val) * desc->uV_step);
 
+		/*
+		 * One rail that fails to register (a voltage outside its
+		 * constraints, say) must not take the others down with it:
+		 * its consumers simply never find their supply.
+		 */
 		rdev = devm_regulator_register(dev, desc, &config);
 		if (IS_ERR(rdev))
-			return dev_err_probe(dev, PTR_ERR(rdev),
-					     "failed to register %s\n",
-					     desc->name);
+			dev_err(dev, "failed to register %s: %pe\n",
+				desc->name, rdev);
 	}
 
 	return 0;
