@@ -195,7 +195,10 @@ static const char * const exynos_pd_seq_block_names[] = {
  * (pmucal_rae_wait()); COND_WRITE is a WRITE done only if the bits cond_mask
  * of cond_reg equal cond_val; SET_ATOMIC writes val to the PMU register's
  * "set bits" alias, reg | 0xc000 (pmucal_set_bit_atomic(), registers below
- * 0x4000 only); DELAY waits val microseconds.
+ * 0x4000 only); DELAY waits val microseconds. Only in a vendor "save" list
+ * (exynos2200_pmucal_save() and exynos2200_pmucal_restore()): SAVE_RESTORE
+ * is read before power-off and written back after power-on; CHECK_SKIP skips
+ * the next step of the restore if the bits of mask equal val.
  */
 enum exynos_pd_seq_op {
 	EXYNOS_PD_SEQ_WRITE,
@@ -203,6 +206,8 @@ enum exynos_pd_seq_op {
 	EXYNOS_PD_SEQ_COND_WRITE,
 	EXYNOS_PD_SEQ_SET_ATOMIC,
 	EXYNOS_PD_SEQ_DELAY,
+	EXYNOS_PD_SEQ_SAVE_RESTORE,
+	EXYNOS_PD_SEQ_CHECK_SKIP,
 };
 
 #define EXYNOS_PD_SEQ_ATOMIC_SET		0xc000
@@ -224,10 +229,27 @@ struct exynos_pd_seq {
 
 struct exynos_pm_domain;
 
+/* The vendor pmucal sequences of a domain run by exynos2200_pmucal_power() */
+struct exynos_pd_pmucal {
+	const struct exynos_pd_seq *on;
+	unsigned int num_on;
+	const struct exynos_pd_seq *cmu_init;
+	unsigned int num_cmu_init;
+	const struct exynos_pd_seq *save;
+	unsigned int num_save;
+	const struct exynos_pd_seq *off;
+	unsigned int num_off;
+	/* Smallest sizes of the CMU and system register syscons */
+	resource_size_t cmu_size;
+	resource_size_t sysreg_size;
+};
+
 struct exynos_pm_domain_config {
 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
 	u32 local_pwr_cfg;
 	u32 smc_offset;
+	/* The firmware call takes the access controller's own address */
+	bool smc_at_ac;
 	bool use_parent_regmap;
 	/* How long to wait for the status, zero for the 1 ms default */
 	unsigned int status_timeout_us;
@@ -243,6 +265,7 @@ struct exynos_pm_domain_config {
 	const struct exynos_pd_seq *off_seq;
 	unsigned int num_off_seq;
 	/* A domain with a power sequence of its own, and what it needs */
+	const struct exynos_pd_pmucal *pmucal;
 	int (*power)(struct exynos_pm_domain *pd, bool power_on);
 	int (*probe)(struct exynos_pm_domain *pd);
 };
@@ -268,6 +291,8 @@ struct exynos_pm_domain {
 	bool evt11;
 	bool saved_valid;
 	u32 saved[3];
+	/* Exynos 2200 pmucal domains: one value per entry of the save list */
+	u32 *save_buf;
 };
 
 static int exynos_pd_access_controller_power_id(struct exynos_pm_domain *pd,
@@ -276,7 +301,7 @@ static int exynos_pd_access_controller_power_id(struct exynos_pm_domain *pd,
 {
 	struct arm_smccc_res res;
 
-	if (!pd->ac_pa || !pd->cfg->smc_offset)
+	if (!pd->ac_pa || (!pd->cfg->smc_offset && !pd->cfg->smc_at_ac))
 		return 0;
 
 	arm_smccc_smc(EXYNOS_SMC_CMD_PREPARE_PD_ONOFF,
@@ -798,6 +823,9 @@ static int exynos_pd_run_ops(struct exynos_pm_domain *pd, const char *what,
 				 s->val);
 			fsleep(s->val);
 			break;
+		default:
+			err = -EINVAL;
+			break;
 		}
 
 		if (err) {
@@ -1259,6 +1287,635 @@ static const struct exynos_pm_domain_config exynos2200_g3d_cfg = {
 	.probe			= exynos2200_g3d_probe,
 };
 
+/*
+ * Exynos 2200 (s5e9925), the audio block AUD (ABOX, its DMA engines and
+ * serial ports, the audio SysMMU, the serial LIF) and the voice-trigger
+ * block VTS (CMU_VTS, the microphone pads): stock pd_aud@15861880
+ * (cal_id = <0xb1380000>, PD_AUD, need_smc = <0x18d10204>, cmu_id =
+ * <0x18c00000>) and pd_vts@15863080 (cal_id = <0xb1380017>, PD_VTS,
+ * need_smc = <0x15322000>, cmu_id = <0x15300000>).
+ *
+ * Every register and value is from the vendor kernel for this SoC
+ * (GPL-2.0), drivers/soc/samsung/cal-if/s5e9925/pmucal/
+ * flexpmu_cal_local_s5e9925.h: aud_on, aud_cmu_init, aud_save, aud_off,
+ * vts_on, vts_cmu_init, vts_save, vts_off. There is no revision variant of
+ * them (s5e9925_cal_data_init() in cal_data.c replaces only the G3D
+ * sequences). The order is that of pmucal_local_enable() and
+ * pmucal_local_disable() (cal-if/pmucal/pmucal_local.c, with
+ * CONFIG_PMUCAL_CMU_INIT=y):
+ *
+ *  on:  the "on" sequence (the PMU's CONFIGURATION and STATUS); the
+ *       firmware call that restores the block's TrustZone access controller
+ *       and the hypervisor call that restores its S2MPU, if the hypervisor
+ *       lists the domain (exynos_pd_tz_restore() in
+ *       exynos-pd/exynos-pd_el3.c, exynos_pd_restore_s2mpu() in
+ *       exynos-s2mpu.c); then, at the first power-on of a domain that was
+ *       off when the driver started, "cmu_init", else the restore of the
+ *       registers saved at the last power-off (pmucal_rae_restore_seq() in
+ *       pmucal_rae.c).
+ *  off: the save of those registers (pmucal_rae_save_seq(); the vendor's
+ *       PMUCAL_READ entries, debug reads of the Q-channel status, are left
+ *       out); the firmware and hypervisor calls that save the access
+ *       controller and the S2MPU (exynos_pd_tz_save()); the "off" sequence.
+ *
+ * aud_cmu_init starts with a handshake on the PMU's SPARE_CTRL (set bits
+ * 0x6 through the register's "set bits" alias, wait for bit 6 to clear), as
+ * g3dcore_cmu_init does, then sets CMU_AUD's muxes and dividers, its USER
+ * muxes, CONTROLLER_OPTION (0xf1 << 24, the CMU's automatic clock gating)
+ * and two SYSREG_AUD registers. The block registers are reached through
+ * two syscons: "samsung,cmu-syscon" (CMU_AUD at 0x18c00000, CMU_VTS at
+ * 0x15300000) and "samsung,sysreg" (SYSREG_AUD at 0x18c10000, SYSREG_VTS at
+ * 0x15310000). The access controller is "samsung,dtzpc": for AUD
+ * D_TZPC_AUD at 0x18d10000, need_smc minus the 0x204 of HSI1 and G3D; for
+ * VTS need_smc itself, 0x15322000, which does not follow that pattern.
+ *
+ * Bring-up: the domains are never switched off unless audio_off_allowed is
+ * set, as for G3D; seq_stop_after and trace_delay_ms apply as for G3D.
+ */
+static bool audio_off_allowed;
+module_param(audio_off_allowed, bool, 0644);
+MODULE_PARM_DESC(audio_off_allowed,
+		 "Exynos 2200: let the AUD and VTS domains be switched off (bring-up)");
+
+/*
+ * Pasted here, not passed on to G3D_SEQ(): an argument passed on would be
+ * macro-expanded first, and WRITE is a macro (linux/kernel.h).
+ */
+#define PD_SEQ(_op, _name, _blk, _reg, _mask, _val)			\
+	{								\
+		.block = EXYNOS_PD_SEQ_##_blk, .reg = (_reg),		\
+		.mask = (_mask), .val = (_val),				\
+		.op = EXYNOS_PD_SEQ_##_op, .name = (_name),		\
+	}
+
+/* An entry of a vendor "save" list: read at power-off, written back at on */
+#define PD_SAVE(_name, _blk, _reg)					\
+	PD_SEQ(SAVE_RESTORE, _name, _blk, _reg, U32_MAX, 0)
+
+/* aud_on */
+static const struct exynos_pd_seq exynos2200_aud_on_seq[] = {
+	PD_SEQ(WRITE, "AUD_CONFIGURATION", PMU, 0x1880, BIT(0), 0x1),
+	PD_SEQ(WAIT, "AUD_STATUS", PMU, 0x1884, BIT(0), 0x1),
+};
+
+/* aud_cmu_init */
+static const struct exynos_pd_seq exynos2200_aud_cmu_init_seq[] = {
+	PD_SEQ(SET_ATOMIC, "SPARE_CTRL", PMU, 0x3c14, U32_MAX, 0x6),
+	PD_SEQ(WAIT, "SPARE_CTRL", PMU, 0x3c14, BIT(6), 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_DSIF", CMU, 0x1008, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_PCMC", CMU, 0x1010, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_SCLK", CMU, 0x1014, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_SERIAL_LIF", CMU, 0x1018, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_SERIAL_LIF_CORE", CMU, 0x101c, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF0", CMU, 0x1020, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF1", CMU, 0x1024, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF2", CMU, 0x1028, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF3", CMU, 0x102c, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF4", CMU, 0x1030, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF5", CMU, 0x1034, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF6", CMU, 0x1038, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_CLKAUD_HSI0_NOC", CMU, 0x1800, 0x1f, 0x7),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_CPU_ACP", CMU, 0x1804, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_CLK_AUD_MCLK", CMU, 0x1808, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_CNT", CMU, 0x1810, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_DSIF", CMU, 0x1824, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_PCMC", CMU, 0x1830, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_SERIAL_LIF", CMU, 0x1838, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_SERIAL_LIF_CORE", CMU, 0x183c, 0x1f, 0x8),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF0", CMU, 0x1840, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF1", CMU, 0x1844, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF2", CMU, 0x1848, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF3", CMU, 0x184c, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF4", CMU, 0x1850, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF5", CMU, 0x1854, 0x1f, 0x2),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_AUD_UAIF6", CMU, 0x1858, 0x1f, 0x2),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKCMU_AUD_AUDIF0_USER", CMU, 0x0600, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKCMU_AUD_AUDIF1_USER", CMU, 0x0610, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLK_AUD_RCO_USER", CMU, 0x0660, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CP_PCMC_CLK_USER", CMU, 0x0670, BIT(4), 0x0),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKVTS_AUD_DMIC0_USER", CMU, 0x0640, BIT(4), 0x0),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKVTS_AUD_DMIC1_USER", CMU, 0x0650, BIT(4), 0x0),
+	PD_SEQ(WRITE, "AUD_CMU_AUD_CONTROLLER_OPTION", CMU, 0x0800, 0xff000000, 0xf1000000),
+	PD_SEQ(WRITE, "AUD_HCHGEN_CLKMUX", CMU, 0x0850, BIT(0), 0x1),
+	PD_SEQ(WRITE, "BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104, U32_MAX, 0xffffffff),
+	PD_SEQ(WRITE, "MEMCLK", SYSREG, 0x0108, BIT(0), 0x0),
+};
+
+/* aud_save, without the PMUCAL_READ entries */
+static const struct exynos_pd_seq exynos2200_aud_save_seq[] = {
+	PD_SAVE("PLL_LOCKTIME_PLL_AUD", CMU, 0x0000),
+	PD_SAVE("PLL_CON2_PLL_AUD", CMU, 0x0108),
+	PD_SAVE("PLL_CON4_PLL_AUD", CMU, 0x0110),
+	PD_SAVE("PLL_CON5_PLL_AUD", CMU, 0x0114),
+	PD_SAVE("PLL_CON6_PLL_AUD", CMU, 0x0118),
+	PD_SAVE("PLL_CON7_PLL_AUD", CMU, 0x011c),
+	PD_SAVE("PLL_CON8_PLL_AUD", CMU, 0x0120),
+	PD_SAVE("CLK_CON_DIV_CLKAUD_HSI0_NOC", CMU, 0x1800),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_CPU_ACP", CMU, 0x1804),
+	PD_SAVE("CLK_CON_DIV_CLK_AUD_MCLK", CMU, 0x1808),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_AUDIF", CMU, 0x180c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_CNT", CMU, 0x1810),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_CPU_ACLK", CMU, 0x1814),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_CPU_PCLKDBG", CMU, 0x1818),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_DSIF", CMU, 0x1824),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_NOC", CMU, 0x1828),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_NOCP", CMU, 0x182c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_PCMC", CMU, 0x1830),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_SERIAL_LIF", CMU, 0x1838),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_SERIAL_LIF_CORE", CMU, 0x183c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF0", CMU, 0x1840),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF1", CMU, 0x1844),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF2", CMU, 0x1848),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF3", CMU, 0x184c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF4", CMU, 0x1850),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF5", CMU, 0x1854),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_AUD_UAIF6", CMU, 0x1858),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_AUDIF", CMU, 0x1000),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_CPU", CMU, 0x1004),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_DSIF", CMU, 0x1008),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_NOC", CMU, 0x100c),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_PCMC", CMU, 0x1010),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_SCLK", CMU, 0x1014),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_SERIAL_LIF", CMU, 0x1018),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_SERIAL_LIF_CORE", CMU, 0x101c),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF0", CMU, 0x1020),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF1", CMU, 0x1024),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF2", CMU, 0x1028),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF3", CMU, 0x102c),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF4", CMU, 0x1030),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF5", CMU, 0x1034),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_AUD_UAIF6", CMU, 0x1038),
+	PD_SAVE("CLK_CON_MUX_MUX_HCHGEN_CLK_AUD_CPU", CMU, 0x103c),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_AUD_AUDIF0_USER", CMU, 0x0600),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_AUD_AUDIF1_USER", CMU, 0x0610),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_AUD_CPU_USER", CMU, 0x0620),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_AUD_NOC_USER", CMU, 0x0630),
+	PD_SAVE("PLL_CON0_MUX_CLKVTS_AUD_DMIC0_USER", CMU, 0x0640),
+	PD_SAVE("PLL_CON0_MUX_CLKVTS_AUD_DMIC1_USER", CMU, 0x0650),
+	PD_SAVE("PLL_CON0_MUX_CLK_AUD_RCO_USER", CMU, 0x0660),
+	PD_SAVE("PLL_CON0_MUX_CP_PCMC_CLK_USER", CMU, 0x0670),
+	PD_SAVE("PLL_CON3_PLL_AUD", CMU, 0x010c),
+	PD_SEQ(CHECK_SKIP, "PLL_CON3_PLL_AUD", CMU, 0x010c, BIT(31), 0x0),
+	PD_SEQ(WAIT, "PLL_CON3_PLL_AUD", CMU, 0x010c, BIT(29), 0x20000000),
+	PD_SAVE("PLL_CON0_PLL_AUD", CMU, 0x0100),
+	PD_SAVE("PLL_CON1_PLL_AUD", CMU, 0x0104),
+	PD_SAVE("AUD_HCHGEN_CLKMUX", CMU, 0x0850),
+	PD_SAVE("DMYQCH_CON_ABOX_QCH_CPU", CMU, 0x3000),
+	PD_SAVE("DMYQCH_CON_DFTMUX_AUD_QCH", CMU, 0x3004),
+	PD_SAVE("DMYQCH_CON_DMIC_AUD0_QCH_DMIC", CMU, 0x3008),
+	PD_SAVE("DMYQCH_CON_DMIC_AUD1_QCH_DMIC", CMU, 0x300c),
+	PD_SAVE("DMYQCH_CON_DMIC_AUD2_QCH_DMIC", CMU, 0x3010),
+	PD_SAVE("QCH_CON_SERIAL_LIF_QCH_BCLK", CMU, 0x3014),
+	PD_SAVE("QCH_CON_ABOX_QCH_ACLK", CMU, 0x3080),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK0", CMU, 0x3084),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK1", CMU, 0x3088),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK2", CMU, 0x308c),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK3", CMU, 0x3090),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK4", CMU, 0x3094),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK5", CMU, 0x3098),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK6", CMU, 0x309c),
+	PD_SAVE("QCH_CON_ABOX_QCH_BCLK_DSIF", CMU, 0x30a0),
+	PD_SAVE("QCH_CON_ABOX_QCH_C2A0", CMU, 0x30a4),
+	PD_SAVE("QCH_CON_ABOX_QCH_C2A1", CMU, 0x30a8),
+	PD_SAVE("QCH_CON_ABOX_QCH_CCLK_ASB", CMU, 0x30ac),
+	PD_SAVE("QCH_CON_ABOX_QCH_CNT", CMU, 0x30b0),
+	PD_SAVE("QCH_CON_ABOX_QCH_CPU0", CMU, 0x30b4),
+	PD_SAVE("QCH_CON_ABOX_QCH_CPU1", CMU, 0x30b8),
+	PD_SAVE("QCH_CON_ABOX_QCH_CPU2", CMU, 0x30bc),
+	PD_SAVE("QCH_CON_ABOX_QCH_L2", CMU, 0x30c0),
+	PD_SAVE("QCH_CON_ABOX_QCH_NEON0", CMU, 0x30c4),
+	PD_SAVE("QCH_CON_ABOX_QCH_NEON1", CMU, 0x30c8),
+	PD_SAVE("QCH_CON_ABOX_QCH_NEON2", CMU, 0x30cc),
+	PD_SAVE("QCH_CON_ABOX_QCH_PCMC_CLK", CMU, 0x30d0),
+	PD_SAVE("QCH_CON_ABOX_QCH_XCLK0", CMU, 0x30d4),
+	PD_SAVE("QCH_CON_ABOX_QCH_XCLK1", CMU, 0x30d8),
+	PD_SAVE("QCH_CON_ABOX_QCH_XCLK2", CMU, 0x30dc),
+	PD_SAVE("QCH_CON_AUD_CMU_AUD_QCH", CMU, 0x30e0),
+	PD_SAVE("QCH_CON_BAAW_D_AUDCHUBVTS_QCH", CMU, 0x30e4),
+	PD_SAVE("QCH_CON_DMIC_AUD0_QCH_PCLK", CMU, 0x30e8),
+	PD_SAVE("QCH_CON_DMIC_AUD1_QCH_PCLK", CMU, 0x30ec),
+	PD_SAVE("QCH_CON_DMIC_AUD2_QCH_PCLK", CMU, 0x30f0),
+	PD_SAVE("QCH_CON_D_TZPC_AUD_QCH", CMU, 0x30f4),
+	PD_SAVE("QCH_CON_LH_QDI_SI_D_AUD_QCH", CMU, 0x30f8),
+	PD_SAVE("QCH_CON_MAILBOX_AUD0_QCH", CMU, 0x30fc),
+	PD_SAVE("QCH_CON_MAILBOX_AUD1_QCH", CMU, 0x3100),
+	PD_SAVE("QCH_CON_MAILBOX_AUD2_QCH", CMU, 0x3104),
+	PD_SAVE("QCH_CON_MAILBOX_AUD3_QCH", CMU, 0x3108),
+	PD_SAVE("QCH_CON_PPMU_AUD_QCH", CMU, 0x310c),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_AUD_CPU0_SW_RESET_QCH", CMU, 0x3110),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_AUD_CPU1_SW_RESET_QCH", CMU, 0x3114),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_AUD_CPU2_SW_RESET_QCH", CMU, 0x3118),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_AUD_CPU_PCLKDBG_QCH", CMU, 0x311c),
+	PD_SAVE("QCH_CON_SERIAL_LIF_QCH_ACLK", CMU, 0x3120),
+	PD_SAVE("QCH_CON_SERIAL_LIF_QCH_PCLK", CMU, 0x3124),
+	PD_SAVE("QCH_CON_SLH_AST_SI_G_PPMU_AUD_QCH", CMU, 0x3128),
+	PD_SAVE("QCH_CON_SLH_AXI_MI_LD_HSI0AUD_QCH", CMU, 0x312c),
+	PD_SAVE("QCH_CON_SLH_AXI_MI_P_AUD_QCH", CMU, 0x3130),
+	PD_SAVE("QCH_CON_SLH_AXI_SI_LD_AUDHSI0_QCH", CMU, 0x3134),
+	PD_SAVE("QCH_CON_SLH_AXI_SI_LP_AUDCHUBVTS_QCH", CMU, 0x3138),
+	PD_SAVE("QCH_CON_SMMU_AUD_QCH_S1", CMU, 0x313c),
+	PD_SAVE("QCH_CON_SMMU_AUD_QCH_S2", CMU, 0x3140),
+	PD_SAVE("QCH_CON_SYSREG_AUD_QCH", CMU, 0x3144),
+	PD_SAVE("QCH_CON_TREX_AUD_QCH", CMU, 0x3148),
+	PD_SAVE("QCH_CON_VGEN_LITE_AUD_QCH", CMU, 0x314c),
+	PD_SAVE("QCH_CON_WDT_AUD_QCH", CMU, 0x3150),
+	PD_SAVE("QCH_CON_ABOX_QCH_ACLK_ACP", CMU, 0x315c),
+	PD_SAVE("QCH_CON_ABOX_QCH_ACLK_ASB", CMU, 0x3160),
+	PD_SAVE("QCH_CON_ABOX_QCH_CCLK_ACP", CMU, 0x3164),
+	PD_SAVE("QCH_CON_DMAILBOX_AUD_QCH_ACLK", CMU, 0x3168),
+	PD_SAVE("QCH_CON_DMAILBOX_AUD_QCH_CCLK", CMU, 0x316c),
+	PD_SAVE("QCH_CON_DMAILBOX_AUD_QCH_PCLK", CMU, 0x3170),
+	PD_SAVE("QCH_CON_LH_AXI_MI_PERI_ASB_QCH", CMU, 0x3174),
+	PD_SAVE("QCH_CON_LH_AXI_SI_PERI_ASB_QCH", CMU, 0x3178),
+	PD_SAVE("QCH_CON_SERIAL_LIF_QCH_CCLK", CMU, 0x317c),
+	PD_SAVE("MEMPG_CON_ABOX_0", CMU, 0x3018),
+	PD_SAVE("MEMPG_CON_ABOX_1", CMU, 0x301c),
+	PD_SAVE("MEMPG_CON_ABOX_10", CMU, 0x3020),
+	PD_SAVE("MEMPG_CON_ABOX_15", CMU, 0x3024),
+	PD_SAVE("MEMPG_CON_ABOX_16", CMU, 0x3028),
+	PD_SAVE("MEMPG_CON_ABOX_17", CMU, 0x302c),
+	PD_SAVE("MEMPG_CON_ABOX_2", CMU, 0x3030),
+	PD_SAVE("MEMPG_CON_ABOX_3", CMU, 0x3034),
+	PD_SAVE("MEMPG_CON_ABOX_4", CMU, 0x3038),
+	PD_SAVE("MEMPG_CON_ABOX_5", CMU, 0x303c),
+	PD_SAVE("MEMPG_CON_ABOX_6", CMU, 0x3040),
+	PD_SAVE("MEMPG_CON_ABOX_7", CMU, 0x3044),
+	PD_SAVE("MEMPG_CON_ABOX_8", CMU, 0x3048),
+	PD_SAVE("MEMPG_CON_ABOX_9", CMU, 0x304c),
+	PD_SAVE("MEMPG_CON_DMIC_AUD0_18", CMU, 0x3050),
+	PD_SAVE("MEMPG_CON_DMIC_AUD1_19", CMU, 0x3054),
+	PD_SAVE("MEMPG_CON_DMIC_AUD2_20", CMU, 0x3058),
+	PD_SAVE("MEMPG_CON_SMMU_AUD_12", CMU, 0x305c),
+	PD_SAVE("MEMPG_CON_SMMU_AUD_13", CMU, 0x3060),
+	PD_SAVE("MEMPG_CON_TREX_AUD_14", CMU, 0x3064),
+	PD_SAVE("AUD_CMU_AUD_CONTROLLER_OPTION", CMU, 0x0800),
+	PD_SAVE("BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104),
+	PD_SAVE("MEMCLK", SYSREG, 0x0108),
+};
+
+/* aud_off */
+static const struct exynos_pd_seq exynos2200_aud_off_seq[] = {
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_AUD_UAIF6", CMU, 0x1038, 0x3, 0x0),
+	PD_SEQ(WRITE, "AUD_CMU_AUD_CONTROLLER_OPTION", CMU, 0x0800, BIT(24), 0x0),
+	PD_SEQ(WRITE, "PLL_CON0_PLL_AUD", CMU, 0x0100, BIT(4), 0x0),
+	PD_SEQ(WRITE, "AUD_CONFIGURATION", PMU, 0x1880, BIT(0), 0x0),
+	PD_SEQ(WAIT, "AUD_STATUS", PMU, 0x1884, BIT(0), 0x0),
+};
+
+/* vts_on */
+static const struct exynos_pd_seq exynos2200_vts_on_seq[] = {
+	PD_SEQ(WRITE, "VTS_CONFIGURATION", PMU, 0x3080, BIT(0), 0x1),
+	PD_SEQ(WAIT, "VTS_STATUS", PMU, 0x3084, BIT(0), 0x1),
+};
+
+/* vts_cmu_init */
+static const struct exynos_pd_seq exynos2200_vts_cmu_init_seq[] = {
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLKVTS_AUD_DMIC1", CMU, 0x1000, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_VTS_NOC", CMU, 0x1004, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_MUX_MUX_CLK_VTS_DMIC_PAD", CMU, 0x100c, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLKVTS_AUD_DMIC0", CMU, 0x1800, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLKVTS_AUD_DMIC1", CMU, 0x1804, 0x1f, 0x7),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_VTS_CPU", CMU, 0x1808, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_VTS_DMIC_IF", CMU, 0x1814, 0x1f, 0x3),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_VTS_DMIC_IF_DIV2", CMU, 0x1818, 0x1f, 0x1),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_VTS_NOC", CMU, 0x181c, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_VTS_SERIAL_LIF", CMU, 0x1820, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_VTS_SERIAL_LIF_CORE", CMU, 0x1824, 0x1f, 0x7),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKCMU_VTS_DMIC_USER", CMU, 0x0620, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_VTS_RCO_USER", CMU, 0x0610, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_VTS_NOC_USER", CMU, 0x0600, BIT(4), 0x10),
+	PD_SEQ(WRITE, "VTS_CMU_VTS_CONTROLLER_OPTION", CMU, 0x0800, 0xff000000, 0xf1000000),
+	PD_SEQ(WRITE, "BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104, U32_MAX, 0xffffffff),
+	PD_SEQ(WRITE, "MEMCLK", SYSREG, 0x0108, BIT(0), 0x0),
+};
+
+/* vts_save, without the PMUCAL_READ entries */
+static const struct exynos_pd_seq exynos2200_vts_save_seq[] = {
+	PD_SAVE("CLK_CON_DIV_DIV_CLKVTS_AUD_DMIC0", CMU, 0x1800),
+	PD_SAVE("CLK_CON_DIV_DIV_CLKVTS_AUD_DMIC1", CMU, 0x1804),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_VTS_CPU", CMU, 0x1808),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_VTS_DMIC_IF", CMU, 0x1814),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_VTS_DMIC_IF_DIV2", CMU, 0x1818),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_VTS_NOC", CMU, 0x181c),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_VTS_SERIAL_LIF", CMU, 0x1820),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_VTS_SERIAL_LIF_CORE", CMU, 0x1824),
+	PD_SAVE("CLK_CON_MUX_MUX_CLKVTS_AUD_DMIC1", CMU, 0x1000),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_VTS_NOC", CMU, 0x1004),
+	PD_SAVE("CLK_CON_MUX_MUX_CLK_VTS_DMIC_PAD", CMU, 0x100c),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_VTS_NOC_USER", CMU, 0x0600),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_VTS_RCO_USER", CMU, 0x0610),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_VTS_DMIC_USER", CMU, 0x0620),
+	PD_SAVE("DMYQCH_CON_DMIC_IF0_QCH_DMIC", CMU, 0x3000),
+	PD_SAVE("DMYQCH_CON_DMIC_IF1_QCH_DMIC", CMU, 0x3004),
+	PD_SAVE("DMYQCH_CON_DMIC_IF2_QCH_DMIC", CMU, 0x3008),
+	PD_SAVE("DMYQCH_CON_SS_VTS_GLUE_QCH_DMIC_AUD_DIV2_CLK", CMU, 0x300c),
+	PD_SAVE("DMYQCH_CON_SS_VTS_GLUE_QCH_DMIC_IF_PAD0", CMU, 0x3010),
+	PD_SAVE("DMYQCH_CON_SS_VTS_GLUE_QCH_DMIC_IF_PAD1", CMU, 0x3014),
+	PD_SAVE("DMYQCH_CON_SS_VTS_GLUE_QCH_DMIC_IF_PAD2", CMU, 0x3018),
+	PD_SAVE("QCH_CON_BAAW_VTS_QCH", CMU, 0x3038),
+	PD_SAVE("QCH_CON_LH_AXI_MI_IP_VC2VTS_QCH", CMU, 0x303c),
+	PD_SAVE("QCH_CON_LH_AXI_SI_ID_VTS2VC_QCH", CMU, 0x3040),
+	PD_SAVE("QCH_CON_ASYNCINTERRUPT_VTS_QCH_ASYNCINTERRUPT_VT", CMU, 0x3044),
+	PD_SAVE("QCH_CON_DMIC_IF0_QCH_PCLK", CMU, 0x3064),
+	PD_SAVE("QCH_CON_DMIC_IF1_QCH_PCLK", CMU, 0x3068),
+	PD_SAVE("QCH_CON_DMIC_IF2_QCH_PCLK", CMU, 0x306c),
+	PD_SAVE("QCH_CON_GPIO_VTS_QCH", CMU, 0x3074),
+	PD_SAVE("QCH_CON_INTMEM_CODE_QCH", CMU, 0x3084),
+	PD_SAVE("QCH_CON_INTMEM_DATA0_QCH", CMU, 0x3088),
+	PD_SAVE("QCH_CON_INTMEM_DATA1_QCH", CMU, 0x308c),
+	PD_SAVE("QCH_CON_INTMEM_PCM_QCH", CMU, 0x3090),
+	PD_SAVE("QCH_CON_MAILBOX_ABOX_VTS_QCH", CMU, 0x3094),
+	PD_SAVE("QCH_CON_MAILBOX_AP_VTS_QCH", CMU, 0x3098),
+	PD_SAVE("QCH_CON_MAILBOX_DNC_VTS_QCH", CMU, 0x309c),
+	PD_SAVE("QCH_CON_SERIAL_LIF_VT_QCH_ACLK", CMU, 0x30a4),
+	PD_SAVE("QCH_CON_SERIAL_LIF_VT_QCH_BCLK", CMU, 0x30a8),
+	PD_SAVE("QCH_CON_SERIAL_LIF_VT_QCH_CCLK", CMU, 0x30ac),
+	PD_SAVE("QCH_CON_SERIAL_LIF_VT_QCH_PCLK", CMU, 0x30b0),
+	PD_SAVE("QCH_CON_SYSREG_VTS_QCH", CMU, 0x30cc),
+	PD_SAVE("QCH_CON_TIMER1_QCH", CMU, 0x30d0),
+	PD_SAVE("QCH_CON_TIMER2_QCH", CMU, 0x30d4),
+	PD_SAVE("QCH_CON_TIMER_QCH", CMU, 0x30d8),
+	PD_SAVE("QCH_CON_VTS_CMU_VTS_QCH", CMU, 0x30e0),
+	PD_SAVE("QCH_CON_WDT_VTS_QCH", CMU, 0x30e4),
+	PD_SAVE("QCH_CON_YAMIN_MCU_VTS_QCH_CLKIN", CMU, 0x30e8),
+	PD_SAVE("QCH_CON_YAMIN_MCU_VTS_QCH_DBGCLK", CMU, 0x30ec),
+	PD_SAVE("VTS_CMU_VTS_CONTROLLER_OPTION", CMU, 0x0800),
+	PD_SAVE("BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104),
+	PD_SAVE("MEMCLK", SYSREG, 0x0108),
+};
+
+/* vts_off */
+static const struct exynos_pd_seq exynos2200_vts_off_seq[] = {
+	PD_SEQ(WRITE, "VTS_CMU_VTS_CONTROLLER_OPTION", CMU, 0x0800, BIT(24), 0x0),
+	PD_SEQ(WRITE, "VTS_CONFIGURATION", PMU, 0x3080, BIT(0), 0x0),
+	PD_SEQ(WAIT, "VTS_STATUS", PMU, 0x3084, BIT(0), 0x0),
+};
+
+static void exynos2200_pmucal_save(struct exynos_pm_domain *pd)
+{
+	const struct exynos_pd_pmucal *p = pd->cfg->pmucal;
+	unsigned int i, val, n = 0;
+
+	for (i = 0; i < p->num_save; i++) {
+		const struct exynos_pd_seq *s = &p->save[i];
+
+		if (s->op != EXYNOS_PD_SEQ_SAVE_RESTORE)
+			continue;
+
+		if (trace_delay_ms) {
+			dev_info(pd->dev, "save %u: about to read %s %s %#x\n",
+				 i, s->name, exynos_pd_seq_block_names[s->block],
+				 s->reg);
+			exynos_pd_trace();
+		}
+		if (regmap_read(pd->seq_regmap[s->block], s->reg, &val)) {
+			pd->saved_valid = false;
+			return;
+		}
+		pd->save_buf[i] = val;
+		dev_dbg(pd->dev, "save %u: %s = %#x\n", i, s->name, val);
+		n++;
+	}
+
+	pd->saved_valid = true;
+	dev_info(pd->dev, "saved %u registers\n", n);
+}
+
+/*
+ * pmucal_rae_restore_seq(): each saved register written back whole, in
+ * order; a CHECK_SKIP skips the next step if its register's bits equal its
+ * value (PLL_AUD: no wait for the PLL to lock when it is not enabled).
+ */
+static int exynos2200_pmucal_restore(struct exynos_pm_domain *pd)
+{
+	const struct exynos_pd_pmucal *p = pd->cfg->pmucal;
+	unsigned int i, val, n = 0;
+	bool skip = false;
+	int err;
+
+	for (i = 0; i < p->num_save; i++) {
+		const struct exynos_pd_seq *s = &p->save[i];
+		struct regmap *map = pd->seq_regmap[s->block];
+
+		if (skip) {
+			dev_info(pd->dev, "restore %u: %s: skipped\n", i,
+				 s->name);
+			skip = false;
+			continue;
+		}
+
+		switch (s->op) {
+		case EXYNOS_PD_SEQ_SAVE_RESTORE:
+			if (!pd->saved_valid)
+				break;
+			if (trace_delay_ms) {
+				dev_info(pd->dev, "restore %u: %s %s %#x = %#x\n",
+					 i, s->name,
+					 exynos_pd_seq_block_names[s->block],
+					 s->reg, pd->save_buf[i]);
+				exynos_pd_trace();
+			}
+			err = regmap_write(map, s->reg, pd->save_buf[i]);
+			if (err)
+				return err;
+			n++;
+			break;
+		case EXYNOS_PD_SEQ_CHECK_SKIP:
+			if (trace_delay_ms) {
+				dev_info(pd->dev, "restore %u: %s: about to read %s %#x\n",
+					 i, s->name,
+					 exynos_pd_seq_block_names[s->block],
+					 s->reg);
+				exynos_pd_trace();
+			}
+			err = regmap_read(map, s->reg, &val);
+			if (err)
+				return err;
+			skip = (val & s->mask) == s->val;
+			dev_info(pd->dev, "restore %u: %s = %#x: %s the next step\n",
+				 i, s->name, val, skip ? "skipping" : "making");
+			break;
+		default:
+			err = exynos_pd_run_ops(pd, "restore", s, 1);
+			if (err)
+				return err;
+			break;
+		}
+	}
+
+	dev_info(pd->dev, "restored %u registers%s\n", n,
+		 pd->saved_valid ? "" : " (nothing saved)");
+	pd->saved_valid = false;
+
+	return 0;
+}
+
+static int exynos2200_pmucal_power(struct exynos_pm_domain *pd, bool power_on)
+{
+	const struct exynos_pd_pmucal *p = pd->cfg->pmucal;
+	unsigned long id = 0;
+	int err;
+
+	if (!power_on) {
+		if (!audio_off_allowed) {
+			dev_info(pd->dev, "power-off refused: audio_off_allowed is not set\n");
+			return -EBUSY;
+		}
+
+		exynos2200_pmucal_save(pd);
+
+		dev_info(pd->dev, "power off: saving the access controller (SMC %#x, %d, %pa, %d)\n",
+			 EXYNOS_SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_GET_IN_PD_DOWN,
+			 &(phys_addr_t){ pd->ac_pa + pd->cfg->smc_offset },
+			 EXYNOS_RUNTIME_PM_TZPC_GROUP);
+		exynos_pd_trace();
+		err = exynos_pd_access_controller_power_id(pd, false, &id);
+		if (err) {
+			dev_err(pd->dev, "SMC before power-off failed: %d\n",
+				err);
+			return err;
+		}
+		exynos_pd_s2mpu(pd, false, id);
+
+		err = exynos_pd_run_ops(pd, "off", p->off, p->num_off);
+		if (err)
+			return err;
+
+		dev_info(pd->dev, "power off\n");
+		return 0;
+	}
+
+	err = exynos_pd_run_ops(pd, "on", p->on, p->num_on);
+	if (err)
+		return err;
+
+	if (seq_stop_after == 1) {
+		dev_info(pd->dev, "stopping after the PMU as asked\n");
+		return -ECANCELED;
+	}
+
+	dev_info(pd->dev, "restoring the access controller (SMC %#x, %d, %pa, %d)\n",
+		 EXYNOS_SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN,
+		 &(phys_addr_t){ pd->ac_pa + pd->cfg->smc_offset },
+		 EXYNOS_RUNTIME_PM_TZPC_GROUP);
+	exynos_pd_trace();
+	err = exynos_pd_access_controller_power_id(pd, true, &id);
+	if (err) {
+		/*
+		 * The block's registers must not be touched without it. The
+		 * PMU is always reachable: switch the domain off again, as
+		 * for HSI1.
+		 */
+		dev_err(pd->dev, "SMC after power-on failed: %d; powering off\n",
+			err);
+		regmap_update_bits(pd->regmap, pd->configuration_reg,
+				   pd->cfg->local_pwr_cfg, 0);
+		return -EIO;
+	}
+
+	exynos_pd_s2mpu(pd, true, id);
+
+	if (seq_stop_after == 2) {
+		dev_info(pd->dev, "stopping after the SMC as asked\n");
+		return -ECANCELED;
+	}
+
+	if (pd->first_on) {
+		err = exynos_pd_run_ops(pd, "cmu_init", p->cmu_init,
+					p->num_cmu_init);
+		if (err)
+			return err;
+		pd->first_on = false;
+	} else {
+		err = exynos2200_pmucal_restore(pd);
+		if (err)
+			return err;
+	}
+
+	dev_info(pd->dev, "power on\n");
+	return 0;
+}
+
+/*
+ * Mappings only: the PMU (the parent's regmap), the block's CMU and
+ * system registers. Nothing of the block is read: it may be off.
+ */
+static int exynos2200_pmucal_probe(struct exynos_pm_domain *pd)
+{
+	const struct exynos_pd_pmucal *p = pd->cfg->pmucal;
+	struct device *dev = pd->dev;
+	int ret;
+
+	pd->seq_regmap[EXYNOS_PD_SEQ_PMU] = pd->regmap;
+
+	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_CMU, "samsung,cmu-syscon",
+				    p->cmu_size);
+	if (ret)
+		return ret;
+
+	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_SYSREG, "samsung,sysreg",
+				    p->sysreg_size);
+	if (ret)
+		return ret;
+
+	if (!of_property_present(dev->of_node, "samsung,dtzpc"))
+		return dev_err_probe(dev, -EINVAL, "missing samsung,dtzpc\n");
+
+	pd->save_buf = devm_kcalloc(dev, p->num_save, sizeof(*pd->save_buf),
+				    GFP_KERNEL);
+	if (!pd->save_buf)
+		return -ENOMEM;
+
+	return 0;
+}
+
+#define EXYNOS_PD_PMUCAL(_pfx, _cmu_size, _sysreg_size)			\
+	{								\
+		.on = _pfx##_on_seq,					\
+		.num_on = ARRAY_SIZE(_pfx##_on_seq),			\
+		.cmu_init = _pfx##_cmu_init_seq,			\
+		.num_cmu_init = ARRAY_SIZE(_pfx##_cmu_init_seq),	\
+		.save = _pfx##_save_seq,				\
+		.num_save = ARRAY_SIZE(_pfx##_save_seq),		\
+		.off = _pfx##_off_seq,					\
+		.num_off = ARRAY_SIZE(_pfx##_off_seq),			\
+		.cmu_size = (_cmu_size),				\
+		.sysreg_size = (_sysreg_size),				\
+	}
+
+/* Highest offsets used: CMU_AUD 0x317c, CMU_VTS 0x30ec, SYSREGs 0x108 */
+static const struct exynos_pd_pmucal exynos2200_aud_pmucal =
+	EXYNOS_PD_PMUCAL(exynos2200_aud, 0x3180, 0x10c);
+
+static const struct exynos_pd_pmucal exynos2200_vts_pmucal =
+	EXYNOS_PD_PMUCAL(exynos2200_vts, 0x30f0, 0x10c);
+
+static const struct exynos_pm_domain_config exynos2200_aud_cfg = {
+	.local_pwr_cfg		= BIT(0),
+	.smc_offset		= 0x0204,
+	.use_parent_regmap	= true,
+	.status_timeout_us	= 200000,
+	.no_smc_at_probe	= true,
+	.s2mpu			= true,
+	.s2mpu_instances	= 50,
+	.pmucal			= &exynos2200_aud_pmucal,
+	.power			= exynos2200_pmucal_power,
+	.probe			= exynos2200_pmucal_probe,
+};
+
+static const struct exynos_pm_domain_config exynos2200_vts_cfg = {
+	.local_pwr_cfg		= BIT(0),
+	.smc_at_ac		= true,
+	.use_parent_regmap	= true,
+	.status_timeout_us	= 200000,
+	.no_smc_at_probe	= true,
+	.s2mpu			= true,
+	.s2mpu_instances	= 50,
+	.pmucal			= &exynos2200_vts_pmucal,
+	.power			= exynos2200_pmucal_power,
+	.probe			= exynos2200_pmucal_probe,
+};
+
 static const struct of_device_id exynos_pm_domain_of_match[] = {
 	{
 		.compatible = "google,gs101-pd",
@@ -1269,6 +1926,12 @@ static const struct of_device_id exynos_pm_domain_of_match[] = {
 	}, {
 		.compatible = "samsung,exynos2200-g3d-pd",
 		.data = &exynos2200_g3d_cfg,
+	}, {
+		.compatible = "samsung,exynos2200-aud-pd",
+		.data = &exynos2200_aud_cfg,
+	}, {
+		.compatible = "samsung,exynos2200-vts-pd",
+		.data = &exynos2200_vts_cfg,
 	}, {
 		.compatible = "samsung,exynos4210-pd",
 		.data = &exynos4210_cfg,
