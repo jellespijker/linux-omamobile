@@ -1270,6 +1270,17 @@ config TOUCHSCREEN_SALIXP
 	  To compile this driver as a module, choose M here: the
 	  module will be called salixp.
 
+config TOUCHSCREEN_STM_FTS2BA61Y
+	tristate "STMicroelectronics FTS2BA61Y SPI touchscreen"
+	depends on SPI
+	help
+	  Say Y here if you want support for the STMicroelectronics
+	  FTS2BA61Y touchscreen controller, found in Samsung Galaxy S22
+	  phones, connected over SPI.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called stm_fts2ba61y.
+
 config TOUCHSCREEN_STMPE
 	tristate "STMicroelectronics STMPE touchscreens"
 	depends on MFD_STMPE

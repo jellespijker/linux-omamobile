@@ -23,6 +23,18 @@
 #define ACPM_PMIC_VALUE			GENMASK(15, 8)
 #define ACPM_PMIC_FUNC			GENMASK(7, 0)
 
+/*
+ * Firmware that reaches the PMICs over SPMI (Exynos 2200) addresses them
+ * differently: a full byte of register page in word 0 and the PMIC's slave
+ * id in word 1, where the reply carries its return code. From the vendor
+ * kernel's include/soc/samsung/acpm_mfd.h (CONFIG_EXYNOS_MFD_SPMI:
+ * SHIFT_TYPE 8 / MASK_TYPE 0xff, SHIFT_SID 24 / MASK_SID 0xf) and
+ * drivers/soc/samsung/acpm/acpm_mfd_spmi.c, which also leaves the
+ * timestamp word zero.
+ */
+#define ACPM_PMIC_SPMI_TYPE		GENMASK(15, 8)
+#define ACPM_PMIC_SPMI_SID		GENMASK(27, 24)
+
 #define ACPM_PMIC_BULK_SHIFT		8
 #define ACPM_PMIC_BULK_MASK		GENMASK(7, 0)
 #define ACPM_PMIC_BULK_MAX_COUNT	8
@@ -58,24 +70,39 @@ static inline u32 acpm_pmic_get_bulk(u32 data, unsigned int i)
 	return (data >> (ACPM_PMIC_BULK_SHIFT * i)) & ACPM_PMIC_BULK_MASK;
 }
 
-static void acpm_pmic_init_read_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan)
+/* Address a register; @cmd is all zeroes on entry. */
+static void acpm_pmic_set_addr(u32 cmd[4], bool spmi, u8 type, u8 reg, u8 chan)
 {
+	if (spmi) {
+		cmd[0] = FIELD_PREP(ACPM_PMIC_SPMI_TYPE, type) |
+			 FIELD_PREP(ACPM_PMIC_REG, reg);
+		cmd[1] = FIELD_PREP(ACPM_PMIC_SPMI_SID, chan);
+		return;
+	}
+
 	cmd[0] = FIELD_PREP(ACPM_PMIC_TYPE, type) |
 		 FIELD_PREP(ACPM_PMIC_REG, reg) |
 		 FIELD_PREP(ACPM_PMIC_CHANNEL, chan);
-	cmd[1] = FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_READ);
-	cmd[3] = ktime_to_ms(ktime_get());
 }
 
-int acpm_pmic_read_reg(struct acpm_handle *handle,
-		       unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
-		       u8 *buf)
+static void acpm_pmic_init_read_cmd(u32 cmd[4], bool spmi, u8 type, u8 reg,
+				    u8 chan)
+{
+	acpm_pmic_set_addr(cmd, spmi, type, reg, chan);
+	cmd[1] |= FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_READ);
+	if (!spmi)
+		cmd[3] = ktime_to_ms(ktime_get());
+}
+
+static int acpm_pmic_do_read_reg(struct acpm_handle *handle, bool spmi,
+				 unsigned int acpm_chan_id, u8 type, u8 reg,
+				 u8 chan, u8 *buf)
 {
 	struct acpm_xfer xfer;
 	u32 cmd[4] = {0};
 	int ret;
 
-	acpm_pmic_init_read_cmd(cmd, type, reg, chan);
+	acpm_pmic_init_read_cmd(cmd, spmi, type, reg, chan);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -87,19 +114,33 @@ int acpm_pmic_read_reg(struct acpm_handle *handle,
 	return acpm_pmic_to_linux_err(FIELD_GET(ACPM_PMIC_RETURN, xfer.rxd[1]));
 }
 
-static void acpm_pmic_init_bulk_read_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan,
-					 u8 count)
+int acpm_pmic_read_reg(struct acpm_handle *handle,
+		       unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
+		       u8 *buf)
 {
-	cmd[0] = FIELD_PREP(ACPM_PMIC_TYPE, type) |
-		 FIELD_PREP(ACPM_PMIC_REG, reg) |
-		 FIELD_PREP(ACPM_PMIC_CHANNEL, chan);
-	cmd[1] = FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_BULK_READ) |
-		 FIELD_PREP(ACPM_PMIC_VALUE, count);
+	return acpm_pmic_do_read_reg(handle, false, acpm_chan_id, type, reg,
+				     chan, buf);
 }
 
-int acpm_pmic_bulk_read(struct acpm_handle *handle,
-			unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
-			u8 count, u8 *buf)
+int acpm_pmic_spmi_read_reg(struct acpm_handle *handle,
+			    unsigned int acpm_chan_id, u8 type, u8 reg, u8 sid,
+			    u8 *buf)
+{
+	return acpm_pmic_do_read_reg(handle, true, acpm_chan_id, type, reg,
+				     sid, buf);
+}
+
+static void acpm_pmic_init_bulk_read_cmd(u32 cmd[4], bool spmi, u8 type,
+					 u8 reg, u8 chan, u8 count)
+{
+	acpm_pmic_set_addr(cmd, spmi, type, reg, chan);
+	cmd[1] |= FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_BULK_READ) |
+		  FIELD_PREP(ACPM_PMIC_VALUE, count);
+}
+
+static int acpm_pmic_do_bulk_read(struct acpm_handle *handle, bool spmi,
+				  unsigned int acpm_chan_id, u8 type, u8 reg,
+				  u8 chan, u8 count, u8 *buf)
 {
 	struct acpm_xfer xfer;
 	u32 cmd[4] = {0};
@@ -108,7 +149,7 @@ int acpm_pmic_bulk_read(struct acpm_handle *handle,
 	if (count > ACPM_PMIC_BULK_MAX_COUNT)
 		return -EINVAL;
 
-	acpm_pmic_init_bulk_read_cmd(cmd, type, reg, chan, count);
+	acpm_pmic_init_bulk_read_cmd(cmd, spmi, type, reg, chan, count);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -129,26 +170,41 @@ int acpm_pmic_bulk_read(struct acpm_handle *handle,
 	return 0;
 }
 
-static void acpm_pmic_init_write_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan,
-				     u8 value)
+int acpm_pmic_bulk_read(struct acpm_handle *handle,
+			unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
+			u8 count, u8 *buf)
 {
-	cmd[0] = FIELD_PREP(ACPM_PMIC_TYPE, type) |
-		 FIELD_PREP(ACPM_PMIC_REG, reg) |
-		 FIELD_PREP(ACPM_PMIC_CHANNEL, chan);
-	cmd[1] = FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_WRITE) |
-		 FIELD_PREP(ACPM_PMIC_VALUE, value);
-	cmd[3] = ktime_to_ms(ktime_get());
+	return acpm_pmic_do_bulk_read(handle, false, acpm_chan_id, type, reg,
+				      chan, count, buf);
 }
 
-int acpm_pmic_write_reg(struct acpm_handle *handle,
-			unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
-			u8 value)
+int acpm_pmic_spmi_bulk_read(struct acpm_handle *handle,
+			     unsigned int acpm_chan_id, u8 type, u8 reg, u8 sid,
+			     u8 count, u8 *buf)
+{
+	return acpm_pmic_do_bulk_read(handle, true, acpm_chan_id, type, reg,
+				      sid, count, buf);
+}
+
+static void acpm_pmic_init_write_cmd(u32 cmd[4], bool spmi, u8 type, u8 reg,
+				     u8 chan, u8 value)
+{
+	acpm_pmic_set_addr(cmd, spmi, type, reg, chan);
+	cmd[1] |= FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_WRITE) |
+		  FIELD_PREP(ACPM_PMIC_VALUE, value);
+	if (!spmi)
+		cmd[3] = ktime_to_ms(ktime_get());
+}
+
+static int acpm_pmic_do_write_reg(struct acpm_handle *handle, bool spmi,
+				  unsigned int acpm_chan_id, u8 type, u8 reg,
+				  u8 chan, u8 value)
 {
 	struct acpm_xfer xfer;
 	u32 cmd[4] = {0};
 	int ret;
 
-	acpm_pmic_init_write_cmd(cmd, type, reg, chan, value);
+	acpm_pmic_init_write_cmd(cmd, spmi, type, reg, chan, value);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -158,16 +214,31 @@ int acpm_pmic_write_reg(struct acpm_handle *handle,
 	return acpm_pmic_to_linux_err(FIELD_GET(ACPM_PMIC_RETURN, xfer.rxd[1]));
 }
 
-static void acpm_pmic_init_bulk_write_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan,
-					  u8 count, const u8 *buf)
+int acpm_pmic_write_reg(struct acpm_handle *handle,
+			unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
+			u8 value)
+{
+	return acpm_pmic_do_write_reg(handle, false, acpm_chan_id, type, reg,
+				      chan, value);
+}
+
+int acpm_pmic_spmi_write_reg(struct acpm_handle *handle,
+			     unsigned int acpm_chan_id, u8 type, u8 reg, u8 sid,
+			     u8 value)
+{
+	return acpm_pmic_do_write_reg(handle, true, acpm_chan_id, type, reg,
+				      sid, value);
+}
+
+static void acpm_pmic_init_bulk_write_cmd(u32 cmd[4], bool spmi, u8 type,
+					  u8 reg, u8 chan, u8 count,
+					  const u8 *buf)
 {
 	int i;
 
-	cmd[0] = FIELD_PREP(ACPM_PMIC_TYPE, type) |
-		 FIELD_PREP(ACPM_PMIC_REG, reg) |
-		 FIELD_PREP(ACPM_PMIC_CHANNEL, chan);
-	cmd[1] = FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_BULK_WRITE) |
-		 FIELD_PREP(ACPM_PMIC_VALUE, count);
+	acpm_pmic_set_addr(cmd, spmi, type, reg, chan);
+	cmd[1] |= FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_BULK_WRITE) |
+		  FIELD_PREP(ACPM_PMIC_VALUE, count);
 
 	for (i = 0; i < count; i++) {
 		if (i < 4)
@@ -177,9 +248,9 @@ static void acpm_pmic_init_bulk_write_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan,
 	}
 }
 
-int acpm_pmic_bulk_write(struct acpm_handle *handle,
-			 unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
-			 u8 count, const u8 *buf)
+static int acpm_pmic_do_bulk_write(struct acpm_handle *handle, bool spmi,
+				   unsigned int acpm_chan_id, u8 type, u8 reg,
+				   u8 chan, u8 count, const u8 *buf)
 {
 	struct acpm_xfer xfer;
 	u32 cmd[4] = {0};
@@ -188,7 +259,7 @@ int acpm_pmic_bulk_write(struct acpm_handle *handle,
 	if (count > ACPM_PMIC_BULK_MAX_COUNT)
 		return -EINVAL;
 
-	acpm_pmic_init_bulk_write_cmd(cmd, type, reg, chan, count, buf);
+	acpm_pmic_init_bulk_write_cmd(cmd, spmi, type, reg, chan, count, buf);
 	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
 
 	ret = acpm_do_xfer(handle, &xfer);
@@ -198,32 +269,63 @@ int acpm_pmic_bulk_write(struct acpm_handle *handle,
 	return acpm_pmic_to_linux_err(FIELD_GET(ACPM_PMIC_RETURN, xfer.rxd[1]));
 }
 
-static void acpm_pmic_init_update_cmd(u32 cmd[4], u8 type, u8 reg, u8 chan,
-				      u8 value, u8 mask)
+int acpm_pmic_bulk_write(struct acpm_handle *handle,
+			 unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
+			 u8 count, const u8 *buf)
 {
-	cmd[0] = FIELD_PREP(ACPM_PMIC_TYPE, type) |
-		 FIELD_PREP(ACPM_PMIC_REG, reg) |
-		 FIELD_PREP(ACPM_PMIC_CHANNEL, chan);
-	cmd[1] = FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_UPDATE) |
-		 FIELD_PREP(ACPM_PMIC_VALUE, value) |
-		 FIELD_PREP(ACPM_PMIC_MASK, mask);
-	cmd[3] = ktime_to_ms(ktime_get());
+	return acpm_pmic_do_bulk_write(handle, false, acpm_chan_id, type, reg,
+				       chan, count, buf);
+}
+
+int acpm_pmic_spmi_bulk_write(struct acpm_handle *handle,
+			      unsigned int acpm_chan_id, u8 type, u8 reg,
+			      u8 sid, u8 count, const u8 *buf)
+{
+	return acpm_pmic_do_bulk_write(handle, true, acpm_chan_id, type, reg,
+				       sid, count, buf);
+}
+
+static void acpm_pmic_init_update_cmd(u32 cmd[4], bool spmi, u8 type, u8 reg,
+				      u8 chan, u8 value, u8 mask)
+{
+	acpm_pmic_set_addr(cmd, spmi, type, reg, chan);
+	cmd[1] |= FIELD_PREP(ACPM_PMIC_FUNC, ACPM_PMIC_UPDATE) |
+		  FIELD_PREP(ACPM_PMIC_VALUE, value) |
+		  FIELD_PREP(ACPM_PMIC_MASK, mask);
+	if (!spmi)
+		cmd[3] = ktime_to_ms(ktime_get());
+}
+
+static int acpm_pmic_do_update_reg(struct acpm_handle *handle, bool spmi,
+				   unsigned int acpm_chan_id, u8 type, u8 reg,
+				   u8 chan, u8 value, u8 mask)
+{
+	struct acpm_xfer xfer;
+	u32 cmd[4] = {0};
+	int ret;
+
+	acpm_pmic_init_update_cmd(cmd, spmi, type, reg, chan, value, mask);
+	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
+
+	ret = acpm_do_xfer(handle, &xfer);
+	if (ret)
+		return ret;
+
+	return acpm_pmic_to_linux_err(FIELD_GET(ACPM_PMIC_RETURN, xfer.rxd[1]));
 }
 
 int acpm_pmic_update_reg(struct acpm_handle *handle,
 			 unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
 			 u8 value, u8 mask)
 {
-	struct acpm_xfer xfer;
-	u32 cmd[4] = {0};
-	int ret;
+	return acpm_pmic_do_update_reg(handle, false, acpm_chan_id, type, reg,
+				       chan, value, mask);
+}
 
-	acpm_pmic_init_update_cmd(cmd, type, reg, chan, value, mask);
-	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
-
-	ret = acpm_do_xfer(handle, &xfer);
-	if (ret)
-		return ret;
-
-	return acpm_pmic_to_linux_err(FIELD_GET(ACPM_PMIC_RETURN, xfer.rxd[1]));
+int acpm_pmic_spmi_update_reg(struct acpm_handle *handle,
+			      unsigned int acpm_chan_id, u8 type, u8 reg,
+			      u8 sid, u8 value, u8 mask)
+{
+	return acpm_pmic_do_update_reg(handle, true, acpm_chan_id, type, reg,
+				       sid, value, mask);
 }

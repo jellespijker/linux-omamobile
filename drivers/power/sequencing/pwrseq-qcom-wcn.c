@@ -22,6 +22,7 @@ struct pwrseq_qcom_wcn_pdata {
 	size_t num_vregs;
 	unsigned int pwup_delay_ms;
 	unsigned int gpio_enable_delay_ms;
+	unsigned int bt_off_delay_ms;
 	const struct pwrseq_target_data **targets;
 	bool has_vddio; /* separate VDD IO regulator */
 	int (*match)(struct pwrseq_device *pwrseq, struct device *dev);
@@ -38,6 +39,7 @@ struct pwrseq_qcom_wcn_ctx {
 	struct gpio_desc *xo_clk_gpio;
 	struct clk *clk;
 	unsigned long last_gpio_enable_jf;
+	unsigned long last_bt_disable_jf;
 };
 
 static void pwrseq_qcom_wcn_ensure_gpio_delay(struct pwrseq_qcom_wcn_ctx *ctx)
@@ -167,6 +169,15 @@ static int pwrseq_qcom_wcn_bt_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
+	/* Keep BT_EN low long enough for the Bluetooth part to reset */
+	if (ctx->pdata->bt_off_delay_ms) {
+		unsigned int off_ms = jiffies_to_msecs(jiffies -
+						       ctx->last_bt_disable_jf);
+
+		if (off_ms < ctx->pdata->bt_off_delay_ms)
+			msleep(ctx->pdata->bt_off_delay_ms - off_ms);
+	}
+
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
 	gpiod_set_value_cansleep(ctx->bt_gpio, 1);
 	ctx->last_gpio_enable_jf = jiffies;
@@ -179,6 +190,7 @@ static int pwrseq_qcom_wcn_bt_disable(struct pwrseq_device *pwrseq)
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
 
 	gpiod_set_value_cansleep(ctx->bt_gpio, 0);
+	ctx->last_bt_disable_jf = jiffies;
 
 	return 0;
 }
@@ -381,6 +393,14 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn6855_of_data = {
 	.num_vregs = ARRAY_SIZE(pwrseq_wcn6855_vregs),
 	.pwup_delay_ms = 50,
 	.gpio_enable_delay_ms = 5,
+	/*
+	 * The Samsung s5e9925 vendor kernel's drivers/bluetooth/btpower.c
+	 * holds BT_EN of a QCA6490 low for 50 ms before it raises it, and
+	 * for 100 ms more while WLAN_EN is low, "for AON output to fully
+	 * discharge". Without it a controller that was switched off and on
+	 * again at once did not answer.
+	 */
+	.bt_off_delay_ms = 150,
 	.targets = pwrseq_qcom_wcn6855_targets,
 };
 
@@ -491,6 +511,7 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(ctx->vddio), "Failed to get VDDIO\n");
 	}
 
+	ctx->last_bt_disable_jf = jiffies;
 	ctx->bt_gpio = devm_gpiod_get_optional(dev, "bt-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->bt_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->bt_gpio),

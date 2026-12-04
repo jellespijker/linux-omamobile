@@ -446,6 +446,9 @@ void __init smp_cpus_done(unsigned int max_cpus)
 	mark_linear_text_alias_ro();
 }
 
+/* r0s bring-up only: arch/arm64/kernel/setup.c */
+void r0s_mark(int n);
+
 void __init smp_prepare_boot_cpu(void)
 {
 	/*
@@ -456,7 +459,9 @@ void __init smp_prepare_boot_cpu(void)
 	set_my_cpu_offset(per_cpu_offset(smp_processor_id()));
 
 	cpuinfo_store_boot_cpu();
+	r0s_mark(7);
 	setup_boot_cpu_features();
+	r0s_mark(8);
 
 	/* Conditionally switch to GIC PMR for interrupt masking */
 	if (system_uses_irq_prio_masking())

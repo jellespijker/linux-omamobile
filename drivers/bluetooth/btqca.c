@@ -288,6 +288,24 @@ static bool qca_get_alt_nvm_file(char *filename, size_t max_size)
 	return false;
 }
 
+static bool qca_ack_each_segment;
+module_param_named(ack_each_segment, qca_ack_each_segment, bool, 0644);
+MODULE_PARM_DESC(ack_each_segment, "wait for the controller's reply to every patch segment (bring-up)");
+
+/*
+ * Bring-up: send the patch in smaller segments than the 243 bytes the
+ * protocol allows, and wait after each one that is not acknowledged. With
+ * both set every packet is short and has left the UART before the next one
+ * is queued, and a monitor shows after which segment the controller answers.
+ */
+static unsigned int qca_seg_size;
+module_param_named(seg_size, qca_seg_size, uint, 0644);
+MODULE_PARM_DESC(seg_size, "patch segment size, 1 to 243 bytes, 0 for 243 (bring-up)");
+
+static unsigned int qca_seg_delay_ms;
+module_param_named(seg_delay_ms, qca_seg_delay_ms, uint, 0644);
+MODULE_PARM_DESC(seg_delay_ms, "wait after each unacknowledged patch segment, in ms (bring-up)");
+
 static int qca_tlv_check_data(struct hci_dev *hdev,
 			       struct qca_fw_config *config,
 			       u8 *fw_data, size_t fw_size,
@@ -311,8 +329,11 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 		if (fw_size < 7)
 			return -EINVAL;
 
-		config->dnld_mode = QCA_SKIP_EVT_VSE_CC;
-		config->dnld_type = QCA_SKIP_EVT_VSE_CC;
+		/* r0s bring-up: ack_each_segment=1 waits for every segment */
+		if (!qca_ack_each_segment) {
+			config->dnld_mode = QCA_SKIP_EVT_VSE_CC;
+			config->dnld_type = QCA_SKIP_EVT_VSE_CC;
+		}
 
 		bt_dev_dbg(hdev, "File Class        : 0x%x", fw_data[4]);
 		bt_dev_dbg(hdev, "Data Encoding     : 0x%x", fw_data[5]);
@@ -334,6 +355,10 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 		 */
 		config->dnld_mode = tlv_patch->download_mode;
 		config->dnld_type = config->dnld_mode;
+		if (qca_ack_each_segment) {
+			config->dnld_mode = QCA_SKIP_EVT_NONE;
+			config->dnld_type = QCA_SKIP_EVT_NONE;
+		}
 
 		BT_DBG("TLV Type\t\t : 0x%x", type_len & 0x000000ff);
 		BT_DBG("Total Length           : %d bytes",
@@ -474,9 +499,13 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	cmd[1] = seg_size;
 	memcpy(cmd + 2, data, seg_size);
 
-	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE)
-		return __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
-				      cmd);
+	if (mode == QCA_SKIP_EVT_VSE_CC || mode == QCA_SKIP_EVT_VSE) {
+		err = __hci_cmd_send(hdev, EDL_PATCH_CMD_OPCODE, seg_size + 2,
+				     cmd);
+		if (!err && qca_seg_delay_ms)
+			msleep(qca_seg_delay_ms);
+		return err;
+	}
 
 	/* Unlike other SoC's sending version command response as payload to
 	 * VSE event. WCN3991 sends version command response as a payload to
@@ -497,7 +526,9 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 	}
 
 	if (skb->len != rlen) {
-		bt_dev_err(hdev, "QCA TLV response size mismatch");
+		bt_dev_err(hdev, "QCA TLV response size mismatch (%u bytes: %*ph)",
+			   skb->len, (int)min_t(unsigned int, skb->len, 8),
+			   skb->data);
 		err = -EILSEQ;
 		goto out;
 	}
@@ -558,7 +589,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	const struct firmware *fw;
 	u8 *data;
 	const u8 *segment;
-	int ret, size, remain, i = 0;
+	int ret, size, remain, seg_max, i = 0;
 
 	bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
 
@@ -601,14 +632,21 @@ static int qca_download_firmware(struct hci_dev *hdev,
 
 	segment = data;
 	remain = size;
+	seg_max = MAX_SIZE_PER_TLV_SEGMENT;
+	if (qca_seg_size && qca_seg_size < MAX_SIZE_PER_TLV_SEGMENT)
+		seg_max = qca_seg_size;
+	if (seg_max != MAX_SIZE_PER_TLV_SEGMENT || qca_seg_delay_ms)
+		bt_dev_info(hdev, "QCA segments of %d bytes, %u ms apart",
+			    seg_max, qca_seg_delay_ms);
+
 	while (remain > 0) {
-		int segsize = min(MAX_SIZE_PER_TLV_SEGMENT, remain);
+		int segsize = min(seg_max, remain);
 
 		bt_dev_dbg(hdev, "Send segment %d, size %d", i++, segsize);
 
 		remain -= segsize;
 		/* The last segment is always acked regardless download mode */
-		if (!remain || segsize < MAX_SIZE_PER_TLV_SEGMENT)
+		if (!remain || segsize < seg_max)
 			config->dnld_mode = QCA_SKIP_EVT_NONE;
 
 		ret = qca_tlv_send_segment(hdev, segsize, segment,

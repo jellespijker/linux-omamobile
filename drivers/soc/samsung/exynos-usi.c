@@ -117,8 +117,29 @@ static const struct exynos_usi_variant exynos8895_usi_data = {
 	.clk_names	= exynos850_usi_clk_names,
 };
 
+/*
+ * A USIv2 block that is a UART and nothing else: it has the USI_CON and
+ * USI_OPTION registers but no SW_CONF system register to select a protocol
+ * with. Exynos 2200 has one for Bluetooth (BT_UART). The vendor kernel marks
+ * such a port "samsung,usi-serial-v2" with no "samsung,usi-phandle", and its
+ * serial driver then releases the reset and sets up the clock request in
+ * exynos_usi_init() (drivers/tty/serial/exynos_tty.c) without writing any
+ * system register.
+ */
+static const struct exynos_usi_variant exynos2200_uart_usi_data = {
+	.ver		= USI_VER2,
+	.sw_conf_mask	= 0,
+	.min_mode	= USI_MODE_UART,
+	.max_mode	= USI_MODE_UART,
+	.num_clks	= ARRAY_SIZE(exynos850_usi_clk_names),
+	.clk_names	= exynos850_usi_clk_names,
+};
+
 static const struct of_device_id exynos_usi_dt_match[] = {
 	{
+		.compatible = "samsung,exynos2200-uart-usi",
+		.data = &exynos2200_uart_usi_data,
+	}, {
 		.compatible = "samsung,exynos850-usi",
 		.data = &exynos850_usi_data,
 	}, {
@@ -146,11 +167,14 @@ static int exynos_usi_set_sw_conf(struct exynos_usi *usi, size_t mode)
 	if (mode < usi->data->min_mode || mode > usi->data->max_mode)
 		return -EINVAL;
 
-	val = exynos_usi_modes[usi->data->ver][mode].val;
-	ret = regmap_update_bits(usi->sysreg, usi->sw_conf,
-				 usi->data->sw_conf_mask, val);
-	if (ret)
-		return ret;
+	/* A block with a single protocol has no SW_CONF register */
+	if (usi->data->sw_conf_mask) {
+		val = exynos_usi_modes[usi->data->ver][mode].val;
+		ret = regmap_update_bits(usi->sysreg, usi->sw_conf,
+					 usi->data->sw_conf_mask, val);
+		if (ret)
+			return ret;
+	}
 
 	usi->mode = mode;
 	dev_dbg(usi->dev, "protocol: %s\n",
@@ -190,6 +214,14 @@ static int exynos_usi_enable(const struct exynos_usi *usi)
 		val = readl(usi->regs + USI_OPTION);
 		val &= ~USI_OPTION_CLKSTOP_ON;
 		val |= USI_OPTION_CLKREQ_ON;
+		/*
+		 * For its UART-only block the Exynos 2200 vendor kernel
+		 * writes the whole register (exynos_usi_init() in
+		 * drivers/tty/serial/exynos_tty.c), which also clears bit 0;
+		 * that bit was found set on a Galaxy S22.
+		 */
+		if (!usi->data->sw_conf_mask)
+			val = USI_OPTION_CLKREQ_ON;
 		writel(val, usi->regs + USI_OPTION);
 	}
 
@@ -256,10 +288,14 @@ static int exynos_usi_parse_dt(struct device_node *np, struct exynos_usi *usi)
 		return -EINVAL;
 	usi->mode = mode;
 
-	usi->sysreg = syscon_regmap_lookup_by_phandle_args(np, "samsung,sysreg",
-							   1, &usi->sw_conf);
-	if (IS_ERR(usi->sysreg))
-		return PTR_ERR(usi->sysreg);
+	if (usi->data->sw_conf_mask) {
+		usi->sysreg = syscon_regmap_lookup_by_phandle_args(np,
+								   "samsung,sysreg",
+								   1,
+								   &usi->sw_conf);
+		if (IS_ERR(usi->sysreg))
+			return PTR_ERR(usi->sysreg);
+	}
 
 	usi->clkreq_on = of_property_read_bool(np, "samsung,clkreq-on");
 

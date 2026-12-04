@@ -27,6 +27,7 @@
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 
@@ -44,6 +45,17 @@
 #define ACPM_GS201_INITDATA_BASE	0xa000
 #define ACPM_ZUMA_INITDATA_BASE		0xa000
 #define ACPM_ZUMAPRO_INITDATA_BASE	0xa000
+/* Stock Galaxy S22 device tree, acpm_ipc node: initdata-base = <0xf800> */
+#define ACPM_EXYNOS2200_INITDATA_BASE	0xf800
+
+/*
+ * Stock Galaxy S22 device tree, acpm node: fvmap_offset = <0x44400> with
+ * use-plugin-library, which the vendor kernel's drivers/soc/samsung/acpm/
+ * acpm.c takes as an offset from the start of the SRAM. The table there is
+ * FVMAP_SIZE (8 KiB) long in drivers/soc/samsung/cal-if/fvmap.c.
+ */
+#define ACPM_EXYNOS2200_FVMAP_OFFSET	0x44400
+#define ACPM_FVMAP_SIZE			SZ_8K
 
 /* Sanity limit for the channel count read from SRAM. */
 #define ACPM_MAX_CHANS			64
@@ -180,6 +192,7 @@ struct acpm_chan {
  * @shmem:	pointer to the SRAM configuration data.
  * @sram_base:	base address of SRAM.
  * @sram_size:	size of SRAM.
+ * @fvmap_offset: offset in SRAM of the firmware's DVFS table, 0 if unknown.
  * @chans:	pointer to the ACPM channel parameters retrieved from SRAM.
  * @dev:	pointer to the exynos-acpm device.
  * @handle:	instance of acpm_handle to send to clients.
@@ -189,6 +202,7 @@ struct acpm_info {
 	struct acpm_shmem __iomem *shmem;
 	void __iomem *sram_base;
 	resource_size_t sram_size;
+	loff_t fvmap_offset;
 	struct acpm_chan *chans;
 	struct device *dev;
 	struct acpm_handle handle;
@@ -198,11 +212,17 @@ struct acpm_info {
 /**
  * struct acpm_match_data - of_device_id data.
  * @initdata_base:	offset in SRAM where the channels configuration resides.
- * @acpm_clk_dev_name:	base name for the ACPM clocks device that we're registering.
+ * @acpm_clk_dev_name:	base name for the ACPM clocks device that we're
+ *			registering, NULL if the SoC has no such driver.
+ * @pmic_spmi:		the firmware addresses the PMICs by SPMI slave id.
+ * @fvmap_offset:	offset in SRAM of the firmware's DVFS table, 0 if
+ *			unknown.
  */
 struct acpm_match_data {
 	loff_t initdata_base;
+	loff_t fvmap_offset;
 	const char *acpm_clk_dev_name;
+	bool pmic_spmi;
 };
 
 #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
@@ -762,10 +782,85 @@ static void acpm_clk_pdev_unregister(void *data)
 	platform_device_unregister(data);
 }
 
+/*
+ * The head of a domain's entry in the firmware's DVFS table, struct
+ * fvmap_header of the Exynos 2200 vendor kernel's include/soc/samsung/fvmap.h
+ * up to max_rate. The entries are 52 bytes apart (the whole structure, with
+ * its child ids). o_ratevolt is the offset, from the start of the table, of
+ * the domain's levels: words with the rate in kHz in bits 23:0 (struct
+ * rate_volt).
+ */
+struct acpm_fvmap_header {
+	u8 domain_id;
+	u8 num_of_lv;
+	u8 num_of_members;
+	u8 num_of_pll;
+	u8 num_of_mux;
+	u8 num_of_div;
+	u16 o_famrate;
+	u8 init_lv;
+	u8 num_of_child;
+	u8 parent_id;
+	u8 parent_offset;
+	u16 block_addr[3];
+	u16 o_members;
+	u16 o_ratevolt;
+	u16 o_tables;
+	u32 init_rate;
+	u32 min_rate;
+	u32 max_rate;
+};
+
+#define ACPM_FVMAP_HEADER_STRIDE	52
+#define ACPM_FVMAP_RATE			GENMASK(23, 0)
+
+/* Read only: nothing in the SRAM is written. */
+static int acpm_dvfs_get_domain_info(struct acpm_handle *handle,
+				     unsigned int clk_id,
+				     struct acpm_dvfs_domain_info *info)
+{
+	struct acpm_info *acpm = handle_to_acpm_info(handle);
+	struct acpm_fvmap_header hdr;
+	void __iomem *fvmap;
+	loff_t levels;
+
+	if (!acpm->fvmap_offset)
+		return -EOPNOTSUPP;
+
+	if ((clk_id + 1) * ACPM_FVMAP_HEADER_STRIDE > ACPM_FVMAP_SIZE)
+		return -EINVAL;
+
+	fvmap = acpm->sram_base + acpm->fvmap_offset;
+	memcpy_fromio(&hdr, fvmap + clk_id * ACPM_FVMAP_HEADER_STRIDE,
+		      sizeof(hdr));
+
+	memset(info, 0, sizeof(*info));
+	info->domain_id = hdr.domain_id;
+	info->num_lv = hdr.num_of_lv;
+	info->init_khz = hdr.init_rate;
+	info->min_khz = hdr.min_rate;
+	info->max_khz = hdr.max_rate;
+
+	levels = hdr.o_ratevolt;
+	if (hdr.num_of_lv &&
+	    levels + hdr.num_of_lv * sizeof(u32) <= ACPM_FVMAP_SIZE) {
+		info->first_khz = FIELD_GET(ACPM_FVMAP_RATE,
+					    readl(fvmap + levels));
+		info->last_khz = FIELD_GET(ACPM_FVMAP_RATE,
+					   readl(fvmap + levels +
+						 (hdr.num_of_lv - 1) *
+						 sizeof(u32)));
+	}
+
+	return 0;
+}
+
 static const struct acpm_ops exynos_acpm_driver_ops = {
 	.dvfs = {
 		.set_rate = acpm_dvfs_set_rate,
 		.get_rate = acpm_dvfs_get_rate,
+		.get_rate_raw = acpm_dvfs_get_rate_raw,
+		.get_domain_info = acpm_dvfs_get_domain_info,
 	},
 
 	.pmic = {
@@ -774,6 +869,35 @@ static const struct acpm_ops exynos_acpm_driver_ops = {
 		.write_reg = acpm_pmic_write_reg,
 		.bulk_write = acpm_pmic_bulk_write,
 		.update_reg = acpm_pmic_update_reg,
+	},
+
+	.tmu = {
+		.init = acpm_tmu_init,
+		.read_temp = acpm_tmu_read_temp,
+		.set_threshold = acpm_tmu_set_threshold,
+		.set_interrupt_enable = acpm_tmu_set_interrupt_enable,
+		.tz_control = acpm_tmu_tz_control,
+		.clear_tz_irq = acpm_tmu_clear_tz_irq,
+		.suspend = acpm_tmu_suspend,
+		.resume = acpm_tmu_resume,
+	},
+};
+
+/* The same, for firmware that addresses the PMICs by SPMI slave id. */
+static const struct acpm_ops exynos_acpm_spmi_driver_ops = {
+	.dvfs = {
+		.set_rate = acpm_dvfs_set_rate,
+		.get_rate = acpm_dvfs_get_rate,
+		.get_rate_raw = acpm_dvfs_get_rate_raw,
+		.get_domain_info = acpm_dvfs_get_domain_info,
+	},
+
+	.pmic = {
+		.read_reg = acpm_pmic_spmi_read_reg,
+		.bulk_read = acpm_pmic_spmi_bulk_read,
+		.write_reg = acpm_pmic_spmi_write_reg,
+		.bulk_write = acpm_pmic_spmi_bulk_write,
+		.update_reg = acpm_pmic_spmi_update_reg,
 	},
 
 	.tmu = {
@@ -824,6 +948,9 @@ static int acpm_probe(struct platform_device *pdev)
 				     "Failed to get match data.\n");
 
 	acpm->shmem = acpm->sram_base + match_data->initdata_base;
+	if (match_data->fvmap_offset &&
+	    match_data->fvmap_offset + ACPM_FVMAP_SIZE <= size)
+		acpm->fvmap_offset = match_data->fvmap_offset;
 	acpm->dev = dev;
 
 	ret = acpm_channels_init(acpm);
@@ -834,9 +961,15 @@ static int acpm_probe(struct platform_device *pdev)
 		usable += acpm->chans[i].usable;
 	dev_info(dev, "%u channels, %u usable\n", acpm->num_chans, usable);
 
-	acpm->handle.ops = &exynos_acpm_driver_ops;
+	if (match_data->pmic_spmi)
+		acpm->handle.ops = &exynos_acpm_spmi_driver_ops;
+	else
+		acpm->handle.ops = &exynos_acpm_driver_ops;
 
 	platform_set_drvdata(pdev, acpm);
+
+	if (!match_data->acpm_clk_dev_name)
+		return devm_of_platform_populate(dev);
 
 	acpm_clk_pdev = platform_device_register_data(dev,
 						match_data->acpm_clk_dev_name,
@@ -992,6 +1125,23 @@ static const struct acpm_match_data acpm_zumapro = {
 	.acpm_clk_dev_name = "zumapro-acpm-clk",
 };
 
+/*
+ * Exynos 2200. The vendor kernel's drivers/soc/samsung/acpm/acpm_ipc.c and
+ * fw_header/framework.h describe the same SRAM layout as the Tensor
+ * firmware: the channel table offset in word 2 and the AP's channel count
+ * (ipc_ap_max) in word 6 of the init data, 18-word channel descriptors, and
+ * the sequence number in bits 21:16 of a message. Only the PMIC commands
+ * differ. The DVFS and TMU messages are the Tensor ones (vendor kernel:
+ * drivers/soc/samsung/cal-if/acpm_dvfs.c and
+ * drivers/thermal/samsung/exynos_acpm_tmu.h).
+ */
+static const struct acpm_match_data acpm_exynos2200 = {
+	.initdata_base = ACPM_EXYNOS2200_INITDATA_BASE,
+	.fvmap_offset = ACPM_EXYNOS2200_FVMAP_OFFSET,
+	.acpm_clk_dev_name = "exynos2200-acpm-clk",
+	.pmic_spmi = true,
+};
+
 static const struct of_device_id acpm_match[] = {
 	{
 		.compatible = "google,gs101-acpm-ipc",
@@ -1005,6 +1155,9 @@ static const struct of_device_id acpm_match[] = {
 	}, {
 		.compatible = "google,zumapro-acpm-ipc",
 		.data = &acpm_zumapro,
+	}, {
+		.compatible = "samsung,exynos2200-acpm-ipc",
+		.data = &acpm_exynos2200,
 	},
 	{},
 };

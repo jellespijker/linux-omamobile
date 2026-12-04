@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B) with its Bluetooth and Wi-Fi described
+ *
+ * exynos2200-r0s-bt.dts plus the PCIe controller and PHY of the Wi-Fi half
+ * of the QCA6490 and their power domain. They are in the plain board file, disabled; nothing is
+ * described here that is not there.
+ */
+
+#include "exynos2200-r0s-bt.dts"
+
+&pcie_0 {
+	status = "okay";
+};
+
+&pcie_0_phy {
+	status = "okay";
+};
+
+&pd_hsi1 {
+	status = "okay";
+};

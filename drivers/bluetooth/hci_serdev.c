@@ -407,6 +407,11 @@ void hci_uart_unregister_device(struct hci_uart *hu)
 
 	if (test_bit(HCI_UART_PROTO_READY, &hu->flags)) {
 		clear_bit(HCI_UART_PROTO_READY, &hu->flags);
+		/*
+		 * A controller that holds its RTS off would otherwise keep
+		 * the close waiting for output that it will never take.
+		 */
+		serdev_device_write_flush(hu->serdev);
 		serdev_device_close(hu->serdev);
 	}
 	percpu_free_rwsem(&hu->proto_lock);

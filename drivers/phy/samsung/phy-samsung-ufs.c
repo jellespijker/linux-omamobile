@@ -378,6 +378,9 @@ static const struct of_device_id samsung_ufs_phy_match[] = {
 		.compatible = "google,zumapro-ufs-phy",
 		.data = &tensor_zumapro_ufs_phy,
 	}, {
+		.compatible = "samsung,exynos2200-ufs-phy",
+		.data = &exynos2200_ufs_phy,
+	}, {
 		.compatible = "samsung,exynos7-ufs-phy",
 		.data = &exynos7_ufs_phy,
 	}, {

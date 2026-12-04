@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B) with its Bluetooth described
+ *
+ * The plain board file plus the nodes for the Bluetooth half of the QCA6490:
+ * the sub-PMIC's GPIOs, the chip's supply switch and power sequencer, and the
+ * Bluetooth UART. They are in the plain board file, disabled; nothing is
+ * described here that is not there.
+ */
+
+#include "exynos2200-r0s.dts"
+
+&s2mps26_gpio {
+	status = "okay";
+};
+
+&usi_bt {
+	status = "okay";
+};
+
+&vreg_wlan {
+	status = "okay";
+};
+
+&wcn6855_pmu {
+	status = "okay";
+};

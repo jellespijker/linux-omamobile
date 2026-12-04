@@ -600,6 +600,9 @@ static int __init rdinit_setup(char *str)
 }
 __setup("rdinit=", rdinit_setup);
 
+/* r0s bring-up only: arch/arm64/kernel/setup.c */
+void r0s_mark(int n);
+
 #ifndef CONFIG_SMP
 static inline void setup_nr_cpu_ids(void) { }
 static inline void smp_prepare_cpus(unsigned int maxcpus) { }
@@ -1016,7 +1019,9 @@ void start_kernel(void)
 	setup_command_line(command_line);
 	setup_nr_cpu_ids();
 	setup_per_cpu_areas();
+	r0s_mark(6);
 	smp_prepare_boot_cpu();	/* arch-specific boot-cpu hooks */
+	r0s_mark(9);
 	early_numa_node_init();
 	boot_cpu_hotplug_init();
 
@@ -1047,6 +1052,7 @@ void start_kernel(void)
 	sort_main_extable();
 	trap_init();
 	mm_core_init();
+	r0s_mark(10);
 	maple_tree_init();
 	poking_init();
 	ftrace_init();
@@ -1125,6 +1131,7 @@ void start_kernel(void)
 	 * this. But we do want output early, in case something goes wrong.
 	 */
 	console_init();
+	r0s_mark(11);
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);
@@ -1588,6 +1595,7 @@ static int __ref kernel_init(void *unused)
 	do_sysctl_args();
 
 	if (ramdisk_execute_command) {
+		r0s_mark(14);
 		ret = run_init_process(ramdisk_execute_command);
 		if (!ret)
 			return 0;
@@ -1665,6 +1673,7 @@ static noinline void __init kernel_init_freeable(void)
 	lockup_detector_init();
 
 	smp_init();
+	r0s_mark(12);
 	sched_init_smp();
 
 	workqueue_init_topology();
@@ -1673,6 +1682,7 @@ static noinline void __init kernel_init_freeable(void)
 	page_alloc_init_late();
 
 	do_basic_setup();
+	r0s_mark(13);
 
 	kunit_run_all_tests();
 

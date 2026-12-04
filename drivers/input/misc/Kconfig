@@ -242,6 +242,19 @@ config INPUT_PM8941_PWRKEY
 	  To compile this driver as a module, choose M here: the module
 	  will be called pm8941-pwrkey.
 
+config INPUT_S2MPS25_ACPM_KEYS
+	tristate "Samsung S2MPS25 power and volume-down keys through ACPM"
+	depends on EXYNOS_ACPM_PROTOCOL
+	depends on OF
+	help
+	  Say Y here if you want support for the power and volume-down keys
+	  wired to the Samsung S2MPS25 PMIC of Exynos 2200 boards, which is
+	  reached through the ACPM firmware. The driver polls the PMIC's
+	  status register.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called s2mps25-acpm-keys.
+
 config INPUT_PM8XXX_VIBRATOR
 	tristate "Qualcomm PM8XXX vibrator support"
 	depends on MFD_PM8XXX || MFD_SPMI_PMIC

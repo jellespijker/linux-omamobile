@@ -278,6 +278,52 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 
+/*
+ * r0s bring-up only, never for a release: this phone gives the kernel no
+ * early console, so paint one coloured band per boot milestone straight onto
+ * the bootloader's framebuffer. Counting the bands says how far a silent boot
+ * got. The framebuffer is mapped a page at a time through the earlycon fixmap
+ * slot, which works from early_fixmap_init() on.
+ */
+void r0s_mark(int n);
+void r0s_mark(int n)
+{
+	static const u32 colour[] = {
+		0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00,
+		0xffff00ff, 0xff00ffff, 0xffffffff,
+	};
+	const phys_addr_t fb = 0xf6200000;
+	const unsigned int stride = 1080 * 4;
+	phys_addr_t start, end, pg;
+	u32 c;
+
+	if (n < 1 || n > 14)
+		return;
+	c = colour[(n - 1) % 7];
+	/* seven colours, used twice: bands 8-14 carry a black notch at the left */
+	start = fb + (phys_addr_t)(1480 + (n - 1) * 40) * stride;
+	end = start + 30 * stride;
+	for (pg = start & PAGE_MASK; pg < end; pg += PAGE_SIZE) {
+		u32 *v;
+		unsigned int i;
+
+		set_fixmap_io(FIX_EARLYCON_MEM_BASE, pg);
+		v = (u32 *)fix_to_virt(FIX_EARLYCON_MEM_BASE);
+		for (i = 0; i < PAGE_SIZE / 4; i++) {
+			phys_addr_t a = pg + i * 4;
+
+			if (a < start || a >= end)
+				continue;
+			if (n >= 8 && ((a - fb) % stride) / 4 < 120)
+				writel(0xff000000, v + i);
+			else
+				writel(c, v + i);
+		}
+		/* also flushes the TLB entry before the slot is reused */
+		clear_fixmap(FIX_EARLYCON_MEM_BASE);
+	}
+}
+
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
 	setup_initial_init_mm(_text, _etext, _edata, _end);
@@ -288,8 +334,10 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 
 	early_fixmap_init();
 	early_ioremap_init();
+	r0s_mark(1);
 
 	setup_machine_fdt(__fdt_pointer);
+	r0s_mark(2);
 
 	/*
 	 * Initialise the static keys early as they may be enabled by the
@@ -330,8 +378,10 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	}
 
 	arm64_memblock_init();
+	r0s_mark(3);
 
 	paging_init();
+	r0s_mark(4);
 
 	acpi_table_upgrade();
 
@@ -357,6 +407,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	init_bootcpu_ops();
 	smp_init_cpus();
 	smp_build_mpidr_hash();
+	r0s_mark(5);
 
 #ifdef CONFIG_ARM64_SW_TTBR0_PAN
 	/*

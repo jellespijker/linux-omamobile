@@ -18,15 +18,34 @@
 #include <linux/types.h>
 #include <linux/units.h>
 
+struct acpm_clk_variant;
+
 struct acpm_clk {
 	u32 id;
 	struct clk_hw hw;
 	unsigned int mbox_chan_id;
 	struct acpm_handle *handle;
+	const struct acpm_clk_variant *variant;
+	struct device *dev;
+	u32 cur_khz;
 };
 
+/**
+ * struct acpm_clk_variant - one DVFS domain.
+ * @name:	clock name.
+ * @rates:	optional table of the only rates that may be requested, in
+ *		kHz and in ascending order.
+ * @nr_rates:	number of entries in @rates.
+ * @max_khz:	with @rates, cap on the rate, in kHz. If it points to 0, the
+ *		clock is read-only.
+ * @read_only:	the rate can be read but never requested.
+ */
 struct acpm_clk_variant {
 	const char *name;
+	const u32 *rates;
+	unsigned int nr_rates;
+	const unsigned int *max_khz;
+	bool read_only;
 };
 
 /**
@@ -304,6 +323,83 @@ static const struct acpm_clk_driver_data acpm_clk_zuma = {
 	.mbox_chan_id = 0,
 };
 
+/*
+ * Exynos 2200 (s5e9925). The DVFS domains are the vendor kernel's
+ * enum acpm_dvfs_id (drivers/soc/samsung/cal-if/s5e9925/acpm_dvfs_s5e9925.h):
+ * MIF, INT, CPUCL0, CPUCL1, CPUCL2 and 24 more, and the request is the one
+ * above (exynos_acpm_set_rate() in cal-if/acpm_dvfs.c: the domain index, the
+ * rate in kHz, FREQ_REQ) on channel 0 (stock Galaxy S22 device tree, cal_if
+ * node: acpm-ipc-channel = <0x00>). Only the first five domains are
+ * registered. MIF and INT can only be read.
+ *
+ * The vendor kernel never asks the firmware for a rate: nothing calls its
+ * exynos_acpm_get_rate(). It reads a domain's rate back from the clock
+ * controller (vclk_recalc_rate() in cal-if/vclk.c) and takes the boot rate
+ * from its tables, and this phone's firmware answers FREQ_GET with zero. So
+ * the rate of these clocks is the last one requested, and before the first
+ * request the rate the firmware's own table starts the domain at (init_rate
+ * of struct fvmap_header, include/soc/samsung/fvmap.h).
+ *
+ * The firmware chooses the voltage for a rate, so the only rates this driver
+ * will ever request for a CPU cluster are those of the stock Galaxy S22
+ * device tree (exynos-acme, freq-table of domain@0, domain@1 and domain@2),
+ * whatever a consumer asks for.
+ */
+static const u32 exynos2200_cpucl0_rates[] = {
+	 400000,  576000,  672000,  768000,  864000,  960000, 1056000,
+	1152000, 1248000, 1344000, 1440000, 1536000, 1632000, 1728000,
+	1824000,
+};
+
+static const u32 exynos2200_cpucl1_rates[] = {
+	 576000,  672000,  768000,  864000,  960000, 1056000, 1152000,
+	1248000, 1344000, 1440000, 1536000, 1632000, 1728000, 1824000,
+	1920000, 2016000, 2112000, 2208000, 2304000, 2400000, 2515000,
+};
+
+static const u32 exynos2200_cpucl2_rates[] = {
+	 576000,  672000,  768000,  864000,  960000, 1056000, 1152000,
+	1248000, 1344000, 1440000, 1536000, 1632000, 1728000, 1824000,
+	1920000, 2016000, 2112000, 2208000, 2304000, 2400000, 2515000,
+	2611000, 2707000, 2803000,
+};
+
+/*
+ * Staged bring-up: no CPU cluster is ever asked for more than this rate. 0
+ * (the default) makes the CPU clocks read-only: a request rounds to the
+ * rate the clock already has and none reaches the firmware. Set it when
+ * loading the module or at runtime through
+ * /sys/module/clk_acpm/parameters/exynos2200_cpu_max_khz; 2803000 is the
+ * whole stock range.
+ */
+static unsigned int exynos2200_cpu_max_khz;
+module_param(exynos2200_cpu_max_khz, uint, 0644);
+MODULE_PARM_DESC(exynos2200_cpu_max_khz,
+		 "exynos2200: highest CPU cluster rate in kHz, 0 = read-only (default)");
+
+#define EXYNOS2200_ACPM_CPU_CLK(cname, table)		\
+	{						\
+		.name		= cname,		\
+		.rates		= table,		\
+		.nr_rates	= ARRAY_SIZE(table),	\
+		.max_khz	= &exynos2200_cpu_max_khz, \
+	}
+
+static const struct acpm_clk_variant exynos2200_acpm_clks[] = {
+	{ .name = "mif", .read_only = true },
+	{ .name = "int", .read_only = true },
+	EXYNOS2200_ACPM_CPU_CLK("cpucl0", exynos2200_cpucl0_rates),
+	EXYNOS2200_ACPM_CPU_CLK("cpucl1", exynos2200_cpucl1_rates),
+	EXYNOS2200_ACPM_CPU_CLK("cpucl2", exynos2200_cpucl2_rates),
+};
+
+static const struct acpm_clk_driver_data acpm_clk_exynos2200 = {
+	.clks = exynos2200_acpm_clks,
+	.nr_clks = ARRAY_SIZE(exynos2200_acpm_clks),
+	.flags = CLK_GET_RATE_NOCACHE,
+	.mbox_chan_id = 0,
+};
+
 static unsigned long acpm_clk_recalc_rate(struct clk_hw *hw,
 					  unsigned long parent_rate)
 {
@@ -328,13 +424,164 @@ static const struct clk_ops acpm_clk_ops = {
 	.set_rate = acpm_clk_set_rate,
 };
 
+/* The last rate requested, or the one found when the clock was registered. */
+static unsigned long acpm_clk_tracked_recalc_rate(struct clk_hw *hw,
+						  unsigned long parent_rate)
+{
+	struct acpm_clk *clk = to_acpm_clk(hw);
+
+	return (unsigned long)READ_ONCE(clk->cur_khz) * HZ_PER_KHZ;
+}
+
+/* A domain whose rate is only ever read. */
+static const struct clk_ops acpm_clk_ro_ops = {
+	.recalc_rate = acpm_clk_tracked_recalc_rate,
+};
+
+/*
+ * The highest rate of the table at or below @rate and the cap, else the
+ * lowest, in kHz.
+ */
+static u32 acpm_clk_table_find(const struct acpm_clk_variant *variant,
+			       unsigned long rate)
+{
+	unsigned long khz = rate / HZ_PER_KHZ;
+	u32 found = variant->rates[0];
+	unsigned int i;
+
+	khz = min_t(unsigned long, khz, READ_ONCE(*variant->max_khz));
+
+	for (i = 1; i < variant->nr_rates; i++)
+		if (variant->rates[i] <= khz)
+			found = variant->rates[i];
+
+	return found;
+}
+
+static int acpm_clk_table_determine_rate(struct clk_hw *hw,
+					 struct clk_rate_request *req)
+{
+	struct acpm_clk *clk = to_acpm_clk(hw);
+
+	/* Read-only: the rate stays what it is. */
+	if (!READ_ONCE(*clk->variant->max_khz)) {
+		req->rate = acpm_clk_tracked_recalc_rate(hw, 0);
+		return 0;
+	}
+
+	req->rate = (unsigned long)acpm_clk_table_find(clk->variant, req->rate) *
+		    HZ_PER_KHZ;
+
+	return 0;
+}
+
+static int acpm_clk_table_set_rate(struct clk_hw *hw, unsigned long rate,
+				   unsigned long parent_rate)
+{
+	struct acpm_clk *clk = to_acpm_clk(hw);
+	int ret;
+
+	/* Read-only: leave the firmware's state alone. */
+	if (!READ_ONCE(*clk->variant->max_khz)) {
+		dev_dbg(clk->dev, "%s: read-only, %lu kHz not sent\n",
+			clk->variant->name, rate / HZ_PER_KHZ);
+		return 0;
+	}
+
+	/* Nothing but a rate of the table, at or below the cap, is sent. */
+	if ((unsigned long)acpm_clk_table_find(clk->variant, rate) *
+	    HZ_PER_KHZ != rate)
+		return -EINVAL;
+
+	ret = clk->handle->ops->dvfs.set_rate(clk->handle, clk->mbox_chan_id,
+					      clk->id, rate);
+	if (ret) {
+		dev_err(clk->dev, "%s: setting %lu kHz failed: %d\n",
+			clk->variant->name, rate / HZ_PER_KHZ, ret);
+		return ret;
+	}
+
+	WRITE_ONCE(clk->cur_khz, rate / HZ_PER_KHZ);
+
+	return 0;
+}
+
+static bool acpm_clk_table_has(const struct acpm_clk_variant *variant, u32 khz)
+{
+	unsigned int i;
+
+	for (i = 0; i < variant->nr_rates; i++)
+		if (variant->rates[i] == khz)
+			return true;
+
+	return false;
+}
+
+/*
+ * Find the rate a tracked clock starts with, and say once what the firmware
+ * answers and what its table holds. Only reads: one FREQ_GET and the table
+ * in the SRAM.
+ */
+static void acpm_clk_tracked_init(struct acpm_clk *clk)
+{
+	const struct acpm_clk_variant *variant = clk->variant;
+	struct acpm_dvfs_domain_info info = {};
+	const struct acpm_dvfs_ops *ops = &clk->handle->ops->dvfs;
+	u32 reply[4] = {};
+	int ret, info_ret;
+	u32 khz = 0;
+
+	ret = ops->get_rate_raw(clk->handle, clk->mbox_chan_id, clk->id, reply);
+	info_ret = ops->get_domain_info(clk->handle, clk->id, &info);
+
+	dev_info(clk->dev,
+		 "%s (domain %u): FREQ_GET ret %d, reply %#x %#x %#x %#x\n",
+		 variant->name, clk->id, ret, reply[0], reply[1], reply[2],
+		 reply[3]);
+	dev_info(clk->dev,
+		 "%s: table ret %d, id %#x, %u levels %u..%u kHz, init %u, min %u, max %u kHz\n",
+		 variant->name, info_ret, info.domain_id, info.num_lv,
+		 info.first_khz, info.last_khz, info.init_khz, info.min_khz,
+		 info.max_khz);
+
+	if (!ret && reply[1] &&
+	    (!variant->rates || acpm_clk_table_has(variant, reply[1])))
+		khz = reply[1];
+	else if (!info_ret && info.init_khz &&
+		 (!variant->rates || acpm_clk_table_has(variant, info.init_khz)))
+		khz = info.init_khz;
+
+	if (!khz && variant->rates) {
+		khz = variant->rates[0];
+		dev_warn(clk->dev,
+			 "%s: current rate unknown, reported as %u kHz\n",
+			 variant->name, khz);
+	}
+
+	clk->cur_khz = khz;
+}
+
+static const struct clk_ops acpm_clk_table_ops = {
+	.recalc_rate = acpm_clk_tracked_recalc_rate,
+	.determine_rate = acpm_clk_table_determine_rate,
+	.set_rate = acpm_clk_table_set_rate,
+};
+
 static int acpm_clk_register(struct device *dev, struct acpm_clk *aclk,
 			     const char *name, unsigned long flags)
 {
 	struct clk_init_data init = {};
 
 	init.name = name;
-	init.ops = &acpm_clk_ops;
+	if (aclk->variant->read_only || aclk->variant->rates)
+		acpm_clk_tracked_init(aclk);
+
+	if (aclk->variant->read_only)
+		init.ops = &acpm_clk_ro_ops;
+	else if (aclk->variant->rates)
+		init.ops = &acpm_clk_table_ops;
+	else
+		init.ops = &acpm_clk_ops;
 	init.flags = flags;
 	aclk->hw.init = &init;
 
@@ -498,6 +745,8 @@ static int acpm_clk_probe(struct platform_device *pdev)
 		aclk->id = i;
 		aclk->handle = acpm_handle;
 		aclk->mbox_chan_id = mbox_chan_id;
+		aclk->variant = &drv_data->clks[i];
+		aclk->dev = dev;
 
 		hws[i] = &aclk->hw;
 
@@ -549,6 +798,9 @@ static const struct platform_device_id acpm_clk_id[] = {
 	}, {
 		.name = "zumapro-acpm-clk",
 		.driver_data = (kernel_ulong_t)&acpm_clk_zumapro,
+	}, {
+		.name = "exynos2200-acpm-clk",
+		.driver_data = (kernel_ulong_t)&acpm_clk_exynos2200,
 	},
 	{ }
 };

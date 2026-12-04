@@ -44,6 +44,7 @@ properties:
               - samsung,exynosautov920-usi
           - const: samsung,exynos850-usi
       - enum:
+          - samsung,exynos2200-uart-usi
           - samsung,exynos850-usi
           - samsung,exynos8895-usi
 
@@ -113,7 +114,6 @@ required:
   - ranges
   - "#address-cells"
   - "#size-cells"
-  - samsung,sysreg
   - samsung,mode
 
 allOf:
@@ -121,7 +121,25 @@ allOf:
       properties:
         compatible:
           contains:
+            const: samsung,exynos2200-uart-usi
+
+    then:
+      properties:
+        samsung,sysreg: false
+
+        samsung,mode:
+          const: 1
+
+    else:
+      required:
+        - samsung,sysreg
+
+  - if:
+      properties:
+        compatible:
+          contains:
             enum:
+              - samsung,exynos2200-uart-usi
               - samsung,exynos850-usi
 
     then:

@@ -63,6 +63,16 @@
 /* max retry count when init fails */
 #define MAX_INIT_RETRIES 3
 
+/*
+ * Bring-up: the controller is given 1 to 10 ms after the command that
+ * changes its baud rate, and the firmware download starts right after. This
+ * adds a wait before the download, to tell whether a controller needs more.
+ */
+static unsigned int baud_change_delay_ms;
+module_param(baud_change_delay_ms, uint, 0644);
+MODULE_PARM_DESC(baud_change_delay_ms,
+		 "Extra wait after the change to the operating baud rate, in ms (bring-up)");
+
 /* Controller dump header */
 #define QCA_SSR_DUMP_HANDLE		0x0108
 #define QCA_DUMP_PACKET_SIZE		255
@@ -1555,6 +1565,12 @@ error:
 			break;
 		}
 
+		if (baud_change_delay_ms) {
+			bt_dev_info(hu->hdev, "waiting %u ms after the baud rate change",
+				    baud_change_delay_ms);
+			msleep(baud_change_delay_ms);
+		}
+
 		switch (soc_type) {
 		case QCA_WCN3990:
 			/* Wait for the controller to send the vendor event
@@ -2060,6 +2076,12 @@ out:
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
+				/*
+				 * What the controller did not take before it
+				 * was switched off must not reach it after
+				 * it is switched on again.
+				 */
+				serdev_device_write_flush(hu->serdev);
 				serdev_device_close(hu->serdev);
 				ret = serdev_device_open(hu->serdev);
 				if (ret) {

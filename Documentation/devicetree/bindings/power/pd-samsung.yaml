@@ -17,6 +17,7 @@ properties:
   compatible:
     enum:
       - google,gs101-pd
+      - samsung,exynos2200-hsi1-pd
       - samsung,exynos4210-pd
       - samsung,exynos5433-pd
 
@@ -50,6 +51,18 @@ properties:
     description:
       Distributed TrustZone Protection Control (DTZPC) node.
 
+  samsung,cmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The clock controller of the domain's block, for a domain that sets
+      registers of it after power-on.
+
+  samsung,sysreg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The system registers of the domain's block, for a domain that sets
+      registers of them after power-on.
+
 required:
   - compatible
   - "#power-domain-cells"
@@ -62,7 +75,9 @@ allOf:
         properties:
           compatible:
             contains:
-              const: google,gs101-pd
+              enum:
+                - google,gs101-pd
+                - samsung,exynos2200-hsi1-pd
     then:
       properties:
         samsung,dtzpc: false

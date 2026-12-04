@@ -70,6 +70,7 @@
 				 UNIPRO_PCLK_STOP)
 /* HCI_MISC is also known as HCI_FORCE_HCS */
 #define HCI_MISC		0xB4
+#define MPHY_APBCLK_CTRL_EN	BIT(10)
 #define REFCLK_CTRL_EN		BIT(7)
 #define UNIPRO_PCLK_CTRL_EN	BIT(6)
 #define UNIPRO_MCLK_CTRL_EN	BIT(5)
@@ -106,6 +107,7 @@
 #define UFS_GS101_RD_SHARABLE		BIT(0)
 #define UFS_GS101_SHARABLE		(UFS_GS101_WR_SHARABLE | \
 					 UFS_GS101_RD_SHARABLE)
+#define UFS_EXYNOS2200_SHARABLE		GENMASK(21, 20)
 #define UFS_SHAREABILITY_OFFSET		0x710
 
 /* Multi-host registers */
@@ -2347,6 +2349,28 @@ static int zumapro_ufs_pre_pwr_change(struct exynos_ufs *ufs,
 	return gs101_ufs_pre_pwr_change(ufs, pwr);
 }
 
+/*
+ * Exynos 2200 (s5e9925). The PCS and UniPro entries of init_cfg_evt1,
+ * post_init_cfg_evt1 and calib_of_hs_rate_a/b in the vendor kernel's
+ * drivers/scsi/ufs/s5e9925/ufs-cal.h are the ones the Tensor G4 hooks
+ * program, for the same 38.4 MHz reference clock.
+ */
+static int exynos2200_ufs_pre_link(struct exynos_ufs *ufs)
+{
+	u32 misc;
+
+	/*
+	 * The vendor driver lets the host stop the M-PHY APB clock by itself
+	 * and takes that back around every access to the PMA. This driver
+	 * never hands the clock over, so drop what the bootloader may have
+	 * left before the PHY is programmed.
+	 */
+	misc = hci_readl(ufs, HCI_MISC);
+	hci_writel(ufs, misc & ~MPHY_APBCLK_CTRL_EN, HCI_MISC);
+
+	return zumapro_ufs_pre_link(ufs);
+}
+
 static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
 	.name				= "exynos_ufs",
 	.init				= exynos_ufs_init,
@@ -2606,6 +2630,29 @@ static const struct exynos_ufs_drv_data zumapro_ufs_drvs = {
 	.pre_pwr_change		= zumapro_ufs_pre_pwr_change,
 };
 
+/*
+ * The stock device tree sets "fixed-prdt-req_list-ocs", so the UTRD follows
+ * the UFSHCI specification as on gs201. The SMU is set up through the secure
+ * monitor in the vendor driver, hence EXYNOS_UFS_OPT_UFSPR_SECURE. The vendor
+ * driver's auto-hibernate needs host timers this driver doesn't program.
+ */
+static const struct exynos_ufs_drv_data exynos2200_ufs_drvs = {
+	.uic_attr		= &gs101_uic_attr,
+	.quirks			= UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR |
+				  UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL |
+				  UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8 |
+				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING,
+	.opts			= EXYNOS_UFS_OPT_SKIP_CONFIG_PHY_ATTR |
+				  EXYNOS_UFS_OPT_UFSPR_SECURE |
+				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT,
+	.iocc_mask		= UFS_EXYNOS2200_SHARABLE,
+	.drv_init		= zuma_ufs_drv_init,
+	.suspend		= gs101_ufs_suspend,
+	.pre_link		= exynos2200_ufs_pre_link,
+	.post_link		= zumapro_ufs_post_link,
+	.pre_pwr_change		= zumapro_ufs_pre_pwr_change,
+};
+
 static const struct exynos_ufs_drv_data exynosautov920_ufs_drvs = {
 	.uic_attr               = &exynos7_uic_attr,
 	.quirks                 = UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING,
@@ -2630,6 +2677,8 @@ static const struct of_device_id exynos_ufs_of_match[] = {
 	  .data	      = &zuma_ufs_drvs },
 	{ .compatible = "google,zumapro-ufs",
 	  .data	      = &zumapro_ufs_drvs },
+	{ .compatible = "samsung,exynos2200-ufs",
+	  .data	      = &exynos2200_ufs_drvs },
 	{ .compatible = "samsung,exynos7-ufs",
 	  .data	      = &exynos_ufs_drvs },
 	{ .compatible = "samsung,exynosautov9-ufs",
