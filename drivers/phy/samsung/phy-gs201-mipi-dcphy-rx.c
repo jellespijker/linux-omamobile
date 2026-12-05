@@ -317,6 +317,20 @@ static int skew_cal = -1;
 module_param(skew_cal, int, 0644);
 MODULE_PARM_DESC(skew_cal, "D-PHY skew calibration: -1 vendor (on), 0 off, 1 on");
 
+/*
+ * Diagnosis: the data lanes' HS settle count (field of the stock setfile
+ * entry <0x30 0 8 .. index 1>) and its clock select (<0x30 8 1 .. index
+ * 2>). -1: the vendor's, is_hw_find_settle() on the 4nm table and
+ * get_settle_clk_sel().
+ */
+static int settle = -1;
+module_param(settle, int, 0644);
+MODULE_PARM_DESC(settle, "D-PHY data lane settle count, -1 vendor table, 0..255");
+
+static int settle_clk = -1;
+module_param(settle_clk, int, 0644);
+MODULE_PARM_DESC(settle_clk, "D-PHY settle clock select, -1 vendor, 0 or 1");
+
 static struct gs201_dcphy *gs201_dcphy_traced;
 
 static void gs201_dcphy_trace_mmio(const char *op, const void __iomem *addr,
@@ -642,9 +656,11 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 	}
 
 	val[DCPHY_SF_FIX] = 0;
-	val[DCPHY_SF_SETTLE] = exynos2200_dphy_settle_count(mbps);
+	val[DCPHY_SF_SETTLE] = settle >= 0 && settle <= 255 ? settle :
+				 exynos2200_dphy_settle_count(mbps);
 	/* get_settle_clk_sel(): D-PHY, PHY_REF_SPEED 1500 Mbps */
-	val[DCPHY_SF_SETTLE_CLK] = mbps >= 1500 ? 0 : 1;
+	val[DCPHY_SF_SETTLE_CLK] = settle_clk >= 0 ? !!settle_clk :
+				     mbps >= 1500 ? 0 : 1;
 	/* get_skew_cal(): CSIS v8.0 is 5.4 or later, so always on */
 	val[DCPHY_SF_SKEW_CAL] = skew_cal >= 0 ? !!skew_cal : 1;
 	/* get_skew_delay_sel() */
