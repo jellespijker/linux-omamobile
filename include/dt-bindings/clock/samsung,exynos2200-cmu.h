@@ -272,6 +272,13 @@
 #define CLK_GOUT_CMU_AUD_NOC			252
 #define CLK_GOUT_CMU_VTS_DMIC			253
 
+/*
+ * CMU_TOP gate in front of the front camera's master clock divider
+ * (vendor cal-if/s5e9925/cmucal: CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0 at 0x2030,
+ * CLK_DIV(DIV_CLKCMU_CIS_CLK0, GATE_CLKCMU_CIS_CLK0) in cmucal-node.c)
+ */
+#define CLK_GOUT_CMU_CIS_CLK0			254
+
 /* CMU_ALIVE */
 #define CLK_MOUT_ALIVE_NOC_USER			1
 #define CLK_MOUT_ALIVE_RCO_SPMI_USER		2

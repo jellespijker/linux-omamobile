@@ -14,6 +14,7 @@
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/sort.h>
 #include <linux/types.h>
@@ -32,6 +33,9 @@ struct acpm_clk {
 	/* The rates that may be requested: the variant's, or the firmware's */
 	const u32 *rates;
 	unsigned int nr_rates;
+	/* For a domain with a floor: the levels of the firmware's table */
+	u32 *fw_levels;
+	unsigned int nr_fw_levels;
 };
 
 /**
@@ -51,6 +55,8 @@ struct acpm_clk {
  * @floor_khz:	with @fvmap_rates, lowest level used, in kHz.
  * @ceil_khz:	with @fvmap_rates, highest level used, in kHz.
  * @no_freq_get: never ask the firmware for the rate (FREQ_GET).
+ * @floor:	index into acpm_clk_floors[] of a read-only domain that may be
+ *		given one fixed rate request (a floor), plus one; 0 for none.
  */
 struct acpm_clk_variant {
 	const char *name;
@@ -63,6 +69,7 @@ struct acpm_clk_variant {
 	u32 floor_khz;
 	u32 ceil_khz;
 	bool no_freq_get;
+	unsigned int floor;
 };
 
 /**
@@ -424,6 +431,100 @@ module_param(exynos2200_gpu_max_khz, uint, 0644);
 MODULE_PARM_DESC(exynos2200_gpu_max_khz,
 		 "exynos2200: highest GPU (G3D) rate in kHz, 0 = read-only (default)");
 
+/*
+ * Exynos 2200 MIF and INT floors. The vendor kernel holds the bus domains up
+ * while storage is busy: the UFS driver asks PM_QOS_DEVICE_THROUGHPUT (INT)
+ * for freq-int of its "ufs-pm-qos" node (stock Galaxy S22 device tree:
+ * 0x510e0 = 332000 kHz) whenever its clocks are on (exynos_ufs_setup_clocks()
+ * in drivers/scsi/ufs/ufs-exynos.c), and its perf module asks
+ * PM_QOS_BUS_THROUGHPUT (MIF) for perf-mif (0x3066a0 = 3172000 kHz) under
+ * load (ufs-exynos-perf.c). Those requests end in exynos_devfreq_set_freq()
+ * -> cal_dfs_set_rate() -> exynos_acpm_set_rate(): the same FREQ_REQ as
+ * above, for DVFS domain 0 (MIF) or 1 (INT).
+ *
+ * This kernel has no bus DVFS, so nothing requests either domain, and the
+ * firmware answers FREQ_GET with zero: the rate is unknown. A nonzero floor
+ * sends one request for the lowest level of the firmware's table at or above
+ * it, at probe and whenever the parameter is written. 0 (default) sends
+ * nothing. The firmware picks the voltage. Writing a lower value requests
+ * that level instead: it is a fixed request, not a minimum among others.
+ */
+static unsigned int acpm_clk_floor_khz[2];
+static struct acpm_clk *acpm_clk_floor_clk[2];
+static DEFINE_MUTEX(acpm_clk_floor_lock);
+
+static int acpm_clk_floor_apply(struct acpm_clk *clk, unsigned int want)
+{
+	u32 pick = 0, top = 0;
+	unsigned int i;
+	int ret;
+
+	if (!want || !clk->nr_fw_levels)
+		return 0;
+
+	for (i = 0; i < clk->nr_fw_levels; i++) {
+		u32 khz = clk->fw_levels[i];
+
+		top = max(top, khz);
+		if (khz >= want && (!pick || khz < pick))
+			pick = khz;
+	}
+	if (!pick)
+		pick = top;
+
+	ret = clk->handle->ops->dvfs.set_rate(clk->handle, clk->mbox_chan_id,
+					      clk->id, (unsigned long)pick * HZ_PER_KHZ);
+	dev_info(clk->dev, "%s (domain %u): floor %u kHz: requested level %u kHz: %d\n",
+		 clk->variant->name, clk->id, want, pick, ret);
+	if (!ret)
+		WRITE_ONCE(clk->cur_khz, pick);
+	return ret;
+}
+
+/* The device is going: forget its clock */
+static void acpm_clk_floor_forget(void *data)
+{
+	unsigned long idx = (unsigned long)data;
+
+	mutex_lock(&acpm_clk_floor_lock);
+	acpm_clk_floor_clk[idx] = NULL;
+	mutex_unlock(&acpm_clk_floor_lock);
+}
+
+static int acpm_clk_floor_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int *p = kp->arg;
+	unsigned int idx = p - acpm_clk_floor_khz;
+	unsigned int khz;
+	int ret;
+
+	ret = kstrtouint(val, 0, &khz);
+	if (ret)
+		return ret;
+
+	mutex_lock(&acpm_clk_floor_lock);
+	*p = khz;
+	if (idx < ARRAY_SIZE(acpm_clk_floor_clk) && acpm_clk_floor_clk[idx])
+		ret = acpm_clk_floor_apply(acpm_clk_floor_clk[idx], khz);
+	mutex_unlock(&acpm_clk_floor_lock);
+
+	return ret;
+}
+
+static const struct kernel_param_ops acpm_clk_floor_ops = {
+	.set = acpm_clk_floor_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(exynos2200_mif_floor_khz, &acpm_clk_floor_ops,
+		&acpm_clk_floor_khz[0], 0644);
+MODULE_PARM_DESC(exynos2200_mif_floor_khz,
+		 "exynos2200: request this MIF (DVFS domain 0) level, kHz (stock UFS busy: 3172000); 0 = never request (default)");
+module_param_cb(exynos2200_int_floor_khz, &acpm_clk_floor_ops,
+		&acpm_clk_floor_khz[1], 0644);
+MODULE_PARM_DESC(exynos2200_int_floor_khz,
+		 "exynos2200: request the INT (DVFS domain 1) level at or above this, kHz (stock UFS busy: 332000); 0 = never request (default)");
+
 /* Domains between the CPUs and the GPU that are not registered */
 #define EXYNOS2200_ACPM_ABSENT(cname)			\
 	{						\
@@ -432,8 +533,8 @@ MODULE_PARM_DESC(exynos2200_gpu_max_khz,
 	}
 
 static const struct acpm_clk_variant exynos2200_acpm_clks[] = {
-	{ .name = "mif", .read_only = true },
-	{ .name = "int", .read_only = true },
+	{ .name = "mif", .read_only = true, .floor = 1 },
+	{ .name = "int", .read_only = true, .floor = 2 },
 	EXYNOS2200_ACPM_CPU_CLK("cpucl0", exynos2200_cpucl0_rates),
 	EXYNOS2200_ACPM_CPU_CLK("cpucl1", exynos2200_cpucl1_rates),
 	EXYNOS2200_ACPM_CPU_CLK("cpucl2", exynos2200_cpucl2_rates),
@@ -670,6 +771,19 @@ static void acpm_clk_tracked_init(struct acpm_clk *clk)
 	if (variant->fvmap_rates && !info_ret)
 		acpm_clk_fvmap_table(clk, &info);
 
+	if (variant->floor && !info_ret && info.nr_levels) {
+		unsigned int i;
+
+		clk->fw_levels = devm_kmemdup(clk->dev, info.levels_khz,
+					      info.nr_levels * sizeof(u32),
+					      GFP_KERNEL);
+		if (clk->fw_levels)
+			clk->nr_fw_levels = info.nr_levels;
+		for (i = 0; i < info.nr_levels; i++)
+			dev_info(clk->dev, "%s: level %u: %u kHz\n",
+				 variant->name, i, info.levels_khz[i]);
+	}
+
 	if (!ret && reply[1] &&
 	    (!clk->rates || acpm_clk_table_has(clk, reply[1])))
 		khz = reply[1];
@@ -685,6 +799,15 @@ static void acpm_clk_tracked_init(struct acpm_clk *clk)
 	}
 
 	clk->cur_khz = khz;
+
+	if (variant->floor && variant->floor <= ARRAY_SIZE(acpm_clk_floor_clk)) {
+		mutex_lock(&acpm_clk_floor_lock);
+		acpm_clk_floor_clk[variant->floor - 1] = clk;
+		acpm_clk_floor_apply(clk, acpm_clk_floor_khz[variant->floor - 1]);
+		mutex_unlock(&acpm_clk_floor_lock);
+		devm_add_action(clk->dev, acpm_clk_floor_forget,
+				(void *)(unsigned long)(variant->floor - 1));
+	}
 }
 
 static const struct clk_ops acpm_clk_table_ops = {

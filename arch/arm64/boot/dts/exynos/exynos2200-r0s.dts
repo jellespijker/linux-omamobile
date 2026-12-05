@@ -226,6 +226,38 @@
 			no-map;
 		};
 
+		/*
+		 * Carve-outs the stock bootloader (sboot) removes from the RAM it
+		 * reports. Our DTB is passed instead of sboot's, so they must be listed
+		 * here. Evidence: sboot's boot log in the debug partition (same values in
+		 * three boots; device/r0s/UFS-UNREACHABLE-MEMORY.md), and a ufs-dmatest
+		 * sweep: every UFS read into [0xb6c00000, 0xc0000000) ended in a System
+		 * Bus Fatal Error, and buffers in the hypervisor range hung the phone.
+		 * "Secure DRAM" (TZASC-filtered; el3mon is its top 512 KiB, below):
+		 */
+		secure-dram@b6c00000 {
+			reg = <0x0 0xb6c00000 0x0 0x09380000>;
+			no-map;
+		};
+
+		/* "H-ARX": the EL2 hypervisor, including its log at 0xc1200000. */
+		harx@c0000000 {
+			reg = <0x0 0xc0000000 0x0 0x01400000>;
+			no-map;
+		};
+
+		/* Hypervisor-owned: uH plug-in (0xc1400000) and EL2 crash buffer (0xc1500000). */
+		harx-plugin@c1400000 {
+			reg = <0x0 0xc1400000 0x0 0x00200000>;
+			no-map;
+		};
+
+		/* "Secure PGTBL": secure page tables for protected media. */
+		secure-pgtbl@e0000000 {
+			reg = <0x0 0xe0000000 0x0 0x01300000>;
+			no-map;
+		};
+
 		el3mon@bff80000 {
 			reg = <0x0 0xbff80000 0x0 0x00080000>;
 			no-map;
