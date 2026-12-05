@@ -11,8 +11,10 @@
 #include <linux/unaligned.h>
 #include <crypto/aes.h>
 #include <linux/arm-smccc.h>
+#include <linux/blk-mq.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-map-ops.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -21,7 +23,11 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/sched/clock.h>
+#include <linux/sizes.h>
+#include <linux/string_choices.h>
 
+#include <scsi/scsi_cmnd.h>
 #include <ufs/ufshcd.h>
 #include "ufshcd-pltfrm.h"
 #include <ufs/ufshci.h>
@@ -30,6 +36,37 @@
 #include "ufs-exynos.h"
 
 #define DATA_UNIT_SIZE		4096
+
+/*
+ * Exynos 2200 storage-stability switches, for finding why the host's AXI
+ * master gets a system bus fatal error (IS.SBFES) under heavy I/O. All are
+ * read at probe, so they go on the kernel command line (ufs_exynos.<name>=).
+ * The defaults are the stock configuration.
+ */
+static unsigned int e2200_dma_bits;
+module_param_named(dma_bits, e2200_dma_bits, uint, 0444);
+MODULE_PARM_DESC(dma_bits,
+		 "Exynos 2200: limit the DMA mask to this many bits (32: data above 4 GiB is bounced through swiotlb); 0 = controller's 64-bit addressing");
+
+static int e2200_coherent = -1;
+module_param_named(coherent, e2200_coherent, int, 0444);
+MODULE_PARM_DESC(coherent,
+		 "Exynos 2200: 0 = non-coherent DMA with the sysreg shareability bits cleared; -1 = as the device tree says");
+
+static bool e2200_wlu = true;
+module_param_named(wlu, e2200_wlu, bool, 0444);
+MODULE_PARM_DESC(wlu,
+		 "Exynos 2200: use AXI WriteLineUnique for device-to-memory writes (stock: on)");
+
+static unsigned int e2200_sbfes_dumps = 4;
+module_param_named(sbfes_dumps, e2200_sbfes_dumps, uint, 0644);
+MODULE_PARM_DESC(sbfes_dumps,
+		 "Exynos 2200: register and PRDT-range dumps on a system bus fatal error per boot");
+
+static bool e2200_sbfes_panic;
+module_param_named(sbfes_panic, e2200_sbfes_panic, bool, 0644);
+MODULE_PARM_DESC(sbfes_panic,
+		 "Exynos 2200: panic after the first bus fatal error dump, so that pstore keeps it");
 
 /*
  * Exynos's Vendor specific registers for UFSHCI
@@ -1039,6 +1076,192 @@ static int exynos_ufs_post_pwr_mode(struct ufs_hba *hba,
 	return 0;
 }
 
+/*
+ * Note the physical range of the data buffers of the request in @tag, from
+ * its PRDT as the core composed it. Called under the outstanding lock just
+ * before the doorbell is rung, so the entry describes what the host is about
+ * to fetch or fill.
+ */
+static void exynos_ufs_track_dma(struct ufs_hba *hba, struct exynos_ufs *ufs,
+				 int tag, bool is_scsi_cmd)
+{
+	struct exynos_ufs_dma_trk *t;
+	struct ufshcd_lrb *lrbp;
+	struct request *rq;
+	size_t esz = ufshcd_sg_entry_size(hba);
+	unsigned int n, i;
+	u64 lo = U64_MAX, hi = 0;
+	u16 above = 0;
+
+	if (tag < 0 || tag >= EXYNOS_UFS_DMA_TRK_TAGS)
+		return;
+
+	rq = blk_mq_tag_to_rq(hba->host->tag_set.shared_tags, tag);
+	if (!rq)
+		return;
+	lrbp = scsi_cmd_priv(blk_mq_rq_to_pdu(rq));
+
+	n = le16_to_cpu(lrbp->utr_descriptor_ptr->prd_table_length);
+	if (hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN)
+		n /= esz;
+
+	for (i = 0; i < n; i++) {
+		const struct ufshcd_sg_entry *e = (void *)lrbp->ucd_prdt_ptr + i * esz;
+		u64 a = le64_to_cpu(e->addr);
+		/* Data Byte Count, bits 17:0, zero based (UFSHCI 6.1.1) */
+		u64 len = (le32_to_cpu(e->size) & GENMASK(17, 0)) + 1;
+
+		lo = min(lo, a);
+		hi = max(hi, a + len);
+		if (a + len > SZ_4G)
+			above++;
+	}
+
+	t = &ufs->dma_trk[tag];
+	t->lo = n ? lo : 0;
+	t->hi = hi;
+	t->nents = n;
+	t->above_4g = above;
+	t->scsi = is_scsi_cmd;
+	t->issued_ns = local_clock();
+}
+
+/*
+ * The registers the vendor driver logs when the host stops
+ * (exynos_ufs_dump_info() with ufs_log_sfr[] of
+ * drivers/scsi/ufs/s5e9925/ufs-dump.h): standard HCI ...
+ */
+static const u16 exynos_ufs_dump_std[] = {
+	0x18, 0x20, 0x24, 0x30, 0x34, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60,
+	0x64, 0x70, 0x74, 0x78, 0x7c, 0x80, 0x90, 0x94, 0x98, 0x9c,
+	0xd0 /* MH_IS */, 0xd4 /* MH_IE */, 0xe8 /* DBR_DUPLICATION_INFO */,
+	0xec /* SMU_CDB_INVALID_INFO */, 0xf4 /* SMU_UNMAP_INVALID_INFO */,
+	0x100 /* CCAP */,
+};
+
+/* ... and the vendor-specific HCI ("VS HCI SFR" of the same table) */
+static const u16 exynos_ufs_dump_vs[] = {
+	0x00, 0x04, 0x08, 0x0c,
+	0x10, 0x14, 0x18, 0x1c, 0x20, 0x24,	/* INVALID UPIU/UTMR/UTR/DIN */
+	0x38, 0x3c, 0x40, 0x44, 0x50, 0x5c, 0x60,
+	0x6c,					/* AXIDMA RWDATA BURST LEN */
+	0x74, 0x8c, 0xb0, 0xb4,
+	0xc0,					/* FSM MONITOR */
+	0xc8, 0xcc, 0xd0, 0xd4, 0xd8, 0xdc,	/* DMA0/1 MONITOR, DOORBELL DEBUG */
+	0xf8,					/* AXI DMA IF CTRL */
+	0xfc, 0x108,
+	0x118, 0x11c,				/* SMU RD/WR ABORT MATCH INFO */
+	0x130,					/* INVALID PRDT CTRL */
+};
+
+static void exynos_ufs_dump_regs(struct exynos_ufs *ufs, const char *name,
+				 const u16 *offs, unsigned int n, bool std)
+{
+	struct ufs_hba *hba = ufs->hba;
+	char line[160];
+	unsigned int i, len = 0;
+
+	for (i = 0; i < n; i++) {
+		u32 v = std ? ufshcd_readl(hba, offs[i]) : hci_readl(ufs, offs[i]);
+
+		len += scnprintf(line + len, sizeof(line) - len, " %03x=%08x",
+				 offs[i], v);
+		if ((i % 8) == 7 || i == n - 1) {
+			dev_err(hba->dev, "SBFES %s:%s\n", name, line);
+			len = 0;
+		}
+	}
+}
+
+/*
+ * IS.SBFES: the host's AXI master got an error response. Log what it was
+ * doing: the vendor register set, then for every tag the physical range its
+ * last request's PRDT covered, marked when the request is still in the
+ * doorbell. The vendor driver instead lets the watchdog reset the SoC here
+ * on engineering builds (exynos_ufs_dump_debug_info(),
+ * dbg_snapshot_expire_watchdog() when SYSTEM_BUS_FATAL_ERROR is saved).
+ */
+static void exynos_ufs_sbfes_dump(struct exynos_ufs *ufs, u32 errors)
+{
+	struct ufs_hba *hba = ufs->hba;
+	u32 db = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	u64 now = local_clock();
+	unsigned int tag;
+	u32 sysreg = 0;
+
+	if (ufs->sysreg)
+		regmap_read(ufs->sysreg, ufs->iocc_offset, &sysreg);
+
+	dev_err(hba->dev,
+		"SBFES #%u: errors %#x, doorbell %#x, outstanding %#lx, DMA mask %u bits, %scoherent, sysreg %#x=%#x\n",
+		ufs->sbfes_seen, errors, db, hba->outstanding_reqs,
+		fls64(dma_get_mask(hba->dev)),
+		dev_is_dma_coherent(hba->dev) ? "" : "non-", ufs->iocc_offset,
+		sysreg);
+	exynos_ufs_dump_regs(ufs, "std", exynos_ufs_dump_std,
+			     ARRAY_SIZE(exynos_ufs_dump_std), true);
+	exynos_ufs_dump_regs(ufs, "vs", exynos_ufs_dump_vs,
+			     ARRAY_SIZE(exynos_ufs_dump_vs), false);
+
+	for (tag = 0; tag < min_t(unsigned int, hba->nutrs,
+				  EXYNOS_UFS_DMA_TRK_TAGS); tag++) {
+		const struct exynos_ufs_dma_trk *t = &ufs->dma_trk[tag];
+
+		if (!t->issued_ns)
+			continue;
+		dev_err(hba->dev,
+			"SBFES tag %2u%s %s: %u entries [%#llx-%#llx) %u above 4G, issued %llu us ago\n",
+			tag, (db & BIT(tag)) ? " IN-FLIGHT" : "",
+			t->scsi ? "scsi" : "dev ", t->nents, t->lo, t->hi,
+			t->above_4g, div_u64(now - t->issued_ns, NSEC_PER_USEC));
+	}
+}
+
+static void exynos_ufs_event_notify(struct ufs_hba *hba,
+				    enum ufs_event_type evt, void *data)
+{
+	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+	u32 errors = *(u32 *)data;
+
+	if (!ufs || !ufs->dma_track || evt != UFS_EVT_FATAL_ERR ||
+	    !(errors & SYSTEM_BUS_FATAL_ERROR))
+		return;
+
+	if (ufs->sbfes_seen++ < e2200_sbfes_dumps)
+		exynos_ufs_sbfes_dump(ufs, errors);
+
+	if (e2200_sbfes_panic)
+		panic("%s: UFS system bus fatal error (sbfes_panic)\n",
+		      dev_name(hba->dev));
+}
+
+/*
+ * The core's choice (64 bits with UFSHCI 64AS, else 32), optionally narrowed
+ * by dma_bits on Exynos 2200.
+ */
+static int exynos_ufs_set_dma_mask(struct ufs_hba *hba)
+{
+	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+	unsigned int bits = 32;
+	int ret;
+
+	if (hba->capabilities & MASK_64_ADDRESSING_SUPPORT)
+		bits = 64;
+	if (ufs && ufs->dma_bits && ufs->dma_bits < bits)
+		bits = ufs->dma_bits;
+
+	ret = dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(bits));
+	if (ret && bits > 32) {
+		bits = 32;
+		ret = dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(32));
+	}
+	if (ufs && ufs->dma_track)
+		dev_info(hba->dev, "DMA mask %u bits, %scoherent (ret %d)\n",
+			 bits, dev_is_dma_coherent(hba->dev) ? "" : "non-",
+			 ret);
+	return ret;
+}
+
 static void exynos_ufs_specify_nexus_t_xfer_req(struct ufs_hba *hba,
 						int tag, bool is_scsi_cmd)
 {
@@ -1051,6 +1274,9 @@ static void exynos_ufs_specify_nexus_t_xfer_req(struct ufs_hba *hba,
 		hci_writel(ufs, type | (1 << tag), HCI_UTRL_NEXUS_TYPE);
 	else
 		hci_writel(ufs, type & ~(1 << tag), HCI_UTRL_NEXUS_TYPE);
+
+	if (ufs->dma_track)
+		exynos_ufs_track_dma(hba, ufs, tag, is_scsi_cmd);
 }
 
 static void exynos_ufs_specify_nexus_t_tm_req(struct ufs_hba *hba,
@@ -2371,6 +2597,57 @@ static int exynos2200_ufs_pre_link(struct exynos_ufs *ufs)
 	return zumapro_ufs_pre_link(ufs);
 }
 
+/*
+ * The stock configuration (dma-coherent with the IOCC field of SYSREG_UFS
+ * 0x700 set, 64-bit addressing, WriteLineUnique) unless one of the
+ * module parameters above asks for less, plus the bus fatal error dump.
+ */
+static int exynos2200_ufs_drv_init(struct exynos_ufs *ufs)
+{
+	struct device *dev = ufs->hba->dev;
+	u32 sysreg = 0;
+	int ret;
+
+	ufs->dma_track = true;
+	ufs->dma_bits = e2200_dma_bits;
+
+	if (e2200_coherent == 0 && dev_is_dma_coherent(dev)) {
+		/*
+		 * Nothing has been allocated or mapped for DMA yet: the core
+		 * sets the mask and allocates the descriptor lists after the
+		 * variant's init. The vendor driver ties the IOCC field to
+		 * the same property (exynos_ufs_populate_dt_extern(): "no
+		 * 'dma-coherent', ufs iocc disabled").
+		 */
+		dev_clear_dma_coherent(dev);
+		ufs->iocc_val = 0;
+	}
+
+	ret = zuma_ufs_drv_init(ufs);
+	if (ufs->sysreg)
+		regmap_read(ufs->sysreg, ufs->iocc_offset, &sysreg);
+	dev_info(dev,
+		 "Exynos 2200: %scoherent, sysreg %#x=%#x, dma_bits %u, WriteLineUnique %s\n",
+		 dev_is_dma_coherent(dev) ? "" : "non-", ufs->iocc_offset,
+		 sysreg, ufs->dma_bits, str_on_off(e2200_wlu));
+	return ret;
+}
+
+static int exynos2200_ufs_post_link(struct exynos_ufs *ufs)
+{
+	int ret = zumapro_ufs_post_link(ufs);
+
+	/*
+	 * gs101_ufs_post_link() wrote WLU_EN | WLU_BURST_LEN(3), the value of
+	 * the vendor's exynos_ufs_config_host() (WLU_EN | BURST_LEN(3),
+	 * drivers/scsi/ufs/ufs-vs-regs.h). Keep the burst length, drop
+	 * WriteLineUnique.
+	 */
+	if (!ret && !e2200_wlu)
+		hci_writel(ufs, WLU_BURST_LEN(3), HCI_AXIDMA_RWDATA_BURST_LEN);
+	return ret;
+}
+
 static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
 	.name				= "exynos_ufs",
 	.init				= exynos_ufs_init,
@@ -2386,6 +2663,8 @@ static const struct ufs_hba_variant_ops ufs_hba_exynos_ops = {
 	.suspend			= exynos_ufs_suspend,
 	.resume				= exynos_ufs_resume,
 	.fill_crypto_prdt		= exynos_ufs_fmp_fill_prdt,
+	.set_dma_mask			= exynos_ufs_set_dma_mask,
+	.event_notify			= exynos_ufs_event_notify,
 };
 
 static struct ufs_hba_variant_ops ufs_hba_exynosauto_vh_ops = {
@@ -2646,10 +2925,10 @@ static const struct exynos_ufs_drv_data exynos2200_ufs_drvs = {
 				  EXYNOS_UFS_OPT_UFSPR_SECURE |
 				  EXYNOS_UFS_OPT_TIMER_TICK_SELECT,
 	.iocc_mask		= UFS_EXYNOS2200_SHARABLE,
-	.drv_init		= zuma_ufs_drv_init,
+	.drv_init		= exynos2200_ufs_drv_init,
 	.suspend		= gs101_ufs_suspend,
 	.pre_link		= exynos2200_ufs_pre_link,
-	.post_link		= zumapro_ufs_post_link,
+	.post_link		= exynos2200_ufs_post_link,
 	.pre_pwr_change		= zumapro_ufs_pre_pwr_change,
 };
 
