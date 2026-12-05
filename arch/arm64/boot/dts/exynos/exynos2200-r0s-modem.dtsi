@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): the modem processor (CP, Shannon
+ * 5133AP), from the stock device tree's cpif, cp_mailbox and cp_shmem
+ * nodes (dtbo index 7, fragment@modemif): the CP mailbox (its first
+ * interrupt line, cp_mbox_irq_0), the AP2CP_CFG register, the CP watchdog
+ * and reset request ("RESET_REQ"), the CP carve-out (cp_rmem, CP and VSS
+ * regions) and the IPC carve-out (cp_rmem1, IPC region first). The PMU's
+ * CP_* registers power it. Nothing here is touched until the
+ * exynos2200-cp module is loaded by hand and asked to power the CP.
+ */
+
+/ {
+	soc@0 {
+		modem@15940000 {
+			compatible = "samsung,exynos2200-cp";
+			reg = <0x15940000 0x200>, <0x19020000 0x40>;
+			reg-names = "mbox", "ap2cp_cfg";
+			interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 629 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "mbox", "cp_wdt";
+			memory-region = <&cp_rmem>, <&cp_rmem1>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+		};
+	};
+};
