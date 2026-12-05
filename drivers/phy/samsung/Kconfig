@@ -74,8 +74,8 @@ config PHY_GS201_MIPI_DCPHY
 	select GENERIC_PHY_MIPI_DPHY
 	help
 	  Enable support for the receive side of the MIPI DC-PHY of the
-	  Google gs201 (Tensor G2) SoC, used by its CSIS camera receiver.
-	  D-PHY only.
+	  Google gs201 (Tensor G2) SoC, used by its CSIS camera receiver,
+	  and of the same PHY on the Samsung Exynos 2200 (D-PHY only there).
 
 config PHY_SAMSUNG_UFS
 	tristate "Exynos SoC series UFS PHY driver"

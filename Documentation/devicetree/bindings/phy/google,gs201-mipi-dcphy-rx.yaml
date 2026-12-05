@@ -21,11 +21,18 @@ description:
   clock lane first on each, and one reset bit per slave; the PHY cell is
   the CSIS link.
 
+  Samsung's Exynos 2200 has the same PHY with six four-lane slaves, one PMU
+  power-gating word per slave instead of the isolation control, and the
+  receive settings taken from the phone's own device tree (its dphy_setfile
+  node) as samsung,dphy-setfile-comm and samsung,dphy-setfile-lane. D-PHY
+  only there.
+
 properties:
   compatible:
     enum:
       - google,gs201-mipi-dcphy-rx
       - google,zumapro-mipi-dcphy-rx
+      - samsung,exynos2200-mipi-dcphy-rx
 
   reg:
     maxItems: 1
@@ -36,10 +43,43 @@ properties:
   samsung,pmu-syscon:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     items:
-      - items:
+      - minItems: 1
+        items:
           - description: PMU system controller
-          - description: offset of the PHY isolation control
+          - description: offset of the PHY isolation control (not on
+              Exynos 2200, whose per-slave power-gating offsets are fixed)
     description: The PMU register that releases the PHY from isolation.
+
+  samsung,dphy-setfile-comm:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    maxItems: 32
+    items:
+      items:
+        - description: register offset (bias block from the PHY region, else
+            from the slave's clock lane)
+        - description: first bit
+        - description: number of bits
+        - description: value
+        - description: 0 for the clock lane, 5 for the bias block
+        - description: unused here (the highest lane)
+    description:
+      Exynos 2200 only. The common entries of the stock dphy_setfile node.
+
+  samsung,dphy-setfile-lane:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    maxItems: 32
+    items:
+      items:
+        - description: register offset in each data lane
+        - description: first bit
+        - description: number of bits
+        - description: value, when the index is 0
+        - description: 0 the value, 1 the HS settle count, 2 the settle clock
+            select, 3 skew calibration enable, 4 the skew delay select, all
+            computed for the lane rate
+        - description: applies to the data lanes below this number
+    description:
+      Exynos 2200 only. The per-lane entries of the stock dphy_setfile node.
 
   google,reset-sysreg:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -67,7 +107,24 @@ required:
   - reg
   - "#phy-cells"
   - samsung,pmu-syscon
-  - firmware-name
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: samsung,exynos2200-mipi-dcphy-rx
+    then:
+      properties:
+        firmware-name: false
+      required:
+        - samsung,dphy-setfile-comm
+        - samsung,dphy-setfile-lane
+    else:
+      properties:
+        samsung,dphy-setfile-comm: false
+        samsung,dphy-setfile-lane: false
+      required:
+        - firmware-name
 
 additionalProperties: false
 
