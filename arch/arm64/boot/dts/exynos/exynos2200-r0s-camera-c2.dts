@@ -87,3 +87,22 @@
 	clocks = <&cmu_top CLK_DOUT_CMU_CSIS_DCPHY>;
 	clock-names = "dcphy";
 };
+
+/*
+ * S2MPB02 LDO18, stock "VDD_PROXY_LED_3P3" (3.3 V, dtbo7.dts _ldo18_reg,
+ * no consumer in the stock tree): the likely supply of the front
+ * proximity sensor's IR LED (STK33915, exynos2200-r0s-sensors.dtsi), whose
+ * proximity reading stays 0 without it. stk3310 has no supply property,
+ * so it is kept on. It comes on when s2mpb02-regulator loads (the camera
+ * test's pmic stage).
+ */
+&s2mpb02 {
+	regulators {
+		s2mpb02_ldo18: ldo18 {
+			regulator-name = "VDD_PROXY_LED_3P3";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-always-on;
+		};
+	};
+};
