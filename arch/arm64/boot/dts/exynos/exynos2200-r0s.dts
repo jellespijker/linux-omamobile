@@ -2375,6 +2375,7 @@
 
 /* ---- BEGIN audio/wsk-amps: CS35L41 speaker amplifiers (disabled) ---- */
 #include "exynos2200-r0s-amps.dtsi"
+#include "exynos2200-r0s-sensors.dtsi"
 /* ---- END audio/wsk-amps ---- */
 
 /* ---- BEGIN audio/ws0-contracts: sound card (disabled until A3) ---- */

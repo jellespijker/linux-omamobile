@@ -1954,19 +1954,21 @@ static const struct exynos_pm_domain_config exynos2200_vts_cfg = {
  *       pmucal_chub_s5e9925.h chub_reset_assert's CHUB_OPTION bit 2, then
  *       flexpmu chub_off. Refused unless chub_off_allowed is set.
  *
- * Bring-up: the domain is registered as off and every power-on is refused
- * until chub_on_allowed is set, so that its consumers (pinctrl_chub, the
- * CHUB serial blocks) defer at boot and nothing touches CHUB before the
- * staged test asks for it. A power-on is also refused while the CHUB/VTS
+ * The domain is registered as off, so its first consumer (pinctrl_chub)
+ * runs the whole power-on sequence; it is switched on at boot since the
+ * sensors run on it (2026-12-05). exynos_pm_domains.chub_on_allowed=0 on
+ * the command line refuses every power-on, so that the consumers defer
+ * and nothing touches CHUB (the staged bring-up test sets it later). A
+ * power-on is also refused while the CHUB/VTS
  * bus domain is off (PMU CHUBVTS_STATUS 0x2184, flexpmu chubvts_status)
  * or the hub's CPU runs (CHUB_CPU_STATUS 0x3844 bit 0): that hub owns the
  * buses. seq_stop_after (1: after the PMU, 2: after the SMC) and
  * trace_delay_ms apply as for G3D.
  */
-static bool chub_on_allowed;
+static bool chub_on_allowed = true;
 module_param(chub_on_allowed, bool, 0644);
 MODULE_PARM_DESC(chub_on_allowed,
-		 "Exynos 2200: let the CHUB (sensor hub) domain be switched on (bring-up)");
+		 "Exynos 2200: let the CHUB (sensor hub) domain be switched on (default on; 0 keeps it off for bring-up)");
 
 static bool chub_off_allowed;
 module_param(chub_off_allowed, bool, 0644);

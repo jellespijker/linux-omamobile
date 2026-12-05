@@ -5,9 +5,9 @@
  * The AP has no bus to these PMICs: the ACPM firmware owns it and takes
  * register accesses as IPC messages. This driver knows only the LDOs listed
  * in its tables, and for those it reads the control register and sets or
- * clears the enable bits. It never writes a voltage: a rail whose voltage,
- * as the bootloader left it, is outside its device tree constraints fails to
- * register and stays untouched.
+ * clears the enable bits. It writes a voltage only into a rail that is off
+ * (and reads it back): a rail the bootloader left on outside its device
+ * tree constraints fails to register and stays untouched.
  *
  * Every register, mask and value is from the vendor kernel for this SoC
  * (GPL-2.0): include/linux/mfd/samsung/s2mps25-regulator.h and
@@ -53,6 +53,10 @@
 #define S2MPS25_REG_LDO25M_CTRL		0xd1
 #define S2MPS25_REG_LDO26M_CTRL		0xd2
 #define S2MPS25_REG_LDO28M_CTRL		0xd4
+/* S2MPS25_REG_LDO22M_CTRL, _LDO27M_CTRL, _LDO29M_CTRL */
+#define S2MPS25_REG_LDO22M_CTRL		0xce
+#define S2MPS25_REG_LDO27M_CTRL		0xd3
+#define S2MPS25_REG_LDO29M_CTRL		0xd5
 /* S2MPS26_REG_LDO17S_CTRL, S2MPS26_REG_LDO19S_CTRL */
 #define S2MPS26_REG_LDO17S_CTRL		0xec
 #define S2MPS26_REG_LDO19S_CTRL		0xee
@@ -191,11 +195,17 @@ static int s2mps2x_ldo_set_enable(struct regulator_dev *rdev, bool enable)
 	struct s2mps2x *pmic = rdev_get_drvdata(rdev);
 	u8 mask = rdev->desc->enable_mask;
 
+	/*
+	 * enable_val: the stock enable mode where it is not "ON in Normal
+	 * Mode" (all of the mask); see S2MPS2X_LDO_MODE1.
+	 */
+	u8 on = rdev->desc->enable_val ? rdev->desc->enable_val : mask;
+
 	return pmic->acpm->ops->pmic.update_reg(pmic->acpm, S2MPS2X_ACPM_CHAN,
 						S2MPS2X_PAGE_PMIC1,
 						rdev->desc->enable_reg,
 						pmic->chip->sid,
-						enable ? mask : 0, mask);
+						enable ? on : 0, mask);
 }
 
 static int s2mps2x_ldo_enable(struct regulator_dev *rdev)
@@ -222,13 +232,59 @@ static int s2mps2x_ldo_get_voltage_sel(struct regulator_dev *rdev)
 	return val & rdev->desc->vsel_mask;
 }
 
-/* No set_voltage_sel: the voltage is only ever read back. */
+/*
+ * The voltage is written only while the rail is off, and read back: as
+ * stock's regulator core does at registration for a rail the bootloader
+ * left off outside its constraints (LDO19S, left at 3.3 V for a stock
+ * 2.9 V). A rail found on keeps the voltage it has.
+ */
+static int s2mps2x_ldo_set_voltage_sel(struct regulator_dev *rdev,
+				       unsigned int sel)
+{
+	struct s2mps2x *pmic = rdev_get_drvdata(rdev);
+	u8 val;
+	int ret;
+
+	ret = s2mps2x_read(pmic, S2MPS2X_PAGE_PMIC1, rdev->desc->vsel_reg,
+			   &val);
+	if (ret)
+		return ret;
+	if ((val & rdev->desc->vsel_mask) == sel)
+		return 0;
+	if (val & rdev->desc->enable_mask) {
+		dev_err(pmic->dev, "%s: on at selector 0x%02x, not changing it to 0x%02x\n",
+			rdev->desc->name, val & rdev->desc->vsel_mask, sel);
+		return -EBUSY;
+	}
+
+	ret = pmic->acpm->ops->pmic.update_reg(pmic->acpm, S2MPS2X_ACPM_CHAN,
+					       S2MPS2X_PAGE_PMIC1,
+					       rdev->desc->vsel_reg,
+					       pmic->chip->sid, sel,
+					       rdev->desc->vsel_mask);
+	if (ret)
+		return ret;
+	ret = s2mps2x_read(pmic, S2MPS2X_PAGE_PMIC1, rdev->desc->vsel_reg,
+			   &val);
+	if (ret)
+		return ret;
+	dev_info(pmic->dev, "%s: selector 0x%02x written while off, control 0x%02x\n",
+		 rdev->desc->name, sel, val);
+	if ((val & rdev->desc->vsel_mask) != sel ||
+	    (val & rdev->desc->enable_mask))
+		return -EIO;
+
+	return 0;
+}
+
 static const struct regulator_ops s2mps2x_ldo_ops = {
 	.list_voltage		= regulator_list_voltage_linear,
 	.is_enabled		= s2mps2x_ldo_is_enabled,
 	.enable			= s2mps2x_ldo_enable,
 	.disable		= s2mps2x_ldo_disable,
 	.get_voltage_sel	= s2mps2x_ldo_get_voltage_sel,
+	.set_voltage_sel	= s2mps2x_ldo_set_voltage_sel,
+	.map_voltage		= regulator_map_voltage_linear,
 };
 
 #define S2MPS2X_LDO(_name, _match, _reg, _min, _step) {		\
@@ -249,6 +305,29 @@ static const struct regulator_ops s2mps2x_ldo_ops = {
 }
 
 /*
+ * Stock regulator-initial-mode = <1> (SEC_OPMODE_SUSPEND, "changed by
+ * PWREN pin"), which the vendor s2mps25_of_map_mode() makes enable field
+ * 1: on while the SoC's power-enable line is up.
+ */
+#define S2MPS2X_LDO_MODE1(_name, _match, _reg, _min, _step) {	\
+	.name		= _name,				\
+	.of_match	= _match,				\
+	.regulators_node = "regulators",			\
+	.ops		= &s2mps2x_ldo_ops,			\
+	.type		= REGULATOR_VOLTAGE,			\
+	.owner		= THIS_MODULE,				\
+	.min_uV		= _min,					\
+	.uV_step	= _step,				\
+	.n_voltages	= S2MPS2X_LDO_VSEL_MASK + 1,		\
+	.vsel_reg	= _reg,					\
+	.vsel_mask	= S2MPS2X_LDO_VSEL_MASK,		\
+	.enable_reg	= _reg,					\
+	.enable_mask	= S2MPS2X_LDO_ENABLE_MASK,		\
+	.enable_val	= 0x1 << 6,				\
+	.enable_time	= S2MPS2X_LDO_ENABLE_TIME,		\
+}
+
+/*
  * LDO3M, LDO23M, LDO25M, LDO26M and LDO28M are in the vendor driver's
  * voltage group 2 (LDO_DESC(..., 2, _REG(_LDOxxM_CTRL), 2, ...) in
  * s2mps25_regulator.c, both the EVT0 and the later table):
@@ -257,7 +336,10 @@ static const struct regulator_ops s2mps2x_ldo_ops = {
  * vbus_1p8-supply and vdd_1p8-supply of als_rear@29); LDO23M is also the
  * NFC controller's pvdd in stock. LDO3M ("vdd_ldo3", always on in stock) is
  * the VA supply of both CS35L41 amplifiers, LDO26M ("vdd_ldo26") the bias of
- * the three microphones (MICBIAS1..3 of the stock sound card).
+ * the three microphones (MICBIAS1..3 of the stock sound card). LDO22M,
+ * LDO27M and LDO29M (same group) are rails stock keeps always on with no
+ * consumer; LDO29M supplies the sensor hub's sensors
+ * (exynos2200-r0s-sensors.dtsi).
  */
 static const struct regulator_desc s2mps25_descs[] = {
 	S2MPS2X_LDO("LDO3M", "ldo3", S2MPS25_REG_LDO3M_CTRL, 1500000, 12500),
@@ -265,6 +347,9 @@ static const struct regulator_desc s2mps25_descs[] = {
 	S2MPS2X_LDO("LDO25M", "ldo25", S2MPS25_REG_LDO25M_CTRL, 1500000, 12500),
 	S2MPS2X_LDO("LDO26M", "ldo26", S2MPS25_REG_LDO26M_CTRL, 1500000, 12500),
 	S2MPS2X_LDO("LDO28M", "ldo28", S2MPS25_REG_LDO28M_CTRL, 1500000, 12500),
+	S2MPS2X_LDO("LDO22M", "ldo22", S2MPS25_REG_LDO22M_CTRL, 1500000, 12500),
+	S2MPS2X_LDO("LDO27M", "ldo27", S2MPS25_REG_LDO27M_CTRL, 1500000, 12500),
+	S2MPS2X_LDO_MODE1("LDO29M", "ldo29", S2MPS25_REG_LDO29M_CTRL, 1500000, 12500),
 };
 
 /*
