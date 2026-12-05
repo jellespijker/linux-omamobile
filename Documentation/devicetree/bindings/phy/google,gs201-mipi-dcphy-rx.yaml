@@ -99,6 +99,15 @@ properties:
       public, as a data file loaded when a link first powers on. Without
       it no link powers on.
 
+  clocks:
+    maxItems: 1
+    description: Exynos 2200, the CMU_TOP clock of the PHY block
+      (CLKCMU_CSIS_DCPHY), kept on while the driver is bound.
+
+  clock-names:
+    items:
+      - const: dcphy
+
   power-domains:
     maxItems: 1
 

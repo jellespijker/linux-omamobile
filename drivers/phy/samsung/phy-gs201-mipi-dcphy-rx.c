@@ -117,6 +117,7 @@
 #include <linux/soc/samsung/exynos-pmu.h>
 
 #include <dt-bindings/phy/phy.h>
+#include <linux/clk.h>
 
 #define DCPHY_MAX_LINKS		12
 
@@ -281,7 +282,74 @@ struct gs201_dcphy {
 	unsigned int num_links;
 	struct gs201_dcphy_link links[DCPHY_MAX_LINKS];
 	struct dentry *debugfs;
+	/* Exynos 2200: the CMU_TOP clocks of the PHY block, if described */
+	struct clk_bulk_data *clks;
+	int num_clks;
+	phys_addr_t phys;
 };
+
+/*
+ * Bring-up tracing (C2: the first stream-on reset the phone with nothing
+ * logged). With trace_delay_ms set, every MMIO access of this driver and
+ * every PMU/sysreg write of the Exynos 2200 power-on is announced with its
+ * physical address before it is made, followed by a sleep so that the line
+ * leaves the phone (dmesg -w over the network, or the pstore console)
+ * before a possible bus hang. stop_after ends the Exynos 2200 power-on
+ * after a step (and undoes it): 1 clock rates logged, 2 power gating off, 3 slave
+ * reset held, 4 analog reset (GNR_CON0 cleared), 5 common setfile,
+ * 6 lane setfile, 0 (default) all, ending with the reset released.
+ */
+static unsigned int trace_delay_ms;
+module_param(trace_delay_ms, uint, 0644);
+MODULE_PARM_DESC(trace_delay_ms, "Announce each register access and sleep this many ms (0: off)");
+
+static unsigned int stop_after;
+module_param(stop_after, uint, 0644);
+MODULE_PARM_DESC(stop_after, "Exynos 2200: end the PHY power-on after this step (0: all)");
+
+static struct gs201_dcphy *gs201_dcphy_traced;
+
+static void gs201_dcphy_trace_mmio(const char *op, const void __iomem *addr,
+				   u32 val)
+{
+	struct gs201_dcphy *d = gs201_dcphy_traced;
+	unsigned int ms = READ_ONCE(trace_delay_ms);
+
+	if (!ms || !d)
+		return;
+	dev_info(d->dev, "about to %s %pa%s = 0x%08x\n", op,
+		 &(phys_addr_t){ d->phys + (addr - d->base) },
+		 op[0] == 'r' ? " (value is the last read)" : "", val);
+	msleep(ms);
+}
+
+static void gs201_dcphy_trace(struct gs201_dcphy *d, const char *what, u32 off,
+			      u32 mask, u32 val)
+{
+	unsigned int ms = READ_ONCE(trace_delay_ms);
+
+	if (!ms)
+		return;
+	dev_info(d->dev, "about to %s 0x%x: bits 0x%x = 0x%x\n", what, off, mask, val);
+	msleep(ms);
+}
+
+static u32 gs201_dcphy_readl(const void __iomem *addr)
+{
+	gs201_dcphy_trace_mmio("read", addr, 0);
+	return readl(addr);
+}
+
+static void gs201_dcphy_writel(u32 val, void __iomem *addr)
+{
+	gs201_dcphy_trace_mmio("write", addr, val);
+	writel(val, addr);
+}
+
+#undef readl
+#undef writel
+#define readl(a)	gs201_dcphy_readl(a)
+#define writel(v, a)	gs201_dcphy_writel(v, a)
 
 /* Offset of each link's lane block and its layout */
 struct gs201_dcphy_layout {
@@ -413,6 +481,8 @@ static int gs201_dcphy_reset(struct gs201_dcphy_link *link, bool release)
 	if (!dcphy->sysreg)
 		return 0;
 
+	gs201_dcphy_trace(dcphy, "write SYSREG_CSIS (PHY reset)", dcphy->reset_offset,
+			  mask, release ? mask : 0);
 	return regmap_update_bits(dcphy->sysreg, dcphy->reset_offset, mask,
 				  release ? mask : 0);
 }
@@ -506,16 +576,23 @@ static int exynos2200_dcphy_power_gate(struct gs201_dcphy *dcphy, u32 ofs,
 {
 	int ret;
 
-	if (!on)
+	if (!on) {
+		gs201_dcphy_trace(dcphy, "write PMU (ISO_EN)", ofs, DCPHY_PG_ISO_EN,
+				  DCPHY_PG_ISO_EN);
 		regmap_update_bits(dcphy->pmu, ofs, DCPHY_PG_ISO_EN,
 				   DCPHY_PG_ISO_EN);
+	}
 
+	gs201_dcphy_trace(dcphy, "write PMU (SCALL)", ofs, DCPHY_PG_SCALL,
+			  on ? 0 : DCPHY_PG_SCALL);
 	regmap_update_bits(dcphy->pmu, ofs, DCPHY_PG_SCALL,
 			   on ? 0 : DCPHY_PG_SCALL);
 	ret = exynos2200_dcphy_pg_wait(dcphy, ofs, DCPHY_PG_SCALL_FB, !on);
 	if (ret)
 		dev_warn(dcphy->dev, "PMU 0x%x: SCALL feedback timed out\n", ofs);
 
+	gs201_dcphy_trace(dcphy, "write PMU (SCPRE)", ofs, DCPHY_PG_SCPRE,
+			  on ? 0 : DCPHY_PG_SCPRE);
 	regmap_update_bits(dcphy->pmu, ofs, DCPHY_PG_SCPRE,
 			   on ? 0 : DCPHY_PG_SCPRE);
 	if (exynos2200_dcphy_pg_wait(dcphy, ofs, DCPHY_PG_SCPRE_FB, !on)) {
@@ -523,8 +600,11 @@ static int exynos2200_dcphy_power_gate(struct gs201_dcphy *dcphy, u32 ofs,
 		ret = -ETIMEDOUT;
 	}
 
-	if (on)
+	if (on) {
+		gs201_dcphy_trace(dcphy, "write PMU (ISO_EN off)", ofs,
+				  DCPHY_PG_ISO_EN, 0);
 		regmap_update_bits(dcphy->pmu, ofs, DCPHY_PG_ISO_EN, 0);
+	}
 
 	return ret;
 }
@@ -569,6 +649,8 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 	for (l = 0; l < link->lanes; l++)
 		writel(0, gs201_dcphy_data_lane(link, l) + DCPHY_GNR_CON0);
 	fsleep(200);
+	if (stop_after == 4)
+		return -ECANCELED;
 
 	/* set_common_setfile() */
 	for (i = 0; i < dcphy->num_comm; i++) {
@@ -579,6 +661,9 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 		exynos2200_dcphy_update_bits(base + sf->addr, sf->start,
 					     sf->width, sf->val);
 	}
+
+	if (stop_after == 5)
+		return -ECANCELED;
 
 	/* set_lane_setfile(), lane by lane */
 	for (l = 0; l < link->lanes; l++) {
@@ -594,6 +679,9 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 						     sf->width, val[sf->index]);
 		}
 	}
+
+	if (stop_after == 6)
+		return -ECANCELED;
 
 	link->settle = FIELD_GET(DCPHY_TIME_SETTLE,
 				 readl(gs201_dcphy_data_lane(link, 0) +
@@ -960,14 +1048,35 @@ static int exynos2200_dcphy_power_on(struct gs201_dcphy_link *link)
 	if (link->lanes > link->max_lanes)
 		return -EINVAL;
 
+	gs201_dcphy_traced = dcphy;
+	dev_info(dcphy->dev, "link %u: power on (trace_delay_ms %u, stop_after %u)\n",
+		 link->index, trace_delay_ms, stop_after);
+
+	/* The block's CMU_TOP clocks, on since probe */
+	for (int c = 0; c < dcphy->num_clks; c++)
+		dev_info(dcphy->dev, "clock %s at %lu Hz\n", dcphy->clks[c].id,
+			 clk_get_rate(dcphy->clks[c].clk));
+	if (stop_after == 1) {
+		ret = -ECANCELED;
+		goto err_clk;
+	}
+
 	ret = exynos2200_dcphy_power_gate(dcphy, link->pg_offset, true);
 	if (ret)
 		goto err_pg;
 	dcphy->active++;
+	if (stop_after == 2) {
+		ret = -ECANCELED;
+		goto err_active;
+	}
 
 	ret = gs201_dcphy_reset(link, false);
 	if (ret)
 		goto err_active;
+	if (stop_after == 3) {
+		ret = -ECANCELED;
+		goto err_active;
+	}
 
 	ret = exynos2200_dcphy_lanes_on(link);
 	if (ret)
@@ -1000,6 +1109,10 @@ err_active:
 	dcphy->active--;
 err_pg:
 	exynos2200_dcphy_power_gate(dcphy, link->pg_offset, false);
+err_clk:
+	if (ret == -ECANCELED)
+		dev_info(dcphy->dev, "link %u: stopped after step %u as asked\n",
+			 link->index, stop_after);
 	return ret;
 }
 
@@ -1226,9 +1339,23 @@ static int gs201_dcphy_probe(struct platform_device *pdev)
 	mutex_init(&dcphy->lock);
 	platform_set_drvdata(pdev, dcphy);
 
-	dcphy->base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(dcphy->base))
-		return PTR_ERR(dcphy->base);
+	{
+		struct resource *res;
+
+		dcphy->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+		if (IS_ERR(dcphy->base))
+			return PTR_ERR(dcphy->base);
+		dcphy->phys = res->start;
+	}
+
+	/*
+	 * Optional: CMU_TOP clocks the block needs before any register
+	 * access (CLKCMU_CSIS_DCPHY). On from probe to removal: the link's
+	 * registers may share them, and they must not stop under it.
+	 */
+	dcphy->num_clks = devm_clk_bulk_get_all_enabled(dev, &dcphy->clks);
+	if (dcphy->num_clks < 0)
+		return dev_err_probe(dev, dcphy->num_clks, "clocks\n");
 
 	dcphy->pmu = exynos_get_pmu_regmap_by_phandle(dev->of_node,
 						      "samsung,pmu-syscon");
