@@ -307,6 +307,16 @@ static unsigned int stop_after;
 module_param(stop_after, uint, 0644);
 MODULE_PARM_DESC(stop_after, "Exynos 2200: end the PHY power-on after this step (0: all)");
 
+/*
+ * Diagnosis: the D-PHY skew calibration enable the lanes get. -1 (default):
+ * the vendor's choice, get_skew_cal() (is-hw-phy.c): on for every D-PHY
+ * rate with CSIS v5.4 or later; 0: off, the value get_skew_cal() gives
+ * older CSIS versions.
+ */
+static int skew_cal = -1;
+module_param(skew_cal, int, 0644);
+MODULE_PARM_DESC(skew_cal, "D-PHY skew calibration: -1 vendor (on), 0 off, 1 on");
+
 static struct gs201_dcphy *gs201_dcphy_traced;
 
 static void gs201_dcphy_trace_mmio(const char *op, const void __iomem *addr,
@@ -636,7 +646,7 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 	/* get_settle_clk_sel(): D-PHY, PHY_REF_SPEED 1500 Mbps */
 	val[DCPHY_SF_SETTLE_CLK] = mbps >= 1500 ? 0 : 1;
 	/* get_skew_cal(): CSIS v8.0 is 5.4 or later, so always on */
-	val[DCPHY_SF_SKEW_CAL] = 1;
+	val[DCPHY_SF_SKEW_CAL] = skew_cal >= 0 ? !!skew_cal : 1;
 	/* get_skew_delay_sel() */
 	val[DCPHY_SF_SKEW_DLY] = mbps >= 4000 && mbps <= 6500 ? 0 :
 				 mbps >= 3000 && mbps < 4000 ? 1 :
