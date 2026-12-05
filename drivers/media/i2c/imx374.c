@@ -618,6 +618,11 @@ struct imx374 {
 	struct gpio_desc *reset;
 	struct clk *inck;
 
+	/* The I2C bus's own pad states, if it has them (stock on/off_i2c) */
+	struct pinctrl *bus_pinctrl;
+	struct pinctrl_state *bus_on;
+	struct pinctrl_state *bus_off;
+
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
@@ -979,6 +984,14 @@ static int imx374_power_on(struct device *dev)
 	}
 	udelay(IMX374_VDDD_DELAY_US);
 
+	/*
+	 * Stock on_i2c (scenario_normal_on 50, is_i2c_pin_control()): the
+	 * bus's pads go to the I2C function only now that VDDIO is up; they
+	 * are inputs without pull while the sensor is off.
+	 */
+	if (sensor->bus_on)
+		pinctrl_select_state(sensor->bus_pinctrl, sensor->bus_on);
+
 	/* Stock releases reset, then starts the clock */
 	gpiod_set_value_cansleep(sensor->reset, 0);
 
@@ -994,6 +1007,8 @@ static int imx374_power_on(struct device *dev)
 	if (ret) {
 		pinctrl_pm_select_sleep_state(dev);
 		gpiod_set_value_cansleep(sensor->reset, 1);
+		if (sensor->bus_off)
+			pinctrl_select_state(sensor->bus_pinctrl, sensor->bus_off);
 		imx374_supplies_off(sensor);
 		return ret;
 	}
@@ -1011,6 +1026,9 @@ static int imx374_power_off(struct device *dev)
 	udelay(1);
 	pinctrl_pm_select_sleep_state(dev);
 	gpiod_set_value_cansleep(sensor->reset, 1);
+	/* Stock off_i2c (scenario_normal_off 60), before the rails go */
+	if (sensor->bus_off)
+		pinctrl_select_state(sensor->bus_pinctrl, sensor->bus_off);
 	imx374_supplies_off(sensor);
 
 	return 0;
@@ -1018,10 +1036,17 @@ static int imx374_power_off(struct device *dev)
 
 static int imx374_identify(struct imx374 *sensor)
 {
+	unsigned int tries = 5;
 	u64 id;
 	int ret;
 
-	ret = cci_read(sensor->regmap, IMX374_REG_MODEL_ID, &id, NULL);
+	/* Five tries, 10 ms apart, as stock's sensor_cis_check_rev() */
+	while (true) {
+		ret = cci_read(sensor->regmap, IMX374_REG_MODEL_ID, &id, NULL);
+		if (!ret || !--tries)
+			break;
+		usleep_range(10000, 11000);
+	}
 	if (ret)
 		return dev_err_probe(sensor->dev, ret, "failed to read the model ID\n");
 
@@ -1070,6 +1095,44 @@ out:
 	return ret;
 }
 
+static void imx374_put_bus_pads(void *data)
+{
+	pinctrl_put(data);
+}
+
+/*
+ * The adapter's "on_i2c"/"off_i2c" states, as stock names them on the
+ * hsi2c node (dtbo7.dts:10551-10566). Optional: without them the bus's
+ * pads are left as they are.
+ */
+static int imx374_get_bus_pads(struct imx374 *sensor, struct i2c_client *client)
+{
+	struct device *bus = client->adapter->dev.parent;
+	struct pinctrl_state *on, *off;
+	struct pinctrl *p;
+
+	if (!bus)
+		return 0;
+
+	p = pinctrl_get(bus);
+	if (IS_ERR(p))
+		return PTR_ERR(p) == -EPROBE_DEFER ? -EPROBE_DEFER : 0;
+
+	on = pinctrl_lookup_state(p, "on_i2c");
+	off = pinctrl_lookup_state(p, "off_i2c");
+	if (IS_ERR(on) || IS_ERR(off)) {
+		pinctrl_put(p);
+		return 0;
+	}
+
+	sensor->bus_pinctrl = p;
+	sensor->bus_on = on;
+	sensor->bus_off = off;
+	dev_info(sensor->dev, "switching the bus's pads (on_i2c/off_i2c)\n");
+
+	return devm_add_action_or_reset(sensor->dev, imx374_put_bus_pads, p);
+}
+
 static int imx374_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1112,6 +1175,10 @@ static int imx374_probe(struct i2c_client *client)
 	sensor->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(sensor->reset))
 		return dev_err_probe(dev, PTR_ERR(sensor->reset), "reset gpio\n");
+
+	ret = imx374_get_bus_pads(sensor, client);
+	if (ret)
+		return ret;
 
 	sensor->inck = devm_v4l2_sensor_clk_get(dev, NULL);
 	if (IS_ERR(sensor->inck))
