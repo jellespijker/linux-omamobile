@@ -17,7 +17,7 @@
 #include "clk-exynos-arm64.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK3_QCH + 1)
+#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK1_QCH + 1)
 #define CLKS_NR_ALIVE			(CLK_DOUT_ALIVE_DSP_NOC + 1)
 #define CLKS_NR_PERIS			(CLK_DOUT_PERIS_DDD_CTRL + 1)
 #define CLKS_NR_CMGP			(CLK_DOUT_CMGP_USI6 + 1)
@@ -287,6 +287,7 @@
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0		0x2030
 #define CMU_TOP_DMYQCH_CIS_CLK0			0x3004
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK1		0x2034
+#define CMU_TOP_DMYQCH_CIS_CLK1			0x3008
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK2		0x2038
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK3		0x203c
 #define CMU_TOP_DMYQCH_CIS_CLK3			0x3010
@@ -1733,8 +1734,9 @@ static const struct samsung_div_clock top_div_clks[] __initconst = {
 	/* Behind its own gate, as CLK_DIV(DIV_CLKCMU_CIS_CLK0, GATE_...) */
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK0, "dout_cmu_div_cis_clk0",
 	    "gout_cmu_cis_clk0", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK0, 0, 5),
+	/* CIS_CLK1 (the ultrawide camera) too */
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK1, "dout_cmu_div_cis_clk1",
-	    "mout_cmu_mux_cis_clk1", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK1, 0, 5),
+	    "gout_cmu_cis_clk1", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK1, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK2, "dout_cmu_div_cis_clk2",
 	    "mout_cmu_mux_cis_clk2", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK2, 0, 5),
 	/* CIS_CLK3 (the tele camera) too */
@@ -1989,6 +1991,12 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK3, 21, 0, 0),
 	GATE(CLK_GOUT_CMU_CIS_CLK3_QCH, "gout_cmu_cis_clk3_qch",
 	     "dout_cmu_div_cis_clk3", CMU_TOP_DMYQCH_CIS_CLK3, 1,
+	     CLK_SET_RATE_PARENT, 0),
+	/* The ultrawide camera's (CIS_CLK1), switched the same way */
+	GATE(CLK_GOUT_CMU_CIS_CLK1, "gout_cmu_cis_clk1", "mout_cmu_mux_cis_clk1",
+	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK1, 21, 0, 0),
+	GATE(CLK_GOUT_CMU_CIS_CLK1_QCH, "gout_cmu_cis_clk1_qch",
+	     "dout_cmu_div_cis_clk1", CMU_TOP_DMYQCH_CIS_CLK1, 1,
 	     CLK_SET_RATE_PARENT, 0),
 };
 
