@@ -167,6 +167,9 @@ enum qca_btsoc_type {
  */
 extern bool qca_r0s_watch_events;
 extern bool qca_r0s_vse_seen;
+/* Set by hci_qca: switch the host UART only; returns the speed set */
+extern unsigned int (*qca_r0s_host_baud)(struct hci_dev *hdev,
+					 unsigned int speed);
 
 #if IS_ENABLED(CONFIG_BT_QCA)
 

@@ -117,6 +117,14 @@ static bool ibs_off;
 module_param(ibs_off, bool, 0644);
 MODULE_PARM_DESC(ibs_off, "Do not enable in-band sleep after setup (bring-up)");
 
+/*
+ * Bring-up: operating speed instead of the board's max-speed (115200 on
+ * r0s). Stock runs at 3.2 Mbaud; the Exynos UART stops at 3000000.
+ */
+static unsigned int oper_speed;
+module_param(oper_speed, uint, 0644);
+MODULE_PARM_DESC(oper_speed, "Operating UART speed instead of the board's, 0 for the board's (bring-up)");
+
 /* Bring-up: log every in-band sleep byte received from the controller */
 static bool log_ibs;
 module_param(log_ibs, bool, 0644);
@@ -696,6 +704,12 @@ static int qca_open(struct hci_uart *hu)
 
 		if (qcadev->oper_speed)
 			hu->oper_speed = qcadev->oper_speed;
+		if (oper_speed) {
+			if (hu->serdev)
+				dev_info(&hu->serdev->dev, "r0s: operating speed %u (oper_speed)\n",
+					 oper_speed);
+			hu->oper_speed = oper_speed;
+		}
 	}
 
 	timer_setup(&qca->wake_retrans_timer, hci_ibs_wake_retrans_timeout, 0);
@@ -2032,6 +2046,17 @@ static void qca_cold_cycle(struct hci_uart *hu, struct qca_serdev *qcadev)
 		    serdev_device_get_cts(hu->serdev), cold_cycle_ms);
 }
 
+static unsigned int qca_r0s_host_baud_fn(struct hci_dev *hdev,
+					 unsigned int speed)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+
+	if (!hu->serdev)
+		return 0;
+	serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(100));
+	return serdev_device_set_baudrate(hu->serdev, speed);
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -2052,6 +2077,8 @@ static int qca_setup(struct hci_uart *hu)
 	ret = qca_check_speeds(hu);
 	if (ret)
 		return ret;
+
+	qca_r0s_host_baud = qca_r0s_host_baud_fn;
 
 	clear_bit(QCA_ROM_FW, &qca->flags);
 	/* Patch downloading has to be done without IBS mode */

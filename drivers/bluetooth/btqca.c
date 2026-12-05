@@ -439,6 +439,53 @@ module_param_named(stock_post_nvm, qca_stock_post_nvm, bool, 0644);
 MODULE_PARM_DESC(stock_post_nvm,
 		 "with tlv_reply_lenient on WCN6855: the stock HAL's commands between the NVM and HCI_Reset (bring-up)");
 
+/*
+ * Bring-up: the r0s controller answers the first command after the NVM
+ * download once ("0e 07 01 00 fc 10 ff 13 01": status 0x10, which the core
+ * turns into -ETIMEDOUT at once) and then nothing (runs 5A/5B). One
+ * suspect is the baud rate in NVM tag 17: stock switches to 3.2 Mbaud
+ * before the download and its NVM says 0x11 (3.2 Mbaud); this driver
+ * writes its own rate there (0x00, 115200 here).
+ *
+ * nvm_baud: write this code into tag 17 byte 1 instead (0x11 stock's
+ * 3.2 Mbaud, 0x0e 3 Mbaud); -1 is the driver's behaviour.
+ * post_nvm_probe: after the NVM, read the version at the current host
+ * speed; without an answer and with nvm_baud set, switch the host UART to
+ * that code's speed (the Exynos UART stops at 3 Mbaud) and read it again;
+ * keep the speed that answered, else go back.
+ */
+static int qca_nvm_baud = -1;
+module_param_named(nvm_baud, qca_nvm_baud, int, 0644);
+MODULE_PARM_DESC(nvm_baud, "baud code written into NVM tag 17, -1 the operating rate (bring-up)");
+
+static bool qca_post_nvm_probe;
+module_param_named(post_nvm_probe, qca_post_nvm_probe, bool, 0644);
+MODULE_PARM_DESC(post_nvm_probe,
+		 "after the NVM, probe the controller with a version read at the current and at the NVM speed (bring-up)");
+
+unsigned int (*qca_r0s_host_baud)(struct hci_dev *hdev, unsigned int speed);
+EXPORT_SYMBOL_GPL(qca_r0s_host_baud);
+
+static unsigned int qca_r0s_baud_of(int code)
+{
+	static const unsigned int rates[] = {
+		[QCA_BAUDRATE_115200] = 115200, [QCA_BAUDRATE_57600] = 57600,
+		[QCA_BAUDRATE_38400] = 38400, [QCA_BAUDRATE_19200] = 19200,
+		[QCA_BAUDRATE_9600] = 9600, [QCA_BAUDRATE_230400] = 230400,
+		[QCA_BAUDRATE_250000] = 250000, [QCA_BAUDRATE_460800] = 460800,
+		[QCA_BAUDRATE_500000] = 500000, [QCA_BAUDRATE_720000] = 720000,
+		[QCA_BAUDRATE_921600] = 921600, [QCA_BAUDRATE_1000000] = 1000000,
+		[QCA_BAUDRATE_1250000] = 1250000, [QCA_BAUDRATE_2000000] = 2000000,
+		[QCA_BAUDRATE_3000000] = 3000000, [QCA_BAUDRATE_4000000] = 4000000,
+		[QCA_BAUDRATE_1600000] = 1600000, [QCA_BAUDRATE_3200000] = 3200000,
+		[QCA_BAUDRATE_3500000] = 3500000,
+	};
+
+	if (code < 0 || code >= ARRAY_SIZE(rates))
+		return 0;
+	return rates[code];
+}
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -679,6 +726,11 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 						    (int)min_t(int, tag_len, 6),
 						    tlv_nvm->data, nvm_baud_rate,
 						    qca_nvm_ibs < 0 ? "set" : "as in the file");
+				if (qca_nvm_baud >= 0) {
+					bt_dev_info(hdev, "QCA r0s: NVM baud byte 0x%02x (nvm_baud) instead of 0x%02x",
+						    qca_nvm_baud, nvm_baud_rate);
+					nvm_baud_rate = qca_nvm_baud;
+				}
 				if (soc_type >= QCA_WCN3991)
 					tlv_nvm->data[1] = nvm_baud_rate;
 				else
@@ -1177,6 +1229,46 @@ static void qca_r0s_log_version(struct hci_dev *hdev,
 		    "unchanged");
 }
 
+static bool qca_r0s_probe_at(struct hci_dev *hdev,
+			     enum qca_btsoc_type soc_type, const char *where)
+{
+	struct qca_btsoc_version v;
+	int err;
+
+	WRITE_ONCE(qca_r0s_watch_events, true);
+	err = qca_read_soc_version(hdev, &v, soc_type);
+	WRITE_ONCE(qca_r0s_watch_events, false);
+	bt_dev_info(hdev, "QCA r0s: post-NVM version read %s: %d%s", where, err,
+		    err ? "" : " (the controller answers)");
+	return !err;
+}
+
+static void qca_r0s_post_nvm_probe(struct hci_dev *hdev,
+				   enum qca_btsoc_type soc_type,
+				   struct qca_btsoc_version ver, u8 baudrate)
+{
+	unsigned int now = qca_r0s_baud_of(baudrate);
+	unsigned int nvm = qca_nvm_baud >= 0 ? qca_r0s_baud_of(qca_nvm_baud) : now;
+	unsigned int got;
+
+	if (qca_r0s_probe_at(hdev, soc_type, "at the operating speed"))
+		return;
+
+	if (!nvm || nvm == now || !qca_r0s_host_baud) {
+		bt_dev_info(hdev, "QCA r0s: no other speed to try (NVM %u, now %u)",
+			    nvm, now);
+		return;
+	}
+
+	got = qca_r0s_host_baud(hdev, nvm);
+	bt_dev_info(hdev, "QCA r0s: host UART to the NVM speed %u: got %u", nvm, got);
+	if (got && qca_r0s_probe_at(hdev, soc_type, "at the NVM speed"))
+		return;
+
+	got = qca_r0s_host_baud(hdev, now);
+	bt_dev_info(hdev, "QCA r0s: host UART back to %u: got %u", now, got);
+}
+
 int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		   enum qca_btsoc_type soc_type, struct qca_btsoc_version ver,
 		   const char *firmware_name, const char *rampatch_name)
@@ -1386,6 +1478,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 			   config.fwname, err);
 		return err;
 	}
+
+	if (qca_post_nvm_probe)
+		qca_r0s_post_nvm_probe(hdev, soc_type, ver, baudrate);
 
 	switch (soc_type) {
 	case QCA_QCA2066:
