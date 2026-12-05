@@ -268,6 +268,15 @@ static int baud_trim;
 module_param(baud_trim, int, 0644);
 MODULE_PARM_DESC(baud_trim, "Change every baud rate by this many thousandths, -100 to 100 (bring-up)");
 
+/*
+ * Bring-up (r0s Bluetooth): the highest rate a port may be set to. The
+ * stock Bluetooth stack runs this chip at 3200000 baud; with the 200 MHz
+ * port clock and the fractional divider that comes out at 3225806 (+0.8%).
+ */
+static unsigned int max_baud = 3000000;
+module_param(max_baud, uint, 0644);
+MODULE_PARM_DESC(max_baud, "Highest baud rate a port may be set to (bring-up)");
+
 static bool s3c24xx_serial_txempty_nofifo(const struct uart_port *port)
 {
 	return rd_regl(port, S3C2410_UTRSTAT) & S3C2410_UTRSTAT_TXE;
@@ -1547,7 +1556,8 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	 * Ask the core to calculate the divisor for us.
 	 */
 
-	baud = uart_get_baud_rate(port, termios, old, 0, 3000000);
+	baud = uart_get_baud_rate(port, termios, old, 0,
+				  clamp(max_baud, 115200U, 4000000U));
 	if (baud_trim)
 		baud += (int)baud / 1000 * clamp(baud_trim, -100, 100);
 	quot = s3c24xx_serial_getclk(ourport, baud, &clk, &clk_sel);
