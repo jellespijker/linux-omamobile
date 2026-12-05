@@ -41,6 +41,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
@@ -981,8 +982,17 @@ static int imx374_power_on(struct device *dev)
 	/* Stock releases reset, then starts the clock */
 	gpiod_set_value_cansleep(sensor->reset, 0);
 
+	/*
+	 * The MCLK pad to its clock function (stock pin2 = sensor_mclk0_fn
+	 * before MCLK on, scenario_normal_on 70/80), if the node has pad
+	 * states: "default" the clock function, "sleep" the output pulled
+	 * down that stock leaves it in when off (pin1 = sensor_mclk0_out).
+	 */
+	pinctrl_pm_select_default_state(dev);
+
 	ret = clk_prepare_enable(sensor->inck);
 	if (ret) {
+		pinctrl_pm_select_sleep_state(dev);
 		gpiod_set_value_cansleep(sensor->reset, 1);
 		imx374_supplies_off(sensor);
 		return ret;
@@ -999,6 +1009,7 @@ static int imx374_power_off(struct device *dev)
 
 	clk_disable_unprepare(sensor->inck);
 	udelay(1);
+	pinctrl_pm_select_sleep_state(dev);
 	gpiod_set_value_cansleep(sensor->reset, 1);
 	imx374_supplies_off(sensor);
 
