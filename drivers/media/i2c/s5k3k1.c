@@ -43,6 +43,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -50,6 +51,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
 
 #include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
@@ -652,6 +654,8 @@ struct s5k3k1 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
+
+	struct dentry *debugfs;
 };
 
 static inline struct s5k3k1 *to_s5k3k1(struct v4l2_subdev *sd)
@@ -852,6 +856,23 @@ static int s5k3k1_setup(struct s5k3k1 *sensor)
 	return ret;
 }
 
+/* Bring-up: what the sensor holds right after stream-on, read back */
+static void s5k3k1_log_regs(struct s5k3k1 *sensor)
+{
+	u64 page = 0, cit = 0, again = 0, dgain = 0, fll = 0, llp = 0;
+	int ret = 0;
+
+	cci_read(sensor->regmap, CCI_REG16(0xfcfc), &page, &ret);
+	cci_read(sensor->regmap, S5K3K1_REG_COARSE_INT, &cit, &ret);
+	cci_read(sensor->regmap, S5K3K1_REG_ANALOG_GAIN, &again, &ret);
+	cci_read(sensor->regmap, S5K3K1_REG_DIGITAL_GAIN, &dgain, &ret);
+	cci_read(sensor->regmap, S5K3K1_REG_FRAME_LENGTH, &fll, &ret);
+	cci_read(sensor->regmap, CCI_REG16(0x0342), &llp, &ret);
+	dev_info(sensor->dev, "read back (%d): page 0x%04llx coarse_int %llu analogue_gain 0x%04llx digital_gain 0x%04llx frame_length %llu line_length %llu; controls exposure %d vblank %d\n",
+		 ret, page, cit, again, dgain, fll, llp,
+		 sensor->exposure->val, sensor->vblank->val);
+}
+
 static int s5k3k1_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -898,6 +919,7 @@ static int s5k3k1_enable_streams(struct v4l2_subdev *sd,
 	if (ret)
 		goto err_rpm_put;
 	dev_info(sensor->dev, "streaming\n");
+	s5k3k1_log_regs(sensor);
 
 	return 0;
 
@@ -1180,6 +1202,62 @@ static int s5k3k1_identify(struct s5k3k1 *sensor)
 	return 0;
 }
 
+/*
+ * Bring-up: debugfs <i2c device>/regs reads the stream, exposure, gain and
+ * frame timing registers back through the driver's own bus access. Only
+ * while the sensor is powered (streaming, or within the autosuspend delay):
+ * powered off, its bus pads are inputs and a read would time out.
+ */
+static const struct {
+	u32 reg;
+	const char *name;
+} s5k3k1_dbg_regs[] = {
+	{ CCI_REG16(0xfcfc), "page" },
+	{ CCI_REG8(0x0100), "mode_select" },
+	{ CCI_REG8(0x0101), "orientation" },
+	{ CCI_REG8(0x0005), "frame_count" },
+	{ CCI_REG8(0x0104), "grouped_hold" },
+	{ CCI_REG16(0x0202), "coarse_int_time" },
+	{ CCI_REG16(0x0204), "analogue_gain" },
+	{ CCI_REG16(0x020e), "digital_gain" },
+	{ CCI_REG16(0x0340), "frame_length" },
+	{ CCI_REG16(0x0342), "line_length_pck" },
+	{ CCI_REG8(0x0702), "fll_shift" },
+	{ CCI_REG8(0x0704), "cit_shift" },
+	{ CCI_REG8(0x0705), "cit_shift+1" },
+	{ CCI_REG16(0x0600), "test_pattern" },
+};
+
+static int s5k3k1_regs_show(struct seq_file *s, void *unused)
+{
+	struct s5k3k1 *sensor = s->private;
+	unsigned int i;
+	u64 val;
+	int ret;
+
+	if (pm_runtime_get_if_in_use(sensor->dev) <= 0) {
+		seq_puts(s, "powered off\n");
+		return 0;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(s5k3k1_dbg_regs); i++) {
+		ret = cci_read(sensor->regmap, s5k3k1_dbg_regs[i].reg, &val, NULL);
+		if (ret)
+			seq_printf(s, "0x%04x %-16s error %d\n",
+				   (u32)(s5k3k1_dbg_regs[i].reg & CCI_REG_ADDR_MASK),
+				   s5k3k1_dbg_regs[i].name, ret);
+		else
+			seq_printf(s, "0x%04x %-16s 0x%04llx (%llu)\n",
+				   (u32)(s5k3k1_dbg_regs[i].reg & CCI_REG_ADDR_MASK),
+				   s5k3k1_dbg_regs[i].name, val, val);
+	}
+
+	pm_runtime_put(sensor->dev);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(s5k3k1_regs);
+
 static int s5k3k1_parse_endpoint(struct s5k3k1 *sensor)
 {
 	struct v4l2_fwnode_endpoint bus_cfg = {
@@ -1259,6 +1337,7 @@ static int s5k3k1_probe(struct i2c_client *client)
 	struct s5k3k1 *sensor;
 	unsigned long rate;
 	unsigned int i;
+	char name[32];
 	int ret;
 
 	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
@@ -1345,6 +1424,12 @@ static int s5k3k1_probe(struct i2c_client *client)
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_put_autosuspend(dev);
 
+	/* debugfs s5k3k1-<i2c device>/regs, e.g. s5k3k1-0-002d */
+	snprintf(name, sizeof(name), "s5k3k1-%s", dev_name(dev));
+	sensor->debugfs = debugfs_create_dir(name, NULL);
+	debugfs_create_file("regs", 0400, sensor->debugfs, sensor,
+			    &s5k3k1_regs_fops);
+
 	return 0;
 
 err_pm:
@@ -1365,6 +1450,7 @@ static void s5k3k1_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct s5k3k1 *sensor = to_s5k3k1(sd);
 
+	debugfs_remove_recursive(sensor->debugfs);
 	v4l2_async_unregister_subdev(sd);
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
