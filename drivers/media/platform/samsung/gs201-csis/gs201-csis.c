@@ -2958,6 +2958,11 @@ static int gs201_csis_parse_dt(struct gs201_csis *csis)
 		goto out;
 	}
 	csis->cphy = vep.bus_type == V4L2_MBUS_CSI2_CPHY;
+	if (csis->descramble && (!csis->soc->v8 || !csis->cphy)) {
+		dev_err(csis->dev, "samsung,descramble needs an Exynos 2200 C-PHY link\n");
+		ret = -EINVAL;
+		goto out;
+	}
 	csis->bus = vep.bus.mipi_csi2;
 	if (!csis->bus.num_data_lanes) {
 		ret = -EINVAL;
@@ -3197,10 +3202,8 @@ no_wdma:
 	csis->wdma_ch = wdma_channel;
 	csis->lrte_epd = device_property_read_bool(dev,
 						   "google,lrte-packet-delimiters");
+	/* Checked against the endpoint's bus type in gs201_csis_parse_dt() */
 	csis->descramble = device_property_read_bool(dev, "samsung,descramble");
-	if (csis->descramble && (!csis->soc->v8 || !csis->cphy))
-		return dev_err_probe(dev, -EINVAL,
-				     "samsung,descramble needs an Exynos 2200 C-PHY link\n");
 
 	if (csis->soc->wdma) {
 		csis->sysreg = syscon_regmap_lookup_by_phandle(dev->of_node,
