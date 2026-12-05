@@ -5,10 +5,16 @@
  * Copyright (c) 2015, Intel Corporation.
  *
  * IIO driver for STK3310/STK3311. 7-bit I2C address: 0x48.
+ *
+ * Also drives the STK33915 (Sensortek STK3A9x family), which keeps the
+ * STK3310 STATE/PSCTRL/ALSCTRL/PS/ALS/ID registers but needs an init
+ * sequence in its extended register space and has its IR LED behind an
+ * external supply switch.
  */
 
 #include <linux/array_size.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/dev_printk.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
@@ -18,6 +24,7 @@
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/sprintf.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
@@ -43,6 +50,11 @@
 #define STK3310_REG_ID				0x3E
 #define STK3310_MAX_REG				0x80
 
+/* STK3A9x (STK33915): extra registers used below */
+#define STK3A9X_REG_VSYNC			0x77
+#define STK3A9X_REG_SW_RESET			0x80
+#define STK3A9X_MAX_REG				0xFF
+
 #define STK3310_STATE_EN_PS			BIT(0)
 #define STK3310_STATE_EN_ALS			BIT(1)
 #define STK3310_STATE_STANDBY			0x00
@@ -54,6 +66,8 @@
 #define STK3311S34_CHIP_ID_VAL			0x1E
 #define STK3311X_CHIP_ID_VAL			0x12
 #define STK3335_CHIP_ID_VAL			0x51
+#define STK33915_CHIP_ID_VAL			0x65
+#define STK3A9X_CHIP_ID_VAL			0x61
 #define STK3310_PSINT_EN			0x01
 #define STK3310_PS_MAX_VAL			0xFFFF
 
@@ -124,8 +138,58 @@ static const int stk3310_it_table[][2] = {
 	{0, 757760},	{1, 515520},	{3, 31040},	{6, 62080},
 };
 
+struct stk3310_init_reg {
+	u8 reg;
+	u8 val;
+	u8 mask;
+};
+
+/*
+ * STK33915 setup, from the Galaxy S22 sensor-hub firmware's stk3a9x driver
+ * (its 23-entry {reg, val, mask} table, applied after a software reset),
+ * read as data. Only PSCTRL, LEDCTRL, WAIT, ALSCTRL and FLAG are named in
+ * the STK3310 map; the rest are written as the firmware writes them.
+ */
+static const struct stk3310_init_reg stk3a9x_init_regs[] = {
+	{ 0x01, 0x62, 0xff },	/* PSCTRL: persistence 1, gain 2, IT 2 */
+	{ 0x03, 0x40, 0xff },	/* LEDCTRL: IR LED drive */
+	{ 0x05, 0x09, 0xff },	/* WAIT */
+	{ 0x02, 0x73, 0xff },	/* ALSCTRL */
+	{ 0x6f, 0x83, 0xff },
+	{ 0x60, 0x32, 0xff },
+	{ 0x61, 0x02, 0xff },
+	{ 0x65, 0x28, 0xff },
+	{ 0x71, 0x02, 0xff },
+	{ 0x72, 0xdc, 0xff },
+	{ 0x4e, 0x22, 0xff },
+	{ 0x52, 0x22, 0xff },
+	{ 0xdb, 0x00, 0xff },
+	{ 0xaf, 0x04, 0x04 },
+	{ 0x40, 0x20, 0x30 },
+	{ 0x46, 0x02, 0xff },
+	{ 0x47, 0x10, 0xff },
+	{ 0xa9, 0x10, 0xff },
+	{ 0xaa, 0x00, 0xff },
+	{ 0xa0, 0x10, 0xff },
+	{ 0xab, 0x02, 0xff },
+	{ 0xa2, 0x06, 0xff },
+	{ 0x10, 0x80, 0xff },	/* FLAG */
+	/* the firmware's default "setting mode" 1 then writes 0x47 = 0x20 */
+	{ 0x47, 0x20, 0xff },
+	/* free-running PS: no sync to the display's VSYNC (fw writes 0x10) */
+	{ STK3A9X_REG_VSYNC, 0x00, 0xff },
+};
+
+struct stk3310_chip_info {
+	const struct regmap_config *regmap_config;
+	const struct stk3310_init_reg *init_regs;
+	unsigned int num_init_regs;
+	bool sw_reset;
+};
+
 struct stk3310_data {
 	struct i2c_client *client;
+	const struct stk3310_chip_info *chip;
 	struct mutex lock;
 	u64 timestamp;
 	struct regmap *regmap;
@@ -519,9 +583,35 @@ static int stk3310_init(struct iio_dev *indio_dev)
 	if (ret < 0)
 		return ret;
 
-	ret = stk3310_check_chip_id(chipid);
-	if (ret < 0)
-		dev_info(&client->dev, "new unknown chip id: 0x%x\n", chipid);
+	if (data->chip->sw_reset) {
+		if (chipid != STK33915_CHIP_ID_VAL &&
+		    chipid != STK3A9X_CHIP_ID_VAL)
+			dev_info(&client->dev, "unexpected STK3A9x id: 0x%x\n",
+				 chipid);
+	} else {
+		ret = stk3310_check_chip_id(chipid);
+		if (ret < 0)
+			dev_info(&client->dev, "new unknown chip id: 0x%x\n",
+				 chipid);
+	}
+
+	if (data->chip->sw_reset) {
+		ret = regmap_write(data->regmap, STK3A9X_REG_SW_RESET, 0);
+		if (ret < 0)
+			return ret;
+		usleep_range(10000, 15000);
+	}
+
+	for (unsigned int i = 0; i < data->chip->num_init_regs; i++) {
+		const struct stk3310_init_reg *r = &data->chip->init_regs[i];
+
+		ret = regmap_update_bits(data->regmap, r->reg, r->mask, r->val);
+		if (ret < 0) {
+			dev_err(&client->dev, "init of reg 0x%02x failed\n",
+				r->reg);
+			return ret;
+		}
+	}
 
 	state = STK3310_STATE_EN_ALS | STK3310_STATE_EN_PS;
 	ret = stk3310_set_state(data, state);
@@ -566,13 +656,39 @@ static const struct regmap_config stk3310_regmap_config = {
 	.volatile_reg = stk3310_is_volatile_reg,
 };
 
+static bool stk3a9x_is_volatile_reg(struct device *dev, unsigned int reg)
+{
+	return reg == STK3A9X_REG_SW_RESET ||
+	       stk3310_is_volatile_reg(dev, reg);
+}
+
+static const struct regmap_config stk3a9x_regmap_config = {
+	.name = "stk3a9x_regmap",
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = STK3A9X_MAX_REG,
+	.cache_type = REGCACHE_RBTREE,
+	.volatile_reg = stk3a9x_is_volatile_reg,
+};
+
+static const struct stk3310_chip_info stk3310_chip_info = {
+	.regmap_config = &stk3310_regmap_config,
+};
+
+static const struct stk3310_chip_info stk3a9x_chip_info = {
+	.regmap_config = &stk3a9x_regmap_config,
+	.init_regs = stk3a9x_init_regs,
+	.num_init_regs = ARRAY_SIZE(stk3a9x_init_regs),
+	.sw_reset = true,
+};
+
 static int stk3310_regmap_init(struct stk3310_data *data)
 {
 	struct regmap *regmap;
 	struct i2c_client *client;
 
 	client = data->client;
-	regmap = devm_regmap_init_i2c(client, &stk3310_regmap_config);
+	regmap = devm_regmap_init_i2c(client, data->chip->regmap_config);
 	if (IS_ERR(regmap)) {
 		dev_err(&client->dev, "regmap initialization failed.\n");
 		return PTR_ERR(regmap);
@@ -645,7 +761,16 @@ static int stk3310_probe(struct i2c_client *client)
 
 	data = iio_priv(indio_dev);
 	data->client = client;
+	data->chip = i2c_get_match_data(client);
+	if (!data->chip)
+		data->chip = &stk3310_chip_info;
 	i2c_set_clientdata(client, indio_dev);
+
+	/* Optional switch for the IR LED's supply, on while bound */
+	ret = devm_regulator_get_enable_optional(&client->dev, "vled");
+	if (ret < 0 && ret != -ENODEV)
+		return dev_err_probe(&client->dev, ret,
+				     "failed to enable vled supply\n");
 
 	device_property_read_u32(&client->dev, "proximity-near-level",
 				 &data->ps_near_level);
@@ -770,6 +895,7 @@ static const struct i2c_device_id stk3310_i2c_id[] = {
 	{ .name = "STK3310" },
 	{ .name = "STK3311" },
 	{ .name = "STK3335" },
+	{ .name = "STK33915", .driver_data = (kernel_ulong_t)&stk3a9x_chip_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, stk3310_i2c_id);
@@ -788,6 +914,7 @@ static const struct of_device_id stk3310_of_match[] = {
 	{ .compatible = "sensortek,stk3310", },
 	{ .compatible = "sensortek,stk3311", },
 	{ .compatible = "sensortek,stk3335", },
+	{ .compatible = "sensortek,stk33915", .data = &stk3a9x_chip_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, stk3310_of_match);
