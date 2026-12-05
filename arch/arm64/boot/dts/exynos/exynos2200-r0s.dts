@@ -163,6 +163,31 @@
 		};
 
 		/*
+		 * The GNSS core (Samsung's "Kepler"), from the stock device
+		 * tree's gnss_mailbox and gnssif nodes: its mailbox, the GNSS
+		 * bus windows (BAAW, an address in the vendor's pmu-gnss.c),
+		 * the core's ACTIVE, WATCHDOG, WAKEUP and SW_INIT interrupts
+		 * and its 6 MiB of shared memory. Its power is the PMU's
+		 * GNSS_* registers. Stock lists no clocks; the mailbox's gate
+		 * in CMU_ALIVE is left as the bootloader set it. Nothing here
+		 * is touched until the exynos2200-gnss module powers the core.
+		 */
+		gnss@14c70000 {
+			compatible = "samsung,exynos2200-gnss";
+			reg = <0x14c70000 0x200>, <0x147e0000 0x10000>;
+			reg-names = "mbox", "baaw";
+			interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 478 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 477 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 476 IRQ_TYPE_EDGE_RISING 0>;
+			interrupt-names = "mbox", "active", "watchdog", "wakeup",
+					  "sw_init";
+			memory-region = <&gnss_rmem>;
+			samsung,pmu-syscon = <&pmu_system_controller>;
+		};
+
+		/*
 		 * Embedded UFS, from the stock device tree's ufs@11100000. Its
 		 * vcc and vccq supplies are PMIC LDOs the bootloader leaves
 		 * on, and its CMU gates stay on with clk_ignore_unused: the
@@ -331,7 +356,7 @@
 			no-map;
 		};
 
-		gnss@8a1600000 {
+		gnss_rmem: gnss@8a1600000 {
 			reg = <0x8 0xa1600000 0x0 0x00600000>;
 			no-map;
 		};
