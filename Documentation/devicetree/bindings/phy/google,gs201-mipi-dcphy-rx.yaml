@@ -24,8 +24,10 @@ description:
   Samsung's Exynos 2200 has the same PHY with six four-lane slaves, one PMU
   power-gating word per slave instead of the isolation control, and the
   receive settings taken from the phone's own device tree (its dphy_setfile
-  node) as samsung,dphy-setfile-comm and samsung,dphy-setfile-lane. D-PHY
-  only there.
+  node) as samsung,dphy-setfile-comm and samsung,dphy-setfile-lane. A link
+  that runs C-PHY there (up to three trios, on the five slaves with combo
+  lanes) takes a setfile of its own, the stock cphy_<sensor>_setfile node,
+  in a link@N child node.
 
 properties:
   compatible:
@@ -39,6 +41,12 @@ properties:
 
   "#phy-cells":
     const: 1
+
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 0
 
   samsung,pmu-syscon:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -111,6 +119,53 @@ properties:
   power-domains:
     maxItems: 1
 
+patternProperties:
+  "^link@[0-4]$":
+    type: object
+    additionalProperties: false
+    description:
+      Exynos 2200 only. The C-PHY receive settings of one link, the stock
+      device tree's phy_setfile of the sensor on that link (e.g.
+      cphy_2la_setfile for the ultrawide camera on link 1).
+
+    properties:
+      reg:
+        maxItems: 1
+        description: the link (the PHY cell), 0-4
+
+      samsung,cphy-setfile-comm:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        maxItems: 32
+        items:
+          items:
+            - description: register offset (bias block from the PHY region)
+            - description: first bit
+            - description: number of bits
+            - description: value
+            - description: 5 for the bias block (0, the clock lane, is not
+                used in C-PHY mode)
+            - description: unused here (the highest lane)
+        description: The common entries of the C-PHY setfile.
+
+      samsung,cphy-setfile-lane:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        maxItems: 32
+        items:
+          items:
+            - description: register offset in each trio's lane block
+            - description: first bit
+            - description: number of bits
+            - description: value, when the index is 0
+            - description: 0 the value, 1 the HS settle count, 2 the settle
+                clock select, computed for the symbol rate
+            - description: applies to the trios below this number
+        description: The per-trio entries of the C-PHY setfile.
+
+    required:
+      - reg
+      - samsung,cphy-setfile-comm
+      - samsung,cphy-setfile-lane
+
 required:
   - compatible
   - reg
@@ -132,6 +187,8 @@ allOf:
       properties:
         samsung,dphy-setfile-comm: false
         samsung,dphy-setfile-lane: false
+      patternProperties:
+        "^link@": false
       required:
         - firmware-name
 

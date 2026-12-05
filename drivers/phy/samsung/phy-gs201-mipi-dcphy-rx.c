@@ -79,8 +79,23 @@
  *    names IDX_* from exynos_is_dt.h). The settle count comes from the
  *    vendor's D-PHY settle table for this process,
  *    include/is-hw-settle-4nm-lpe.h is_csi_settle_table, looked up as in
- *    is_hw_find_settle() (the rate rounded up to 10 Mbps). C-PHY is not
- *    described for this SoC yet.
+ *    is_hw_find_settle() (the rate rounded up to 10 Mbps).
+ *  - C-PHY (the stock module nodes with use_cphy, e.g. the ultrawide's
+ *    S5K2LA on slave 1) takes a setfile of its own per sensor, in the same
+ *    format (stock cphy_2la_setfile, cphy_gn3_setfile): given here per link
+ *    in a "link@N" child node (samsung,cphy-setfile-comm and -lane). The
+ *    vendor programs it with the same set_phy_cfg_dcphy() as D-PHY, with
+ *    PPI type 0xC (csi_hw_s_phy_set()): the clock lane is left alone (only
+ *    the trios' GNR_CON0 are cleared for the analog reset; the C-PHY
+ *    "comm" entries are all bias-block words), one data lane block per
+ *    trio from the slave's first data lane (regs_lane = regs + 0x100), the
+ *    settle count from the vendor's C-PHY table (is_csi_settle_table_cphy:
+ *    8 below 1000 Msps, 7 from there to 6000), the settle clock select 0
+ *    from 500 Msps (CPHY_REF_SPEED) and no skew delay
+ *    (get_skew_delay_sel() returns 0 for C-PHY). Only the three combo
+ *    lanes of a slave can be trios; the D-PHY-only slave (reset bit 4)
+ *    takes no C-PHY. The register clear at power-on (below) does not
+ *    depend on the mode in the vendor's code: the slave's type picks it.
  *  - right after the power gating is lifted, and before the setfile, every
  *    register of the slave (and of the bias block, for the first slave on)
  *    is written to zero, as the vendor's __set_phy_state() does on
@@ -265,6 +280,11 @@ struct gs201_dcphy_link {
 	bool powered;
 	u32 pg_offset;		/* Exynos 2200: PMU power-gating word */
 	bool dphy_only;		/* Exynos 2200: D-PHY-only slave */
+	/* Exynos 2200: the link's C-PHY setfile, from its link@N node */
+	struct gs201_dcphy_sf *cphy_comm;
+	unsigned int cphy_num_comm;
+	struct gs201_dcphy_sf *cphy_lane;
+	unsigned int cphy_num_lane;
 };
 
 struct gs201_dcphy {
@@ -331,11 +351,11 @@ MODULE_PARM_DESC(skew_cal, "D-PHY skew calibration: -1 vendor (on), 0 off, 1 on"
  */
 static int settle = -1;
 module_param(settle, int, 0644);
-MODULE_PARM_DESC(settle, "D-PHY data lane settle count, -1 vendor table, 0..255");
+MODULE_PARM_DESC(settle, "Data lane (C-PHY: trio) settle count, -1 vendor table, 0..255");
 
 static int settle_clk = -1;
 module_param(settle_clk, int, 0644);
-MODULE_PARM_DESC(settle_clk, "D-PHY settle clock select, -1 vendor, 0 or 1");
+MODULE_PARM_DESC(settle_clk, "Settle clock select, -1 vendor, 0 or 1");
 
 /*
  * Exynos 2200: clear the slave's registers (and the bias block's, for the
@@ -497,6 +517,18 @@ static const struct {
 	{ 5780, 33 }, { 5950, 34 }, { 6120, 35 }, { 6280, 36 }, { 6450, 37 },
 };
 
+/*
+ * The vendor's C-PHY settle counts for this process
+ * (is-hw-settle-4nm-lpe.h is_csi_settle_table_cphy, 80 to 6000 Msps in
+ * 10 Msps steps): 8 up to 990 Msps, 7 from 1000. is_hw_find_settle() gives
+ * the first entry's count above the table and the last one's below it.
+ */
+#define DCPHY_CPHY_SETTLE_SPLIT	1000
+#define DCPHY_CPHY_SETTLE_LOW	8
+#define DCPHY_CPHY_SETTLE_HIGH	7
+/* is-hw-phy.c get_settle_clk_sel(): CPHY_REF_SPEED, Msps */
+#define DCPHY_CPHY_REF_SPEED	500
+
 #define DCPHY_PAIR_LANES	4
 
 /* Data lanes the link drives as powered: its own, or four as a pair */
@@ -583,6 +615,13 @@ static u32 exynos2200_dphy_settle_count(unsigned int mbps)
 			break;
 
 	return exynos2200_dphy_settle[i].settle;
+}
+
+/* Exynos 2200: is_hw_find_settle(), C-PHY */
+static u32 exynos2200_cphy_settle_count(unsigned int msps)
+{
+	return roundup(msps, 10) >= DCPHY_CPHY_SETTLE_SPLIT ?
+	       DCPHY_CPHY_SETTLE_HIGH : DCPHY_CPHY_SETTLE_LOW;
 }
 
 /* Vendor is-hw-phy.c update_bits() (hardware/phy-exynos-mipi.c) */
@@ -741,43 +780,70 @@ static void exynos2200_dcphy_clear(struct gs201_dcphy_link *link, bool bias)
 
 /*
  * Exynos 2200: vendor set_phy_cfg_dcphy(), with the slave in reset: the
- * clock lane and the data lanes off, 200 us, the "comm" entries (bias
- * block or clock lane), each data lane's "lane" entries, 200 us.
+ * clock lane (D-PHY only) and the data lanes or trios off, 200 us, the
+ * "comm" entries (bias block or clock lane), each data lane's or trio's
+ * "lane" entries, 200 us. The setfile is the base dphy_setfile for D-PHY
+ * and the link's own C-PHY setfile for C-PHY.
  */
 static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 {
 	struct gs201_dcphy *dcphy = link->dcphy;
 	unsigned int mbps = div_u64(link->rate, 1000000);
+	const struct gs201_dcphy_sf *sf_comm, *sf_lane;
+	unsigned int num_comm, num_lane;
 	u32 val[DCPHY_SF_NUM];
 	unsigned int i, l;
 
 	if (link->cphy) {
-		dev_err(dcphy->dev, "link %u: no C-PHY settings for this SoC\n",
-			link->index);
-		return -EINVAL;
-	}
-	if (!dcphy->num_lane) {
-		dev_err(dcphy->dev, "no samsung,dphy-setfile-lane in the device tree\n");
-		return -EINVAL;
+		sf_comm = link->cphy_comm;
+		num_comm = link->cphy_num_comm;
+		sf_lane = link->cphy_lane;
+		num_lane = link->cphy_num_lane;
+		if (!num_lane) {
+			dev_err(dcphy->dev, "link %u: no C-PHY setfile (link@%u samsung,cphy-setfile-lane) in the device tree\n",
+				link->index, link->index);
+			return -EINVAL;
+		}
+	} else {
+		sf_comm = dcphy->sf_comm;
+		num_comm = dcphy->num_comm;
+		sf_lane = dcphy->sf_lane;
+		num_lane = dcphy->num_lane;
+		if (!num_lane) {
+			dev_err(dcphy->dev, "no samsung,dphy-setfile-lane in the device tree\n");
+			return -EINVAL;
+		}
 	}
 
 	val[DCPHY_SF_FIX] = 0;
-	val[DCPHY_SF_SETTLE] = settle >= 0 && settle <= 255 ? settle :
-				 exynos2200_dphy_settle_count(mbps);
-	/* get_settle_clk_sel(): D-PHY, PHY_REF_SPEED 1500 Mbps */
-	val[DCPHY_SF_SETTLE_CLK] = settle_clk >= 0 ? !!settle_clk :
-				     mbps >= 1500 ? 0 : 1;
-	/* get_skew_cal(): CSIS v8.0 is 5.4 or later, so always on */
-	val[DCPHY_SF_SKEW_CAL] = skew_cal >= 0 ? !!skew_cal : 1;
-	/* get_skew_delay_sel() */
-	val[DCPHY_SF_SKEW_DLY] = mbps >= 4000 && mbps <= 6500 ? 0 :
-				 mbps >= 3000 && mbps < 4000 ? 1 :
-				 mbps >= 2000 && mbps < 3000 ? 2 :
-				 mbps < 2000 ? 3 : 0;
 	val[DCPHY_SF_BIAS] = 0;
+	/* get_skew_cal(): CSIS v8.0 is 5.4 or later, so always on (any mode) */
+	val[DCPHY_SF_SKEW_CAL] = skew_cal >= 0 ? !!skew_cal : 1;
+	if (link->cphy) {
+		/* mbps is the symbol rate in Msps here */
+		val[DCPHY_SF_SETTLE] = settle >= 0 && settle <= 255 ? settle :
+					 exynos2200_cphy_settle_count(mbps);
+		/* get_settle_clk_sel(): C-PHY, CPHY_REF_SPEED 500 Msps */
+		val[DCPHY_SF_SETTLE_CLK] = settle_clk >= 0 ? !!settle_clk :
+					     mbps >= DCPHY_CPHY_REF_SPEED ? 0 : 1;
+		/* get_skew_delay_sel(): not used in C-PHY */
+		val[DCPHY_SF_SKEW_DLY] = 0;
+	} else {
+		val[DCPHY_SF_SETTLE] = settle >= 0 && settle <= 255 ? settle :
+					 exynos2200_dphy_settle_count(mbps);
+		/* get_settle_clk_sel(): D-PHY, PHY_REF_SPEED 1500 Mbps */
+		val[DCPHY_SF_SETTLE_CLK] = settle_clk >= 0 ? !!settle_clk :
+					     mbps >= 1500 ? 0 : 1;
+		/* get_skew_delay_sel() */
+		val[DCPHY_SF_SKEW_DLY] = mbps >= 4000 && mbps <= 6500 ? 0 :
+					 mbps >= 3000 && mbps < 4000 ? 1 :
+					 mbps >= 2000 && mbps < 3000 ? 2 :
+					 mbps < 2000 ? 3 : 0;
+	}
 
-	/* reset_analog_logic() */
-	writel(0, gs201_dcphy_clk_lane(link) + DCPHY_GNR_CON0);
+	/* reset_analog_logic(): the clock lane in D-PHY mode only */
+	if (!link->cphy)
+		writel(0, gs201_dcphy_clk_lane(link) + DCPHY_GNR_CON0);
 	for (l = 0; l < link->lanes; l++)
 		writel(0, gs201_dcphy_data_lane(link, l) + DCPHY_GNR_CON0);
 	fsleep(200);
@@ -785,8 +851,8 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 		return -ECANCELED;
 
 	/* set_common_setfile() */
-	for (i = 0; i < dcphy->num_comm; i++) {
-		const struct gs201_dcphy_sf *sf = &dcphy->sf_comm[i];
+	for (i = 0; i < num_comm; i++) {
+		const struct gs201_dcphy_sf *sf = &sf_comm[i];
 		void __iomem *base = sf->index == DCPHY_SF_BIAS ? dcphy->base :
 				     gs201_dcphy_clk_lane(link);
 
@@ -797,12 +863,12 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 	if (stop_after == 5)
 		return -ECANCELED;
 
-	/* set_lane_setfile(), lane by lane */
+	/* set_lane_setfile(), lane (trio) by lane */
 	for (l = 0; l < link->lanes; l++) {
 		void __iomem *lane = gs201_dcphy_data_lane(link, l);
 
-		for (i = 0; i < dcphy->num_lane; i++) {
-			const struct gs201_dcphy_sf *sf = &dcphy->sf_lane[i];
+		for (i = 0; i < num_lane; i++) {
+			const struct gs201_dcphy_sf *sf = &sf_lane[i];
 
 			if (l + 1 > sf->max_lane)
 				continue;
@@ -820,8 +886,9 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 				       DCPHY_TIME_CON0));
 	fsleep(200);
 
-	dev_info(dcphy->dev, "link %u: %u Mbps: settle %u (clock select %u), skew calibration %u, skew delay %u\n",
-		 link->index, mbps, val[DCPHY_SF_SETTLE],
+	dev_info(dcphy->dev, "link %u: %s %u %s: settle %u (clock select %u), skew calibration %u, skew delay %u\n",
+		 link->index, link->cphy ? "C-PHY" : "D-PHY", mbps,
+		 link->cphy ? "Msps" : "Mbps", val[DCPHY_SF_SETTLE],
 		 val[DCPHY_SF_SETTLE_CLK], val[DCPHY_SF_SKEW_CAL],
 		 val[DCPHY_SF_SKEW_DLY]);
 
@@ -830,7 +897,7 @@ static int exynos2200_dcphy_lanes_on(struct gs201_dcphy_link *link)
 
 /* The stock setfile entries, checked; for the Exynos 2200 variant only */
 static int exynos2200_dcphy_parse_sf(struct gs201_dcphy *dcphy,
-				     const char *prop,
+				     struct device_node *np, const char *prop,
 				     struct gs201_dcphy_sf *sf,
 				     unsigned int *num, bool lane)
 {
@@ -838,13 +905,13 @@ static int exynos2200_dcphy_parse_sf(struct gs201_dcphy *dcphy,
 	u32 cells[DCPHY_SF_MAX * 6];
 	int n, i, ret;
 
-	n = of_property_count_u32_elems(dev->of_node, prop);
+	n = of_property_count_u32_elems(np, prop);
 	if (n < 0)
-		return dev_err_probe(dev, n, "no %s\n", prop);
+		return dev_err_probe(dev, n, "%pOFn: no %s\n", np, prop);
 	if (!n || n % 6 || n / 6 > DCPHY_SF_MAX)
-		return dev_err_probe(dev, -EINVAL, "%s: bad size\n", prop);
+		return dev_err_probe(dev, -EINVAL, "%pOFn: %s: bad size\n", np, prop);
 
-	ret = of_property_read_u32_array(dev->of_node, prop, cells, n);
+	ret = of_property_read_u32_array(np, prop, cells, n);
 	if (ret)
 		return ret;
 
@@ -866,10 +933,60 @@ static int exynos2200_dcphy_parse_sf(struct gs201_dcphy *dcphy,
 			    (sf[i].index == DCPHY_SF_BIAS &&
 			     (sf[i].addr < DCPHY_BIAS_BASE ||
 			      sf[i].addr >= DCPHY_BIAS_BASE + 0x200))))
-			return dev_err_probe(dev, -EINVAL, "%s: bad entry %d\n",
-					     prop, i);
+			return dev_err_probe(dev, -EINVAL, "%pOFn: %s: bad entry %d\n",
+					     np, prop, i);
 	}
 	*num = n / 6;
+
+	return 0;
+}
+
+/*
+ * Exynos 2200: the C-PHY setfiles, one "link@N" child node per link that
+ * runs C-PHY (reg = N), with samsung,cphy-setfile-comm and -lane in the
+ * format of the D-PHY ones.
+ */
+static int exynos2200_dcphy_parse_cphy(struct gs201_dcphy *dcphy)
+{
+	struct device *dev = dcphy->dev;
+	int ret;
+
+	for_each_available_child_of_node_scoped(dev->of_node, np) {
+		struct gs201_dcphy_link *link;
+		u32 idx;
+
+		if (!of_node_name_eq(np, "link"))
+			continue;
+		ret = of_property_read_u32(np, "reg", &idx);
+		if (ret)
+			return dev_err_probe(dev, ret, "%pOF: no reg\n", np);
+		if (idx >= dcphy->soc->num_links ||
+		    !dcphy->soc->layout[idx].max_lanes ||
+		    dcphy->soc->layout[idx].dphy_only)
+			return dev_err_probe(dev, -EINVAL,
+					     "%pOF: link %u takes no C-PHY\n", np, idx);
+		link = &dcphy->links[idx];
+
+		link->cphy_comm = devm_kcalloc(dev, DCPHY_SF_MAX,
+					       sizeof(*link->cphy_comm), GFP_KERNEL);
+		link->cphy_lane = devm_kcalloc(dev, DCPHY_SF_MAX,
+					       sizeof(*link->cphy_lane), GFP_KERNEL);
+		if (!link->cphy_comm || !link->cphy_lane)
+			return -ENOMEM;
+
+		ret = exynos2200_dcphy_parse_sf(dcphy, np, "samsung,cphy-setfile-comm",
+						link->cphy_comm,
+						&link->cphy_num_comm, false);
+		if (ret)
+			return ret;
+		ret = exynos2200_dcphy_parse_sf(dcphy, np, "samsung,cphy-setfile-lane",
+						link->cphy_lane,
+						&link->cphy_num_lane, true);
+		if (ret)
+			return ret;
+		dev_info(dev, "link %u: C-PHY setfile, %u common and %u lane entries\n",
+			 idx, link->cphy_num_comm, link->cphy_num_lane);
+	}
 
 	return 0;
 }
@@ -1150,7 +1267,7 @@ static int gs201_dcphy_configure(struct phy *phy, union phy_configure_opts *opts
 
 	if (link->cphy) {
 		/* a trio per data lane block; no pairs in C-PHY mode */
-		if (d->lanes < 1 ||
+		if (d->lanes < 1 || link->dphy_only ||
 		    d->lanes > min(link->max_lanes, DCPHY_CPHY_MAX_TRIOS))
 			return -EINVAL;
 	} else if (d->lanes < 1 || d->lanes > (link->can_pair ? DCPHY_PAIR_LANES :
@@ -1226,8 +1343,10 @@ static int exynos2200_dcphy_power_on(struct gs201_dcphy_link *link)
 	regmap_read(dcphy->pmu, link->pg_offset, &pg);
 	if (dcphy->sysreg)
 		regmap_read(dcphy->sysreg, dcphy->reset_offset, &rst);
-	dev_info(dcphy->dev, "link %u: D-PHY %u lanes at %llu bps, settle %u; PMU 0x%x = 0x%x, reset 0x%x, clock lane GNR_CON0 0x%x, data lane 0 GNR_CON0 0x%x, bias 0x%x 0x%x 0x%x 0x%x 0x%x\n",
-		 link->index, link->lanes, link->rate, link->settle,
+	dev_info(dcphy->dev, "link %u: %s %u %s at %llu %s, settle %u; PMU 0x%x = 0x%x, reset 0x%x, clock lane GNR_CON0 0x%x, data lane 0 GNR_CON0 0x%x, bias 0x%x 0x%x 0x%x 0x%x 0x%x\n",
+		 link->index, link->cphy ? "C-PHY" : "D-PHY", link->lanes,
+		 link->cphy ? "trios" : "lanes", link->rate,
+		 link->cphy ? "sps" : "bps", link->settle,
 		 link->pg_offset, pg, rst,
 		 readl(gs201_dcphy_clk_lane(link) + DCPHY_GNR_CON0),
 		 readl(gs201_dcphy_data_lane(link, 0) + DCPHY_GNR_CON0),
@@ -1509,14 +1628,19 @@ static int gs201_dcphy_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(dcphy->pmu), "no PMU regmap\n");
 
 	if (soc->exynos2200) {
-		ret = exynos2200_dcphy_parse_sf(dcphy, "samsung,dphy-setfile-comm",
+		ret = exynos2200_dcphy_parse_sf(dcphy, dev->of_node,
+						"samsung,dphy-setfile-comm",
 						dcphy->sf_comm, &dcphy->num_comm,
 						false);
 		if (ret)
 			return ret;
-		ret = exynos2200_dcphy_parse_sf(dcphy, "samsung,dphy-setfile-lane",
+		ret = exynos2200_dcphy_parse_sf(dcphy, dev->of_node,
+						"samsung,dphy-setfile-lane",
 						dcphy->sf_lane, &dcphy->num_lane,
 						true);
+		if (ret)
+			return ret;
+		ret = exynos2200_dcphy_parse_cphy(dcphy);
 		if (ret)
 			return ret;
 	} else {
