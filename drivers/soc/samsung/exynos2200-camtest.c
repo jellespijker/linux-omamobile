@@ -49,8 +49,12 @@
  *
  * Parameters: bind (must be 1 to do anything), stop_after (last step,
  * default 11), otp_rev, hold_ms (wait at the last step before powering
- * down), keep (stay powered until unbind), trace_delay_ms (announce each
- * step and wait before it). The sensor is only ever read, except for step
+ * down), keep (stay powered until unbind, e.g. for a bus scan from user
+ * space), trace_delay_ms (announce each step and wait before it), and for
+ * diagnosis: bb (switch the buck-boost on first, as stock has it on from
+ * boot), mclk_first (clock before reset), id_delay_ms, id_addr,
+ * id_retries. The CMU, the pads and the USI mode are logged at probe, after
+ * MCLK on and before the ID reads. The sensor is only ever read, except for step
  * 12, which repeats the two writes the stock driver does to read its OTP
  * revision.
  */
@@ -87,6 +91,26 @@ static bool keep;
 module_param(keep, bool, 0444);
 MODULE_PARM_DESC(keep, "Stay powered at the last step until the module is removed");
 
+static bool bb;
+module_param(bb, bool, 0444);
+MODULE_PARM_DESC(bb, "Switch the S2MPB02 buck-boost (bb-supply, stock 3.4 V, always on in stock) on before BUCK2");
+
+static bool mclk_first;
+module_param(mclk_first, bool, 0444);
+MODULE_PARM_DESC(mclk_first, "Start MCLK before releasing reset (stock releases reset first)");
+
+static unsigned int id_delay_ms;
+module_param(id_delay_ms, uint, 0444);
+MODULE_PARM_DESC(id_delay_ms, "Extra wait before the chip-ID reads, in ms");
+
+static unsigned int id_addr;
+module_param(id_addr, uint, 0444);
+MODULE_PARM_DESC(id_addr, "7-bit address for the chip-ID reads (default: the DT address, 0x10)");
+
+static unsigned int id_retries = 5;
+module_param(id_retries, uint, 0444);
+MODULE_PARM_DESC(id_retries, "Tries per ID register, 10 ms apart (stock sensor_cis_check_rev: 5)");
+
 static unsigned int trace_delay_ms;
 module_param(trace_delay_ms, uint, 0644);
 MODULE_PARM_DESC(trace_delay_ms, "Announce each step and wait this many ms before it (0: off)");
@@ -102,6 +126,7 @@ MODULE_PARM_DESC(trace_delay_ms, "Announce each step and wait this many ms befor
 #define MCLK_RATE		19200000	/* mclk_freq = <0x4b00> kHz */
 #define MCLK_DELAY_US		11500		/* scenario_normal_on 80: 0x2cec */
 #define VDDD_DELAY_US		1		/* scenario_normal_on 40 */
+#define BB_UV			3400000		/* dtbo7.dts S2MPB02_BB 0x33e140 */
 
 enum camtest_supply { SUP_BUCK2, SUP_VDDAF, SUP_VDDA, SUP_VDDIO, SUP_VDDD, SUP_NR };
 
@@ -147,8 +172,14 @@ struct camtest {
 	struct pinctrl_state *mclk_out;
 	bool mclk_pad_fn;
 
+	struct regulator *bb;
+	bool bb_on;
+
 	struct clk *mclk;
 	void __iomem *cmu_top;
+	void __iomem *gpio_peric0;	/* pinctrl_peric0: gpg1 */
+	void __iomem *gpio_peric2;	/* pinctrl_peric2: gpp3, gpg0 */
+	void __iomem *usi_mode;		/* SYSREG_PERIC2 USI03 I2C mode */
 	bool mclk_on;
 
 	unsigned int done;		/* last step done */
@@ -173,6 +204,26 @@ static void camtest_log_cmu(struct camtest *ct, const char *when)
 		 readl(ct->cmu_top + CMU_TOP_QCH_CIS_CLK0));
 }
 
+/*
+ * GPIO bank registers (CON, DAT, PUD, DRV at +0/+4/+8/+0xc; offsets from
+ * pinctrl-exynos-arm64.c exynos2200_pin_banks5/7): gpg1 0x100 in PERIC0
+ * (MCLK0 = pin 0, CON nibble 2 = CIS_CLK0), gpp3 0x060 and gpg0 0x1c0 in
+ * PERIC2 (hsi2c_7 = gpp3 pins 2/3, CON nibble 3 = I2C; reset = gpg0 pin 1).
+ * USI03_I2C mode register: SYSREG_PERIC2 + 0x201c (usi3_i2c samsung,sysreg).
+ */
+static void camtest_log_pads(struct camtest *ct, const char *when)
+{
+	void __iomem *g1 = ct->gpio_peric0 + 0x100;
+	void __iomem *p3 = ct->gpio_peric2 + 0x060;
+	void __iomem *g0 = ct->gpio_peric2 + 0x1c0;
+
+	dev_info(ct->dev,
+		 "pads %s: gpg1 CON 0x%08x DAT 0x%02x PUD 0x%08x | gpp3 CON 0x%08x DAT 0x%02x PUD 0x%08x | gpg0 CON 0x%08x DAT 0x%02x | USI03 mode 0x%08x\n",
+		 when, readl(g1), readl(g1 + 4) & 0xff, readl(g1 + 8),
+		 readl(p3), readl(p3 + 4) & 0xff, readl(p3 + 8),
+		 readl(g0), readl(g0 + 4) & 0xff, readl(ct->usi_mode));
+}
+
 static void camtest_qch(struct camtest *ct, bool on)
 {
 	u32 val = readl(ct->cmu_top + CMU_TOP_QCH_CIS_CLK0);
@@ -187,15 +238,23 @@ static void camtest_qch(struct camtest *ct, bool on)
 /* A CCI read: 16-bit register address, 8- or 16-bit value, big-endian */
 static int camtest_read(struct camtest *ct, u16 reg, unsigned int bytes, u32 *val)
 {
+	u16 dev_addr = id_addr ? id_addr : ct->client->addr;
 	u8 addr[2] = { reg >> 8, reg & 0xff };
 	u8 data[2] = { };
 	struct i2c_msg msgs[2] = {
-		{ .addr = ct->client->addr, .len = 2, .buf = addr },
-		{ .addr = ct->client->addr, .flags = I2C_M_RD, .len = bytes, .buf = data },
+		{ .addr = dev_addr, .len = 2, .buf = addr },
+		{ .addr = dev_addr, .flags = I2C_M_RD, .len = bytes, .buf = data },
 	};
+	unsigned int tries = max(id_retries, 1U);
 	int ret;
 
-	ret = i2c_transfer(ct->client->adapter, msgs, 2);
+	while (tries--) {
+		ret = i2c_transfer(ct->client->adapter, msgs, 2);
+		if (ret == 2)
+			break;
+		if (tries)
+			usleep_range(10000, 11000);
+	}
 	if (ret != 2)
 		return ret < 0 ? ret : -EIO;
 
@@ -276,7 +335,9 @@ static int camtest_mclk_on(struct camtest *ct)
 	camtest_qch(ct, true);
 	ct->mclk_on = true;
 	camtest_log_cmu(ct, "mclk on");
-	dev_info(ct->dev, "mclk on at %lu Hz\n", rate);
+	camtest_log_pads(ct, "mclk on");
+	dev_info(ct->dev, "mclk on at %lu Hz (clk_get_rate after enable: %lu)\n",
+		 rate, clk_get_rate(ct->mclk));
 	fsleep(MCLK_DELAY_US);
 
 	return 0;
@@ -358,6 +419,12 @@ static void camtest_power_down(struct camtest *ct)
 		ct->supply_on[s] = false;
 		dev_info(ct->dev, "%s off\n", camtest_supplies[s].stock_name);
 	}
+	if (ct->bb_on) {
+		camtest_step(ct, 1, "off: buck-boost");
+		regulator_disable(ct->bb);
+		ct->bb_on = false;
+		dev_info(ct->dev, "S2MPB02_BB off\n");
+	}
 	dev_info(ct->dev, "powered down\n");
 }
 
@@ -377,7 +444,34 @@ static int camtest_run(struct camtest *ct)
 	ret = camtest_check_voltages(ct);
 	if (ret)
 		return ret;
+	if (bb) {
+		/*
+		 * Stock: S2MPB02_BB, regulator-always-on/boot-on at 3.4 V on
+		 * this board (ro.boot.dtbo_idx 7, ro.boot.revision 28 =
+		 * dtbo-hw_rev 0x1b-0x20; dtbo7.dts:7614-7623), so it is on
+		 * long before any camera rail.
+		 */
+		int uV = regulator_get_voltage(ct->bb);
+
+		dev_info(ct->dev, "S2MPB02_BB: %d uV (stock %d uV)\n", uV, BB_UV);
+		if (uV != BB_UV) {
+			dev_err(ct->dev, "S2MPB02_BB is not at the stock voltage: stopping\n");
+			return -EINVAL;
+		}
+	}
 	ct->done = 1;
+
+	if (bb && last >= 2) {
+		camtest_step(ct, 1, "S2MPB02_BB 3.4 V on (bb=1)");
+		ret = regulator_enable(ct->bb);
+		if (ret) {
+			dev_err(ct->dev, "S2MPB02_BB enable failed: %d\n", ret);
+			return ret;
+		}
+		ct->bb_on = true;
+		dev_info(ct->dev, "S2MPB02_BB on\n");
+		fsleep(1000);
+	}
 
 	for (i = 0; i < ARRAY_SIZE(on_order) && ct->done < last; i++) {
 		camtest_step(ct, 2 + i, camtest_supplies[on_order[i]].stock_name);
@@ -399,28 +493,55 @@ static int camtest_run(struct camtest *ct)
 	if (++ct->done >= last)
 		return 0;
 
-	camtest_step(ct, 8, "rst_high: release reset (gpg0-1 high)");
-	gpiod_set_value_cansleep(ct->reset, 0);
-	ct->reset_released = true;
-	if (++ct->done >= last)
-		return 0;
+	if (mclk_first) {
+		/* Option: MCLK pad and clock (9, 10) before the reset (8) */
+		camtest_step(ct, 9, "pin2: MCLK pad to CIS_CLK0 (gpg1-0 fn 2) [mclk_first]");
+		ret = pinctrl_select_state(ct->pinctrl, ct->mclk_fn);
+		if (ret)
+			return ret;
+		ct->mclk_pad_fn = true;
+		camtest_step(ct, 10, "MCLK on, 19.2 MHz [mclk_first]");
+		ret = camtest_mclk_on(ct);
+		if (ret)
+			return ret;
+		camtest_step(ct, 8, "rst_high: release reset (gpg0-1 high) [mclk_first]");
+		gpiod_set_value_cansleep(ct->reset, 0);
+		ct->reset_released = true;
+		fsleep(MCLK_DELAY_US);
+		ct->done = 10;
+		if (ct->done >= last)
+			return 0;
+	} else {
+		camtest_step(ct, 8, "rst_high: release reset (gpg0-1 high)");
+		gpiod_set_value_cansleep(ct->reset, 0);
+		ct->reset_released = true;
+		if (++ct->done >= last)
+			return 0;
 
-	camtest_step(ct, 9, "pin2: MCLK pad to CIS_CLK0 (gpg1-0 fn 2)");
-	ret = pinctrl_select_state(ct->pinctrl, ct->mclk_fn);
-	if (ret)
-		return ret;
-	ct->mclk_pad_fn = true;
-	if (++ct->done >= last)
-		return 0;
+		camtest_step(ct, 9, "pin2: MCLK pad to CIS_CLK0 (gpg1-0 fn 2)");
+		ret = pinctrl_select_state(ct->pinctrl, ct->mclk_fn);
+		if (ret)
+			return ret;
+		ct->mclk_pad_fn = true;
+		if (++ct->done >= last)
+			return 0;
 
-	camtest_step(ct, 10, "MCLK on, 19.2 MHz, then 11.5 ms");
-	ret = camtest_mclk_on(ct);
-	if (ret)
-		return ret;
-	if (++ct->done >= last)
-		return 0;
+		camtest_step(ct, 10, "MCLK on, 19.2 MHz, then 11.5 ms");
+		ret = camtest_mclk_on(ct);
+		if (ret)
+			return ret;
+		if (++ct->done >= last)
+			return 0;
+	}
 
+	if (id_delay_ms) {
+		dev_info(ct->dev, "waiting %u ms more before the ID reads\n", id_delay_ms);
+		msleep(id_delay_ms);
+	}
 	camtest_step(ct, 11, "read chip ID");
+	camtest_log_pads(ct, "before the ID reads");
+	dev_info(ct->dev, "reading at 0x%02x, %u tries each\n",
+		 id_addr ? id_addr : ct->client->addr, max(id_retries, 1U));
 	camtest_read_ids(ct);
 	if (++ct->done >= last)
 		return 0;
@@ -432,10 +553,29 @@ static int camtest_run(struct camtest *ct)
 	return 0;
 }
 
+/*
+ * Map another node's first register range without requesting it: the
+ * clock, pin and system register drivers own those regions. Used only to
+ * read (and, for the CIS_CLK0 Q-channel, write) single registers.
+ */
+static void __iomem *camtest_iomap_phandle(struct device *dev, const char *prop, int i)
+{
+	struct device_node *np = of_parse_phandle(dev->of_node, prop, i);
+	struct resource res;
+	int ret;
+
+	if (!np)
+		return NULL;
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret)
+		return NULL;
+	return devm_ioremap(dev, res.start, resource_size(&res));
+}
+
 static int camtest_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct device_node *cmu_np;
 	struct camtest *ct;
 	int i, ret;
 
@@ -473,6 +613,26 @@ static int camtest_probe(struct i2c_client *client)
 	if (IS_ERR(ct->mclk_fn) || IS_ERR(ct->mclk_out))
 		return dev_err_probe(dev, -EINVAL, "need pinctrl mclk-fn and mclk-out\n");
 
+	ct->bb = devm_regulator_get_optional(dev, "bb");
+	if (IS_ERR(ct->bb)) {
+		if (PTR_ERR(ct->bb) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		ct->bb = NULL;
+	}
+	if (bb && !ct->bb)
+		return dev_err_probe(dev, -ENODEV, "bb=1 needs bb-supply\n");
+
+	ct->gpio_peric0 = camtest_iomap_phandle(dev, "samsung,dbg-regs", 0);
+	ct->gpio_peric2 = camtest_iomap_phandle(dev, "samsung,dbg-regs", 1);
+	ct->usi_mode = camtest_iomap_phandle(dev, "samsung,dbg-regs", 2);
+	if (!ct->gpio_peric0 || !ct->gpio_peric2 || !ct->usi_mode)
+		return dev_err_probe(dev, -ENODEV, "samsung,dbg-regs\n");
+	ct->usi_mode += 0x201c;
+
+	ct->cmu_top = camtest_iomap_phandle(dev, "samsung,cmu-top", 0);
+	if (!ct->cmu_top)
+		return dev_err_probe(dev, -ENODEV, "samsung,cmu-top\n");
+
 	/* The bus controller's own pad states (stock on_i2c/off_i2c) */
 	ct->bus_pinctrl = pinctrl_get(client->adapter->dev.parent);
 	if (IS_ERR(ct->bus_pinctrl))
@@ -484,17 +644,8 @@ static int camtest_probe(struct i2c_client *client)
 		return dev_err_probe(dev, -EINVAL, "bus needs pinctrl on_i2c and off_i2c\n");
 	}
 
-	cmu_np = of_parse_phandle(dev->of_node, "samsung,cmu-top", 0);
-	if (cmu_np) {
-		ct->cmu_top = of_iomap(cmu_np, 0);
-		of_node_put(cmu_np);
-	}
-	if (!ct->cmu_top) {
-		pinctrl_put(ct->bus_pinctrl);
-		return dev_err_probe(dev, -ENODEV, "samsung,cmu-top\n");
-	}
-
 	camtest_log_cmu(ct, "at probe");
+	camtest_log_pads(ct, "at probe");
 
 	ret = camtest_run(ct);
 	dev_info(dev, "stopped after step %u%s\n", ct->done, ret ? " (error)" : "");
@@ -517,7 +668,6 @@ static void camtest_remove(struct i2c_client *client)
 	struct camtest *ct = i2c_get_clientdata(client);
 
 	camtest_power_down(ct);
-	iounmap(ct->cmu_top);
 	pinctrl_put(ct->bus_pinctrl);
 }
 

@@ -18,11 +18,13 @@
  *      LDO9  VDDIO_1.8V_VT  1.80 V  (0x1b7740)
  *      LDO15 VDDA_2.8V_VT   2.80 V  (0x2ab980)
  *      LDO16 VDDAF_2.8V_VT  2.80 V  (0x2ab980)
- *    The buck-boost (stock S2MPB02_BB, always on, boot on) is left out on
- *    purpose: its stock voltage depends on the board revision (3.3 V in
- *    dtbo0-3, dtbo-hw_rev <= 0x17; 3.4 V in dtbo4-7, >= 0x18) and this
- *    phone's revision is not confirmed, so it stays as the bootloader set
- *    it (the test's pre stage reports it).
+ *    The buck-boost (stock S2MPB02_BB, always on, boot on) has a stock
+ *    voltage that depends on the board revision: 3.3 V in dtbo0-3
+ *    (dtbo-hw_rev <= 0x17), 3.4 V in dtbo4-7 (>= 0x18). This phone runs
+ *    dtbo 7 (stock getprop ro.boot.dtbo_idx 7, ro.boot.revision 28 =
+ *    0x1c, in dtbo7's 0x1b-0x20), so it is described at 3.4 V. It is not
+ *    always-on here: the bootloader leaves it off, and the C1 test only
+ *    switches it on with bb=1.
  *  - hsi2c_7 (USI PERIC2 channel, not in a camera power domain) with the
  *    stock pad states: "default"/"off_i2c" = hsi2c7_bus_in (inputs, no
  *    pull, so nothing feeds the unpowered sensor through the pull-ups),
@@ -65,6 +67,12 @@
 					regulator-name = "S2MPB02_BUCK2";
 					regulator-min-microvolt = <1300000>;
 					regulator-max-microvolt = <1300000>;
+				};
+
+				s2mpb02_bb: bb {
+					regulator-name = "S2MPB02_BB";
+					regulator-min-microvolt = <3400000>;
+					regulator-max-microvolt = <3400000>;
 				};
 
 				s2mpb02_ldo5: ldo5 {
@@ -162,6 +170,11 @@
 		pinctrl-0 = <&sensor_mclk0_fn>;
 		pinctrl-1 = <&sensor_mclk0_out>;
 
+		bb-supply = <&s2mpb02_bb>;
+
 		samsung,cmu-top = <&cmu_top>;
+		/* Logged only: gpg1, gpp3/gpg0 and the USI03_I2C mode register */
+		samsung,dbg-regs = <&pinctrl_peric0>, <&pinctrl_peric2>,
+				   <&syscon_peric2>;
 	};
 };
