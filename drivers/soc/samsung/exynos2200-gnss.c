@@ -40,7 +40,7 @@
  * Nothing touches the hardware at probe except one read of the PMU's GNSS
  * registers: the mailbox, the bus windows and the carve-out are first
  * written by a power-on (GNSS_IOCTL_POWER_ON, or "on" written to the
- * device's sysfs "power" attribute). The module has no device table, so
+ * device's sysfs "kepler_power" attribute). The module has no device table, so
  * it is never loaded by itself.
  *
  * Shared memory, from the stock device tree's gnssif node: code at offset
@@ -701,7 +701,7 @@ static int kgnss_release_reset(struct kgnss *g)
 	return 0;
 }
 
-/* sysfs "off": from any state, so that a core left on can be stopped */
+/* kepler_power "off": from any state, so that a core left on can be stopped */
 static int kgnss_power_off(struct kgnss *g)
 {
 	int err;
@@ -1173,7 +1173,7 @@ static const struct file_operations kgnss_fops = {
 
 /* ---- sysfs --------------------------------------------------------------- */
 
-static ssize_t status_show(struct device *dev, struct device_attribute *attr,
+static ssize_t kepler_status_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
 	struct kgnss *g = dev_get_drvdata(dev);
@@ -1208,9 +1208,9 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 				   kgnss_qreg(g, KGNSS_QREG_RX_TAIL));
 	return n;
 }
-static DEVICE_ATTR_RO(status);
+static DEVICE_ATTR_RO(kepler_status);
 
-static ssize_t power_store(struct device *dev, struct device_attribute *attr,
+static ssize_t kepler_power_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
 	struct kgnss *g = dev_get_drvdata(dev);
@@ -1228,14 +1228,21 @@ static ssize_t power_store(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&g->lock);
 	return err ? err : count;
 }
-static DEVICE_ATTR_WO(power);
+static DEVICE_ATTR_WO(kepler_power);
 
 static struct attribute *kgnss_attrs[] = {
-	&dev_attr_status.attr,
-	&dev_attr_power.attr,
+	&dev_attr_kepler_status.attr,
+	&dev_attr_kepler_power.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(kgnss);
+/*
+ * Not "power"/"status": the driver core's PM directory is already called
+ * "power". The group is added in probe, before /dev/gnss_ipc exists, so a
+ * failure leaves nothing registered.
+ */
+static const struct attribute_group kgnss_group = {
+	.attrs = kgnss_attrs,
+};
 
 /* ---- Probe --------------------------------------------------------------- */
 
@@ -1319,6 +1326,10 @@ static int kgnss_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
+	err = devm_device_add_group(dev, &kgnss_group);
+	if (err)
+		return dev_err_probe(dev, err, "sysfs attributes\n");
+
 	g->misc.minor = MISC_DYNAMIC_MINOR;
 	g->misc.name = "gnss_ipc";
 	g->misc.fops = &kgnss_fops;
@@ -1361,7 +1372,6 @@ static struct platform_driver kgnss_driver = {
 	.driver = {
 		.name = "exynos2200-gnss",
 		.of_match_table = kgnss_of_match,
-		.dev_groups = kgnss_groups,
 	},
 };
 module_platform_driver(kgnss_driver);

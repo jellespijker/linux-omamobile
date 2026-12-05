@@ -152,7 +152,7 @@ config EXYNOS2200_GNSS
 	  The receiver logic itself is in the closed stock daemon.
 
 	  It has no device table and is never loaded by itself; nothing
-	  is powered until the daemon or the sysfs "power" file asks.
+	  is powered until the daemon or the sysfs "kepler_power" file asks.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called exynos2200-gnss.
