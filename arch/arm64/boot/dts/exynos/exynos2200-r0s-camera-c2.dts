@@ -58,6 +58,13 @@
 		pinctrl-2 = <&sensor_mclk0_out>;
 
 		orientation = <0>;	/* front */
+		/*
+		 * Stock reports android.sensor.orientation 270 for this camera
+		 * with the readout the driver sets up (stock's): as the Pixel 7
+		 * Pro's front camera, which libcamera and its apps show upright
+		 * at 90.
+		 */
+		rotation = <90>;
 
 		port {
 			imx374_out: endpoint {

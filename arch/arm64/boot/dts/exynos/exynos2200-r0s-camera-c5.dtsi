@@ -146,6 +146,13 @@
 		pinctrl-2 = <&sensor_mclk2_out>;
 
 		orientation = <1>;	/* back */
+		/*
+		 * Stock reports android.sensor.orientation 90 for this camera
+		 * with the readout the driver sets up (stock's): as the Pixel
+		 * 7 Pro's main camera, which libcamera and its apps show upright
+		 * at 90.
+		 */
+		rotation = <90>;
 
 		port {
 			s5kgn3_out: endpoint {
