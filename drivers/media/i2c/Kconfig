@@ -267,6 +267,18 @@ config VIDEO_IMX355
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx355.
 
+config VIDEO_IMX374
+	tristate "Sony IMX374 sensor support"
+	depends on OF
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony IMX374
+	  camera, the front camera of the Samsung Galaxy S22. One 4-lane
+	  RAW10 mode, 1824x1368 at 30 fps.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx374.
+
 config VIDEO_IMX386
 	tristate "Sony IMX386 sensor support"
 	depends on OF

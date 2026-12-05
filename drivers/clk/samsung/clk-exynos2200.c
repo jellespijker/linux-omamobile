@@ -17,7 +17,7 @@
 #include "clk-exynos-arm64.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK0 + 1)
+#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK0_QCH + 1)
 #define CLKS_NR_ALIVE			(CLK_DOUT_ALIVE_DSP_NOC + 1)
 #define CLKS_NR_PERIS			(CLK_DOUT_PERIS_DDD_CTRL + 1)
 #define CLKS_NR_CMGP			(CLK_DOUT_CMGP_USI6 + 1)
@@ -285,6 +285,7 @@
 #define CLK_CON_GAT_GATE_CLKCMU_AUD_NOC			0x2028
 #define CLK_CON_GAT_GATE_CLKCMU_BRP_NOC			0x202c
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0		0x2030
+#define CMU_TOP_DMYQCH_CIS_CLK0			0x3004
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK1		0x2034
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK2		0x2038
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK3		0x203c
@@ -1957,6 +1958,18 @@ static const struct samsung_gate_clock top_ro_gate_clks[] __initconst = {
 static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	GATE(CLK_GOUT_CMU_CIS_CLK0, "gout_cmu_cis_clk0", "mout_cmu_mux_cis_clk0",
 	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK0, 21, 0, 0),
+	/*
+	 * After the divider, the clock request of its dummy Q-channel
+	 * (DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLK0, vendor clk-s5e9925.c
+	 * GATE_DFTMUX_CMU_QCH_CIS_CLK0, VCLK_GATE | VCLK_QCH_DIS): the vendor
+	 * clears ENABLE (bit 0) and then switches CLOCK_REQ (bit 1)
+	 * (composite.c cal_vclk_enable(), ra.c ra_req_enable_qch()). ENABLE
+	 * reads 0 as the bootloader leaves it (C1: 0x2), so only CLOCK_REQ
+	 * is switched here. Not in top_clk_regs: no manual-mode setup.
+	 */
+	GATE(CLK_GOUT_CMU_CIS_CLK0_QCH, "gout_cmu_cis_clk0_qch",
+	     "dout_cmu_div_cis_clk0", CMU_TOP_DMYQCH_CIS_CLK0, 1,
+	     CLK_SET_RATE_PARENT, 0),
 };
 
 static const struct samsung_cmu_info top_cmu_info __initconst = {

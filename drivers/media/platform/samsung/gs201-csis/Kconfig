@@ -13,7 +13,8 @@ config VIDEO_GS201_CSIS
 	help
 	  The MIPI CSI-2 receiver links (CSIS) of the Google gs201 (Tensor G2)
 	  camera block and the CSIS WDMA that writes their raw frames to
-	  memory, without the rest of the ISP.
+	  memory, without the rest of the ISP. Also the same receiver and
+	  WDMA of the Samsung Exynos 2200 (Galaxy S22).
 
 	  To compile this driver as a module, choose M here: the module will
 	  be called gs201-csis.

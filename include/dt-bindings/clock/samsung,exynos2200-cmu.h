@@ -278,6 +278,11 @@
  * CLK_DIV(DIV_CLKCMU_CIS_CLK0, GATE_CLKCMU_CIS_CLK0) in cmucal-node.c)
  */
 #define CLK_GOUT_CMU_CIS_CLK0			254
+/*
+ * Its clock request on the way to the pad (DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLK0
+ * at 0x3004, CLOCK_REQ bit 1, vendor cmucal-sfr.c)
+ */
+#define CLK_GOUT_CMU_CIS_CLK0_QCH		255
 
 /* CMU_ALIVE */
 #define CLK_MOUT_ALIVE_NOC_USER			1

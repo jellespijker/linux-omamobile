@@ -17,6 +17,18 @@
  *
  * Links run D-PHY or C-PHY, from the bus type of the link's endpoint.
  *
+ * Samsung's Exynos 2200 (Galaxy S22) has the same link, as CSIS v8.0, and
+ * the same per-context WDMA register windows ("camif-wdma"), programmed as
+ * Samsung's GPL kernel for the phone does (csi/is-hw-csi-v8_0.c,
+ * is-device-csi_v4.c csi_s_config_dma(), is-device-camif-dma.c): the
+ * context's input is a mux word in SYSREG_CSIS, the DMA format codes and
+ * the abort-done bit differ, and the DMA common block is switched on and
+ * off around a stream (csi_hw_dma_common_reset()). The SysMMUs in front of
+ * the WDMA are left as found (bypass), so buffers are physical addresses
+ * below 4 GiB. Bring-up: with dram_check the buffers are filled with a
+ * pattern before each frame and the first frames written are checked for
+ * how much of it the WDMA replaced.
+ *
  * Register offsets come from Google's GPL gs201 device tree (the lwis CSIS
  * and DMA nodes and their interrupt bit names) and match imx-mipi-csis for
  * the link. The meaning of the WDMA registers is documented in
@@ -102,6 +114,8 @@ struct gs201_csis_soc {
 	bool dbg_bit23;
 	/* PHY_CMN_CTRL lane enables: gs201 sets them; zumapro never writes it */
 	bool phy_cmn_ctrl;
+	/* Exynos 2200: CSIS v8.0 link bits and the camif WDMA (see the top) */
+	bool v8;
 };
 
 struct gs201_csis_format {
@@ -160,6 +174,10 @@ struct gs201_csis_stats {
 	u32 wdma_fs[4];
 	u32 wdma_fe[4];
 	u32 wdma_le[4];
+	/* dram_check: frames checked, and the last result */
+	u32 dram_checked;
+	u32 dram_changed;
+	u32 dram_size;
 };
 
 struct gs201_csis {
@@ -185,6 +203,7 @@ struct gs201_csis {
 	unsigned long cam_rate_old;
 	unsigned long int_rate_old;
 	u32 sc_con_saved[CSIS_SYSREG_SC_CON_NUM];
+	u32 mux_saved;		/* Exynos 2200: the context's input mux */
 	u32 ebuf_in_saved;
 	u32 link_sel_saved;
 	u32 ebuf_ctrl_saved;
@@ -542,6 +561,18 @@ static bool cached_buffers = true;
 module_param(cached_buffers, bool, 0644);
 MODULE_PARM_DESC(cached_buffers, "Allocate capture buffers cached (non-coherent, synced at dequeue)");
 
+/*
+ * Bring-up, on by default for Exynos 2200: fill each buffer with 0xa5
+ * before it is queued to the WDMA and, for the first frames written,
+ * count the bytes that changed (did the WDMA reach memory at all?).
+ */
+static int dram_check = -1;
+module_param(dram_check, int, 0644);
+MODULE_PARM_DESC(dram_check, "Fill buffers with 0xa5 and check the first frames written (-1: on for Exynos 2200)");
+
+#define CSIS_DRAM_FILL		0xa5
+#define CSIS_DRAM_CHECK_FRAMES	4
+
 /* The stock RAW path writes WDMA channel 2; which one we need is a CAM4 test */
 static unsigned int wdma_channel;
 module_param(wdma_channel, uint, 0444);
@@ -690,21 +721,43 @@ static void gs201_csis_link_start(struct gs201_csis *csis,
 	 * them enabled here, with the spacer fields at their reset value;
 	 * otherwise stock's value.
 	 */
-	link_write(csis, CSIS_LRTE_CONFIG, lrte_config ? lrte_config :
-		   csis->lrte_epd ? CSIS_LRTE_EPD_EN | CSIS_LRTE_SPACERS_RESET :
-		   CSIS_LRTE_DEFAULT);
-	link_write(csis, CSIS_UPD_SDW, CSIS_UPD_SDW_ALL);
-	if (csis->soc->phy_cmn_ctrl)
+	if (csis->soc->v8 && !lrte_config) {
+		/* csi_hw_s_control(CSIS_CTRL_LRTE): the EPD_EN field only */
+		u32 lrte = link_read(csis, CSIS_LRTE_CONFIG) & ~CSIS_LRTE_EPD_EN;
+
+		link_write(csis, CSIS_LRTE_CONFIG,
+			   lrte | (csis->lrte_epd ? CSIS_LRTE_EPD_EN : 0));
+	} else {
+		link_write(csis, CSIS_LRTE_CONFIG, lrte_config ? lrte_config :
+			   csis->lrte_epd ? CSIS_LRTE_EPD_EN | CSIS_LRTE_SPACERS_RESET :
+			   CSIS_LRTE_DEFAULT);
+	}
+	link_write(csis, CSIS_UPD_SDW, csis->soc->v8 ? CSIS_V8_UPD_SDW_ALL :
+		   CSIS_UPD_SDW_ALL);
+	if (csis->soc->v8)
+		/* csi_hw_s_lane() and csi_hw_enable(): the clock and used lanes */
+		link_write(csis, CSIS_PHY_CMN_CTRL, CSIS_V8_PHY_CMN_ENABLE_CLK |
+			   FIELD_PREP(CSIS_V8_PHY_CMN_ENABLE_DAT,
+				      GENMASK(lanes - 1, 0)));
+	else if (csis->soc->phy_cmn_ctrl)
 		link_write(csis, CSIS_PHY_CMN_CTRL, CSIS_PHY_CMN_CTRL_ENABLE);
 
 	link_write(csis, CSIS_INT_MSK0, int0_mask & CSIS_INT0_ERRORS);
 	link_write(csis, CSIS_INT_MSK1, CSIS_INT1_FRAME_START |
 		   CSIS_INT1_FRAME_END | CSIS_INT1_ERRORS);
 
+	/*
+	 * Exynos 2200 keeps CMN_CTRL bits 15:12 (DESKEW_LEVEL) as they are
+	 * and uses the sensor's interleave mode, VC only for every IMX374
+	 * mode (module_imx374.dtsi CSI_MODE_VC_ONLY).
+	 */
+	if (csis->soc->v8)
+		cmn_keep |= link_read(csis, CSIS_CMN_CTRL) & CSIS_CMN_CTRL_F13;
 	link_write(csis, CSIS_CMN_CTRL, cmn_keep | CSIS_CMN_CTRL_CSI_EN |
 		   FIELD_PREP(CSIS_CMN_CTRL_LANE_NUMBER, lanes - 1) |
-		   FIELD_PREP(CSIS_CMN_CTRL_INTERLEAVE, 3) |
-		   FIELD_PREP(CSIS_CMN_CTRL_F13, 2) |
+		   FIELD_PREP(CSIS_CMN_CTRL_INTERLEAVE,
+			      csis->soc->v8 ? CSIS_V8_INTERLEAVE_VC_ONLY : 3) |
+		   (csis->soc->v8 ? 0 : FIELD_PREP(CSIS_CMN_CTRL_F13, 2)) |
 		   (cmn_ctrl_extra >= 0 ? cmn_ctrl_extra : csis->soc->cmn_ctrl_extra) |
 		   (csis->cphy ? CSIS_CMN_CTRL_CPHY : 0));
 }
@@ -872,8 +925,35 @@ static void gs201_csis_link_stop(struct gs201_csis *csis)
 	link_write(csis, CSIS_INT_MSK1, 0);
 	link_write(csis, CSIS_CMN_CTRL,
 		   link_read(csis, CSIS_CMN_CTRL) & ~CSIS_CMN_CTRL_CSI_EN);
-	if (csis->soc->phy_cmn_ctrl)
+	if (csis->soc->phy_cmn_ctrl || csis->soc->v8)
 		link_write(csis, CSIS_PHY_CMN_CTRL, 0);
+}
+
+/* The channel control value that starts the WDMA */
+static u32 gs201_csis_wdma_ctrl_on(struct gs201_csis *csis)
+{
+	/*
+	 * Exynos 2200: csi_hw_s_frameptr() (UPDT_PTR_EN, frame pointer 0:
+	 * the one slot used) and csi_hw_s_output_dma() (DMA_ENABLE).
+	 */
+	if (csis->soc->v8 && wdma_ctrl == CSIS_WDMA_CTRL_ON)
+		return CSIS_V8_WDMA_CTRL_UPDT_PTR_EN | CSIS_WDMA_CTRL_EN;
+
+	return wdma_ctrl | CSIS_WDMA_CTRL_EN;
+}
+
+static u32 gs201_csis_dbg_vcnt(struct gs201_csis *csis)
+{
+	return readl(csis->dma + (csis->soc->v8 ?
+				  CSIS_V8_DMA_CMN_DBG_VCNT(csis->link_id) :
+				  CSIS_DMA_CMN_DBG_VCNT(csis->ctx_id)));
+}
+
+static u32 gs201_csis_dbg_hdcnt(struct gs201_csis *csis)
+{
+	return readl(csis->dma + (csis->soc->v8 ?
+				  CSIS_V8_DMA_CMN_DBG_HDCNT(csis->link_id) :
+				  CSIS_DMA_CMN_DBG_HDCNT(csis->ctx_id)));
 }
 
 /* -----------------------------------------------------------------------------
@@ -905,6 +985,22 @@ static int gs201_csis_route(struct gs201_csis *csis)
 {
 	unsigned int i;
 	int ret;
+
+	/*
+	 * Exynos 2200: the context's mux word takes the link number
+	 * (csi_s_config_dma(): "DMA path select --> DMA config").
+	 */
+	if (csis->soc->v8) {
+		u32 mux = CSIS_V8_SYSREG_WDMA_MUX(csis->ctx_id);
+
+		ret = regmap_read(csis->sysreg, mux, &csis->mux_saved);
+		if (ret)
+			return ret;
+		ret = regmap_write(csis->sysreg, mux, csis->link_id);
+		dev_info(csis->dev, "SYSREG_CSIS 0x%03x (WDMA %u input) was 0x%08x, now link %u\n",
+			 mux, csis->ctx_id, csis->mux_saved, csis->link_id);
+		return ret;
+	}
 
 	for (i = 0; i < CSIS_SYSREG_SC_CON_NUM; i++) {
 		ret = regmap_read(csis->sysreg, CSIS_SYSREG_SC_CON(i),
@@ -947,6 +1043,12 @@ static void gs201_csis_unroute(struct gs201_csis *csis)
 {
 	unsigned int i;
 
+	if (csis->soc->v8) {
+		regmap_write(csis->sysreg, CSIS_V8_SYSREG_WDMA_MUX(csis->ctx_id),
+			     csis->mux_saved);
+		return;
+	}
+
 	if (csis->ebuf_regs)
 		writel(csis->ebuf_ctrl_saved, csis->ebuf_regs + CSIS_EBUF_CTRL);
 	regmap_write(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
@@ -956,9 +1058,142 @@ static void gs201_csis_unroute(struct gs201_csis *csis)
 			     csis->sc_con_saved[i]);
 }
 
+/*
+ * Exynos 2200, the vendor's steps for one RAW stream to memory:
+ * csi_hw_dma_common_reset(on) (IP processing, debug counters, overflow
+ * interrupts, QURGENT), csi_hw_s_dma_common_frame_id_decoder() (off),
+ * csi_dma_attach() (csi_hw_dma_reset(), FRO count 1), csi_hw_s_dma_common_
+ * votf_cfg() (off), csi_hw_s_config_dma() (format, size, no SBWC, stride),
+ * csi_hw_s_config_dma_cmn() (input path OTF), csi_hw_s_dma_addr() (slot 1),
+ * csi_hw_s_dma_irq_msk() (CSIS_DMA_IRQ_MASK), then the channel enable.
+ */
+static void exynos2200_csis_wdma_start(struct gs201_csis *csis)
+{
+	u32 fmt, val;
+
+	val = readl(csis->dma + CSIS_DMA_CMN_CTRL);
+	writel(val | CSIS_V8_DMA_CMN_CTRL_IP_PROCESSING, csis->dma + CSIS_DMA_CMN_CTRL);
+	val = readl(csis->dma + CSIS_DMA_CMN_DEBUG_EN);
+	writel(val | CSIS_V8_DMA_CMN_DEBUG_ON, csis->dma + CSIS_DMA_CMN_DEBUG_EN);
+	writel(CSIS_V8_DMA_CMN_OVERFLOW_INT_VAL,
+	       csis->dma + CSIS_V8_DMA_CMN_OVERFLOW_INT_EN);
+	val = readl(csis->dma + CSIS_DMA_CMN_QURGENT_EN);
+	writel(val | CSIS_V8_DMA_CMN_QURGENT_DMA, csis->dma + CSIS_DMA_CMN_QURGENT_EN);
+
+	val = readl(csis->dma + CSIS_V8_DMA_CMN_FRO_CSIS_MODE);
+	val &= ~(CSIS_V8_DMA_CMN_FRO_CSIS_SEL | CSIS_V8_DMA_CMN_FRO_CSIS_EN);
+	writel(val | FIELD_PREP(CSIS_V8_DMA_CMN_FRO_CSIS_SEL, csis->ctx_id),
+	       csis->dma + CSIS_V8_DMA_CMN_FRO_CSIS_MODE);
+
+	wdma_ch_write(csis, CSIS_WDMA_CTRL, 0);
+	wdma_ch_write(csis, CSIS_WDMA_FCNT_SEQ, 0);
+	wdma_ch_write(csis, CSIS_V8_WDMA_FRO_FRM, 0);
+	val = wdma_read(csis, CSIS_WDMA_FRO_FRAME_NUM);
+	wdma_write(csis, CSIS_WDMA_FRO_FRAME_NUM, val & ~CSIS_V8_WDMA_FRO_NUM_CH0);
+
+	if (csis->ctx_id <= 4) {
+		u32 reg = CSIS_V8_DMA_CMN_CFG_CSIS(csis->ctx_id);
+
+		val = readl(csis->dma + reg);
+		writel(val & ~(CSIS_V8_DMA_CMN_CFG_VOTF_EN(csis->wdma_ch) |
+			       CSIS_V8_DMA_CMN_CFG_BUSINFO),
+		       csis->dma + reg);
+	}
+
+	if (wdma_fmt)
+		fmt = wdma_fmt;
+	else if (csis->fmt->bpp == 10)
+		fmt = CSIS_V8_WDMA_FMT_U10BIT_PACK;
+	else
+		fmt = CSIS_V8_WDMA_FMT_DIM_1D | CSIS_V8_WDMA_FMT_U8BIT_PACK;
+	wdma_ch_write(csis, CSIS_WDMA_FMT, fmt);
+	wdma_ch_write(csis, CSIS_WDMA_SKIP, 0);
+	wdma_ch_write(csis, CSIS_WDMA_RESOL,
+		      FIELD_PREP(CSIS_V8_WDMA_RESOL_V, wdma_rows &&
+				 wdma_rows < csis->pix.sizeimage / csis->pix.bytesperline ?
+				 wdma_rows : csis->pix.sizeimage / csis->pix.bytesperline) |
+		      FIELD_PREP(CSIS_V8_WDMA_RESOL_H, ALIGN(csis->pix.width, 8)));
+	wdma_write(csis, CSIS_WDMA_SBWC_CTRL, 0);
+	wdma_ch_write(csis, CSIS_WDMA_STRIDE, csis->pix.bytesperline);
+	/* DMA_INPUT_PATH_CH0/1: OTF (0), not the parallel path */
+	if (csis->wdma_ch < 2) {
+		val = wdma_read(csis, CSIS_WDMA_DATA_CTRL);
+		wdma_write(csis, CSIS_WDMA_DATA_CTRL, val & ~BIT(csis->wdma_ch));
+	}
+	wdma_ch_write(csis, CSIS_WDMA_FCNT_SEQ, BIT(0));
+
+	wdma_write(csis, CSIS_WDMA_INT_SRC, ~0u);
+	wdma_write(csis, CSIS_WDMA_INT_MSK, CSIS_V8_WDMA_INT_MASK |
+		   (wdma_line_irq ? GENMASK(3, 0) : 0));
+
+	dev_info(csis->dev, "WDMA %u ch %u: FMT 0x%08x RESOL 0x%08x STRIDE %u ADDR1 0x%08x FCNT_SEQ 0x%08x DATA_CTRL 0x%08x; common CTRL 0x%08x DEBUG 0x%08x QURGENT 0x%08x CFG 0x%08x\n",
+		 csis->ctx_id, csis->wdma_ch,
+		 wdma_read(csis, CSIS_WDMA_CH(csis->wdma_ch, CSIS_WDMA_FMT)),
+		 wdma_read(csis, CSIS_WDMA_CH(csis->wdma_ch, CSIS_WDMA_RESOL)),
+		 wdma_read(csis, CSIS_WDMA_CH(csis->wdma_ch, CSIS_WDMA_STRIDE)),
+		 wdma_read(csis, CSIS_WDMA_CH(csis->wdma_ch, CSIS_WDMA_ADDR(1))),
+		 wdma_read(csis, CSIS_WDMA_CH(csis->wdma_ch, CSIS_WDMA_FCNT_SEQ)),
+		 wdma_read(csis, CSIS_WDMA_DATA_CTRL),
+		 readl(csis->dma + CSIS_DMA_CMN_CTRL),
+		 readl(csis->dma + CSIS_DMA_CMN_DEBUG_EN),
+		 readl(csis->dma + CSIS_DMA_CMN_QURGENT_EN),
+		 csis->ctx_id <= 4 ?
+		 readl(csis->dma + CSIS_V8_DMA_CMN_CFG_CSIS(csis->ctx_id)) : 0);
+
+	if (wdma_late)
+		WRITE_ONCE(csis->wdma_arm, wdma_late);
+	else
+		wdma_ch_write(csis, CSIS_WDMA_CTRL, gs201_csis_wdma_ctrl_on(csis));
+}
+
+/*
+ * Exynos 2200: channel off (csi_hw_s_output_dma()), abort request
+ * (CSIS_CTRL_DMA_ABORT_REQ) and its done bit, interrupts off
+ * (csi_hw_s_dma_irq_msk()), the channel reset (csi_hw_dma_reset()), and
+ * the DMA common block back to its safe power-off state
+ * (csi_hw_dma_common_reset(off): software reset, IP processing 0).
+ */
+static void exynos2200_csis_wdma_stop(struct gs201_csis *csis)
+{
+	u32 val;
+
+	val = wdma_read(csis, CSIS_WDMA_CH(csis->wdma_ch, CSIS_WDMA_CTRL));
+	wdma_ch_write(csis, CSIS_WDMA_CTRL, val & ~CSIS_WDMA_CTRL_EN);
+	wdma_write(csis, CSIS_V8_WDMA_CMN_CTRL, 1);
+	if (readl_poll_timeout(csis->wdma + CSIS_WDMA_INT_SRC, val,
+			       val & CSIS_V8_WDMA_INT_ABORT_DONE, 100, 50000))
+		dev_info(csis->dev, "WDMA %u: no abort-done\n", csis->ctx_id);
+	wdma_write(csis, CSIS_V8_WDMA_CMN_CTRL, 0);
+	wdma_write(csis, CSIS_WDMA_INT_MSK, 0);
+	wdma_write(csis, CSIS_WDMA_INT_SRC, ~0u);
+
+	wdma_ch_write(csis, CSIS_WDMA_CTRL, 0);
+	wdma_ch_write(csis, CSIS_WDMA_FCNT_SEQ, 0);
+	wdma_ch_write(csis, CSIS_V8_WDMA_FRO_FRM, 0);
+
+	writel(readl(csis->dma + CSIS_DMA_CMN_CTRL) | CSIS_V8_DMA_CMN_CTRL_SW_RESET,
+	       csis->dma + CSIS_DMA_CMN_CTRL);
+	if (readl_poll_timeout(csis->dma + CSIS_DMA_CMN_CTRL, val,
+			       !(val & CSIS_V8_DMA_CMN_CTRL_SW_RESET), 10, 100))
+		dev_warn(csis->dev, "DMA block: reset didn't complete\n");
+	val = readl(csis->dma + CSIS_DMA_CMN_CTRL);
+	writel(val & ~CSIS_V8_DMA_CMN_CTRL_IP_PROCESSING, csis->dma + CSIS_DMA_CMN_CTRL);
+	val = readl(csis->dma + CSIS_DMA_CMN_DEBUG_EN);
+	writel(val & ~CSIS_V8_DMA_CMN_DEBUG_ON, csis->dma + CSIS_DMA_CMN_DEBUG_EN);
+	writel(CSIS_V8_DMA_CMN_OVERFLOW_INT_VAL,
+	       csis->dma + CSIS_V8_DMA_CMN_OVERFLOW_INT_EN);
+	val = readl(csis->dma + CSIS_DMA_CMN_QURGENT_EN);
+	writel(val & ~CSIS_V8_DMA_CMN_QURGENT_DMA, csis->dma + CSIS_DMA_CMN_QURGENT_EN);
+}
+
 static void gs201_csis_wdma_start(struct gs201_csis *csis)
 {
 	u32 val;
+
+	if (csis->soc->v8) {
+		exynos2200_csis_wdma_start(csis);
+		return;
+	}
 
 	writel(CSIS_DMA_CMN_CLK_CTRL_VAL, csis->dma + CSIS_DMA_CMN_CLK_CTRL);
 	writel(CSIS_DMA_CMN_CTRL_SW_RESET, csis->dma + CSIS_DMA_CMN_CTRL);
@@ -1017,12 +1252,17 @@ static void gs201_csis_wdma_start(struct gs201_csis *csis)
 	if (wdma_late)
 		WRITE_ONCE(csis->wdma_arm, wdma_late);
 	else
-		wdma_ch_write(csis, CSIS_WDMA_CTRL, wdma_ctrl | CSIS_WDMA_CTRL_EN);
+		wdma_ch_write(csis, CSIS_WDMA_CTRL, gs201_csis_wdma_ctrl_on(csis));
 }
 
 static void gs201_csis_wdma_stop(struct gs201_csis *csis)
 {
 	u32 val;
+
+	if (csis->soc->v8) {
+		exynos2200_csis_wdma_stop(csis);
+		return;
+	}
 
 	wdma_ch_write(csis, CSIS_WDMA_CTRL, CSIS_WDMA_CTRL_OFF);
 	if (readl_poll_timeout(csis->wdma + CSIS_WDMA_INT_SRC, val,
@@ -1088,7 +1328,7 @@ static irqreturn_t gs201_csis_link_irq(int irq, void *data)
 	if (src1 & CSIS_INT1_FRAME_END) {
 		csis->stats.frame_end++;
 		if (csis->wdma_arm && !--csis->wdma_arm) {
-			wdma_ch_write(csis, CSIS_WDMA_CTRL, wdma_ctrl | CSIS_WDMA_CTRL_EN);
+			wdma_ch_write(csis, CSIS_WDMA_CTRL, gs201_csis_wdma_ctrl_on(csis));
 			csis->stats.wdma_started_at = csis->stats.frame_end;
 		}
 	}
@@ -1177,8 +1417,7 @@ static irqreturn_t gs201_csis_wdma_irq(int irq, void *data)
 				 link_read(csis, CSIS_FRM_CNT_CH(0)),
 				 link_read(csis, CSIS_LRTE_CONFIG));
 			dev_warn(csis->dev, "  WDMA debug: frames 0x%08x, lines/data 0x%08x\n",
-				 readl(csis->dma + CSIS_DMA_CMN_DBG_VCNT(csis->ctx_id)),
-				 readl(csis->dma + CSIS_DMA_CMN_DBG_HDCNT(csis->ctx_id)));
+				 gs201_csis_dbg_vcnt(csis), gs201_csis_dbg_hdcnt(csis));
 			dev_warn(csis->dev, "  so far: WDMA FS %u/%u/%u/%u FE %u/%u/%u/%u lines %u/%u/%u/%u (ch 0-3); link FS VC0 %u VC1 %u, FE VC0 %u VC1 %u\n",
 				 csis->stats.wdma_fs[0], csis->stats.wdma_fs[1],
 				 csis->stats.wdma_fs[2], csis->stats.wdma_fs[3],
@@ -1219,7 +1458,8 @@ static irqreturn_t gs201_csis_wdma_irq(int irq, void *data)
 	}
 
 	if (wdma_recover && (src & CSIS_WDMA_INT_ERRORS) && !csis->wdma_arm) {
-		wdma_ch_write(csis, CSIS_WDMA_CTRL, wdma_ctrl & ~CSIS_WDMA_CTRL_EN);
+		wdma_ch_write(csis, CSIS_WDMA_CTRL,
+			      gs201_csis_wdma_ctrl_on(csis) & ~CSIS_WDMA_CTRL_EN);
 		if (!failed && !done && csis->active) {
 			failed = csis->active;
 			csis->active = NULL;
@@ -1904,6 +2144,11 @@ static int gs201_csis_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	return 0;
 }
 
+static bool gs201_csis_dram_check(struct gs201_csis *csis)
+{
+	return dram_check < 0 ? csis->soc->v8 : dram_check;
+}
+
 static int gs201_csis_buf_prepare(struct vb2_buffer *vb)
 {
 	struct gs201_csis *csis = vb2_get_drv_priv(vb->vb2_queue);
@@ -1920,7 +2165,55 @@ static int gs201_csis_buf_prepare(struct vb2_buffer *vb)
 	if (upper_32_bits(buf->addr + csis->pix.sizeimage - 1))
 		return -EINVAL;
 
+	/* dram_check: the pattern goes out with the buffer's sync for the device */
+	if (gs201_csis_dram_check(csis) &&
+	    csis->stats.dram_checked < CSIS_DRAM_CHECK_FRAMES) {
+		void *va = vb2_plane_vaddr(vb, 0);
+
+		if (va)
+			memset(va, CSIS_DRAM_FILL, csis->pix.sizeimage);
+	}
+
 	return 0;
+}
+
+/*
+ * dram_check: after the sync for the CPU, how many bytes of the frame the
+ * WDMA wrote (no longer the fill pattern; a pixel byte of 0xa5 counts as
+ * not written, so a real frame shows a little under 100 %).
+ */
+static void gs201_csis_buf_finish(struct vb2_buffer *vb)
+{
+	struct gs201_csis *csis = vb2_get_drv_priv(vb->vb2_queue);
+	struct gs201_csis_buffer *buf =
+		container_of(to_vb2_v4l2_buffer(vb), struct gs201_csis_buffer, vb);
+	size_t size = csis->pix.sizeimage, i, changed = 0, first = size;
+	const u8 *va;
+
+	if (!gs201_csis_dram_check(csis) || vb->state != VB2_BUF_STATE_DONE ||
+	    csis->stats.dram_checked >= CSIS_DRAM_CHECK_FRAMES)
+		return;
+
+	va = vb2_plane_vaddr(vb, 0);
+	if (!va) {
+		dev_info(csis->dev, "DRAM check: no kernel mapping of the buffer\n");
+		return;
+	}
+
+	for (i = 0; i < size; i++)
+		if (va[i] != CSIS_DRAM_FILL) {
+			changed++;
+			if (first == size)
+				first = i;
+		}
+
+	csis->stats.dram_checked++;
+	csis->stats.dram_changed = changed;
+	csis->stats.dram_size = size;
+	dev_info(csis->dev, "DRAM check, frame %u at %pad: %zu of %zu bytes written (%zu%%), first at %zu; bytes 0-15: %*ph\n",
+		 buf->vb.sequence, &buf->addr,
+		 changed, size, size ? changed * 100 / size : 0, first,
+		 (int)min_t(size_t, size, 16), va);
 }
 
 static void gs201_csis_buf_queue(struct vb2_buffer *vb)
@@ -2104,8 +2397,7 @@ static void gs201_csis_stop_streaming(struct vb2_queue *vq)
 		 csis->stats.missed_fe);
 	if (csis->dma_on && csis->dma)
 		dev_info(csis->dev, "WDMA debug at stop: frames 0x%08x, lines/data 0x%08x\n",
-			 readl(csis->dma + CSIS_DMA_CMN_DBG_VCNT(csis->ctx_id)),
-			 readl(csis->dma + CSIS_DMA_CMN_DBG_HDCNT(csis->ctx_id)));
+			 gs201_csis_dbg_vcnt(csis), gs201_csis_dbg_hdcnt(csis));
 	if (wdma_late || wdma_recover)
 		dev_info(csis->dev, "WDMA started at link frame end %u, %u restarts\n",
 			 csis->stats.wdma_started_at, csis->stats.wdma_restarts);
@@ -2123,6 +2415,7 @@ static const struct vb2_ops gs201_csis_vb2_ops = {
 	.queue_setup = gs201_csis_queue_setup,
 	.buf_prepare = gs201_csis_buf_prepare,
 	.buf_queue = gs201_csis_buf_queue,
+	.buf_finish = gs201_csis_buf_finish,
 	.start_streaming = gs201_csis_start_streaming,
 	.stop_streaming = gs201_csis_stop_streaming,
 };
@@ -2148,6 +2441,8 @@ static int gs201_csis_stats_show(struct seq_file *s, void *unused)
 		   st.missed_fe, st.link_irqs);
 	seq_printf(s, "core_irqs %u\ncore_last_agg 0x%08x\ncore_last_proc 0x%08x\n",
 		   st.core_irqs, st.core_last_agg, st.core_last_proc);
+	seq_printf(s, "dram_checked %u\ndram_changed %u of %u\n",
+		   st.dram_checked, st.dram_changed, st.dram_size);
 	gs201_csis_print_bits(s, NULL, "int0", st.int0_bits, 32);
 	gs201_csis_print_bits(s, NULL, "int1", st.int1_bits, 8);
 	gs201_csis_print_bits(s, NULL, "wdma", st.wdma_bits, 32);
@@ -2643,6 +2938,15 @@ no_wdma:
 	debugfs_create_file("scan", 0400, csis->debugfs, csis,
 			    &gs201_csis_scan_fops);
 
+	/*
+	 * Exynos 2200: the link's version (0x08000000 for CSIS v8.0). The
+	 * power domain was switched on when the device was attached to it,
+	 * and stays on: the driver has no runtime PM.
+	 */
+	if (csis->soc->v8)
+		dev_info(dev, "link %u version 0x%08x\n", csis->link_id,
+			 link_read(csis, CSIS_VERSION));
+
 	dev_info(dev, "link %u -> WDMA context %u, %u %s%s\n",
 		 csis->link_id, csis->ctx_id, csis->bus.num_data_lanes,
 		 csis->cphy ? "C-PHY trios" : "D-PHY data lanes",
@@ -2691,8 +2995,23 @@ static const struct gs201_csis_soc gs201_csis_zumapro = {
 	.dma_bits = ZP_ADDR_BITS,
 };
 
+/*
+ * Exynos 2200: seven links (stock is_sensor0-6), five WDMA contexts; the
+ * link's pixel mode OCTA (csi_hw_s_config()), DBG_PIXEL_ALIGN_EN set
+ * (is-device-csi_v4.c CSIS_CTRL_PIXEL_ALIGN_MODE 1).
+ */
+static const struct gs201_csis_soc gs201_csis_exynos2200 = {
+	.wdma = true,
+	.v8 = true,
+	.num_links = 7,
+	.pixel_mode = 3,
+	.dma_bits = CSIS_WDMA_ADDR_BITS,
+	.dbg_bit23 = true,
+};
+
 static const struct of_device_id gs201_csis_of_match[] = {
 	{ .compatible = "google,gs201-csis", .data = &gs201_csis_gs201 },
+	{ .compatible = "samsung,exynos2200-csis", .data = &gs201_csis_exynos2200 },
 	{ .compatible = "google,zumapro-csis", .data = &gs201_csis_zumapro },
 	{ }
 };

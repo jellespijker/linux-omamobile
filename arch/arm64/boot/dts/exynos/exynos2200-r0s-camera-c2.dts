@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B), camera stage C2: one raw frame from
+ * the front camera
+ *
+ * exynos2200-r0s-camera.dts (S2MPB02 with BB always on, hsi2c_7, the
+ * MCLK0 pad states, pd_csis/pd_allcsis) with the C1 test device replaced
+ * by the IMX374 driver, and the front link: DC-PHY, CSIS0 and CSIS WDMA
+ * context 0 (exynos2200-r0s-csis.dtsi).
+ *
+ *  - hsi2c_7 keeps its pads in the I2C function (stock on_i2c state) all
+ *    the time: the sensor driver does not switch the bus's pads. While the
+ *    sensor is off the internal pull-ups (stock hsi2c7_bus, pud 3) then
+ *    feed its unpowered I/O a few microamps, which stock avoids by
+ *    switching to hsi2c7_bus_in.
+ *  - The MCLK0 pad: "init" and "sleep" the output pulled down (stock
+ *    pin1, sensor_mclk0_out), "default" the CIS_CLK0 function (stock
+ *    pin2, sensor_mclk0_fn); the driver selects them around the clock.
+ *  - The clock is CIS_CLK0 after its Q-channel request, at 19.2 MHz
+ *    (OSCCLK 76.8 MHz / 4, stock mclk_freq 0x4b00 kHz).
+ *  - Link: 4 data lanes (stock mode common CSI_DATA_LANES_4), 1721.6 Mbps
+ *    per lane = link frequency 860.8 MHz (the mode table's 0x030f = 0x0d,
+ *    vendor "860p8 Mhz"); stock is_sensor1 uses csi_ch 0 = CSIS0.
+ *
+ * Test: omamobile device/r0s/tests/camera-c2.sh (the modules are kept from
+ * autoloading by its setup stage).
+ */
+
+#include "exynos2200-r0s-camera.dts"
+#include "exynos2200-r0s-csis.dtsi"
+
+/delete-node/ &camtest;
+
+&hsi2c_7 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&hsi2c7_bus>;
+	/delete-property/ pinctrl-1;
+	/delete-property/ pinctrl-2;
+
+	imx374: camera@10 {
+		compatible = "sony,imx374";
+		reg = <0x10>;
+
+		bb-supply = <&s2mpb02_bb>;
+		buck2-supply = <&s2mpb02_buck2>;
+		vddaf-supply = <&s2mpb02_ldo16>;
+		vdda-supply = <&s2mpb02_ldo15>;
+		vddio-supply = <&s2mpb02_ldo9>;
+		vddd-supply = <&s2mpb02_ldo5>;
+
+		reset-gpios = <&gpg0 1 GPIO_ACTIVE_LOW>;
+
+		clocks = <&cmu_top CLK_GOUT_CMU_CIS_CLK0_QCH>;
+		assigned-clocks = <&cmu_top CLK_MOUT_CMU_MUX_CIS_CLK0>,
+				  <&cmu_top CLK_DOUT_CMU_DIV_CIS_CLK0>;
+		assigned-clock-parents = <&xtcxo>;
+		assigned-clock-rates = <0>, <19200000>;
+
+		pinctrl-names = "default", "init", "sleep";
+		pinctrl-0 = <&sensor_mclk0_fn>;
+		pinctrl-1 = <&sensor_mclk0_out>;
+		pinctrl-2 = <&sensor_mclk0_out>;
+
+		orientation = <0>;	/* front */
+
+		port {
+			imx374_out: endpoint {
+				remote-endpoint = <&csis0_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <860800000>;
+			};
+		};
+	};
+};
+
+&csis0 {
+	status = "okay";
+};
+
+&csis0_in {
+	remote-endpoint = <&imx374_out>;
+};

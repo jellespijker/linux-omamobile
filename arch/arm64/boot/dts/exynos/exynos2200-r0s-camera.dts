@@ -22,9 +22,12 @@
  *    voltage that depends on the board revision: 3.3 V in dtbo0-3
  *    (dtbo-hw_rev <= 0x17), 3.4 V in dtbo4-7 (>= 0x18). This phone runs
  *    dtbo 7 (stock getprop ro.boot.dtbo_idx 7, ro.boot.revision 28 =
- *    0x1c, in dtbo7's 0x1b-0x20), so it is described at 3.4 V. It is not
- *    always-on here: the bootloader leaves it off, and the C1 test only
- *    switches it on with bb=1.
+ *    0x1c, in dtbo7's 0x1b-0x20), so it is described at 3.4 V. As in
+ *    stock it is always on: the bootloader leaves it off (C1: vsel 0x48,
+ *    off), and the regulator core programs 3.4 V while it is still off and
+ *    only then enables it (set_machine_constraints(): the voltage before
+ *    the always-on enable). The C1 run showed the front sensor needs it:
+ *    without it the IMX374 did not answer; with it 0x0016 = 0x0374.
  *  - hsi2c_7 (USI PERIC2 channel, not in a camera power domain) with the
  *    stock pad states: "default"/"off_i2c" = hsi2c7_bus_in (inputs, no
  *    pull, so nothing feeds the unpowered sensor through the pull-ups),
@@ -73,6 +76,7 @@
 					regulator-name = "S2MPB02_BB";
 					regulator-min-microvolt = <3400000>;
 					regulator-max-microvolt = <3400000>;
+					regulator-always-on;
 				};
 
 				s2mpb02_ldo5: ldo5 {
@@ -100,6 +104,66 @@
 				};
 			};
 		};
+	};
+};
+
+/*
+ * The camera receiver power domains (C2), stock pd_csis@15861f00 and
+ * pd_allcsis@15862000 (base0.dts:12105-12137), and the blocks their
+ * sequences set (exynos-pm-domains.c, exynos2200_csis_cfg and
+ * exynos2200_allcsis_cfg): CMU_CSIS (stock pd_csis cmu_id), CMU_ALLCSIS
+ * (pd_allcsis cmu_id), SYSREG_CSIS (allcsis_cmu_init's 0x17020000) and
+ * D_TZPC_CSIS (pd_allcsis need_smc 0x17010204 minus 0x204). The S2MPU
+ * fault interrupts are those of instances 4-6, CSIS_D0..D2, of the stock
+ * s2mpu node (base0.dts:9547-9554: SPI 0x123, 0x127, 0x12b).
+ */
+/ {
+	soc@0 {
+		cmu_csis: syscon@17000000 {
+			compatible = "samsung,exynos2200-csis-cmu", "syscon";
+			reg = <0x17000000 0x8000>;
+		};
+
+		dtzpc_csis: dtzpc@17010000 {
+			compatible = "samsung,exynos2200-dtzpc";
+			reg = <0x17010000 0x1000>;
+		};
+
+		syscon_csis: syscon@17020000 {
+			compatible = "samsung,exynos2200-csis-sysreg", "syscon";
+			reg = <0x17020000 0x10000>;
+		};
+
+		cmu_allcsis: syscon@170e0000 {
+			compatible = "samsung,exynos2200-allcsis-cmu", "syscon";
+			reg = <0x170e0000 0x8000>;
+		};
+	};
+};
+
+&pmu_system_controller {
+	pd_csis: power-domain@1f00 {
+		compatible = "samsung,exynos2200-csis-pd";
+		reg = <0x1f00 0x20>;
+		#power-domain-cells = <0>;
+		label = "csis";
+	};
+
+	pd_allcsis: power-domain@2000 {
+		compatible = "samsung,exynos2200-allcsis-pd";
+		reg = <0x2000 0x20>;
+		#power-domain-cells = <0>;
+		label = "allcsis";
+		power-domains = <&pd_csis>;
+		samsung,dtzpc = <&dtzpc_csis>;
+		samsung,cmu-syscon = <&cmu_csis>;
+		samsung,cmu2-syscon = <&cmu_allcsis>;
+		samsung,sysreg = <&syscon_csis>;
+		interrupts = <GIC_SPI 291 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 295 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 299 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-names = "s2mpu-csis-d0", "s2mpu-csis-d1", "s2mpu-csis-d2";
+		samsung,s2mpu-instances = <4 5 6>;
 	};
 };
 
@@ -148,7 +212,7 @@
 	status = "okay";
 
 	/* Sony IMX374, front camera (stock is-imx374@10) */
-	camera@10 {
+	camtest: camera@10 {
 		compatible = "samsung,exynos2200-camera-c1-test";
 		reg = <0x10>;
 
