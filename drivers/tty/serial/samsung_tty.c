@@ -277,6 +277,11 @@ static unsigned int max_baud = 3000000;
 module_param(max_baud, uint, 0644);
 MODULE_PARM_DESC(max_baud, "Highest baud rate a port may be set to (bring-up)");
 
+/* Bring-up: log each rate change with the divider and the rate it gives */
+static bool log_baud;
+module_param(log_baud, bool, 0644);
+MODULE_PARM_DESC(log_baud, "Log each baud rate change with its divider (bring-up)");
+
 static bool s3c24xx_serial_txempty_nofifo(const struct uart_port *port)
 {
 	return rd_regl(port, S3C2410_UTRSTAT) & S3C2410_UTRSTAT_TXE;
@@ -1593,6 +1598,17 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 			dev_dbg(port->dev, "udivslot = %04x (div %d)\n",
 				udivslot, div & 15);
 		}
+	}
+
+	if (log_baud) {
+		unsigned int slots = ourport->info->has_divslot ?
+			(cfg->has_fracval ? udivslot : hweight16(udivslot)) : 0;
+		unsigned int den = 16 * (quot + 1) + slots;
+
+		dev_info(port->dev,
+			 "baud %u: clock %lu Hz, divider %u, slots %u: %lu baud\n",
+			 baud, ourport->baudclk_rate, quot, slots,
+			 den ? ourport->baudclk_rate / den : 0);
 	}
 
 	switch (termios->c_cflag & CSIZE) {
