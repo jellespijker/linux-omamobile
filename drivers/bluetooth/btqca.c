@@ -708,6 +708,21 @@ static void qca_r0s_load_bdaddr(struct hci_dev *hdev)
 	memzero_explicit(hex, sizeof(hex));
 }
 
+/*
+ * Bring-up, from a stock Android trace (2026-12-05): after SetBaudRateReq
+ * to 3.2 Mbaud the stock HAL sends the 806 patch segments of a mode-3 file
+ * without reading anything (0.62 s) and reads one event after the last; the
+ * controller only answers that one. At 115200 without the speed change
+ * this controller answered every segment with "00 1e 03", and at 3 Mbaud
+ * (run 9B) it did not answer segment 0, which the lenient mode waited for.
+ * honour_dnld_mode=1 keeps the file's download mode under
+ * tlv_reply_lenient (the last segment still goes through last_seg_wait_ms).
+ */
+static bool qca_honour_dnld_mode;
+module_param_named(honour_dnld_mode, qca_honour_dnld_mode, bool, 0644);
+MODULE_PARM_DESC(honour_dnld_mode,
+		 "with tlv_reply_lenient: do not wait for replies the file's download mode says do not come (bring-up)");
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -1238,6 +1253,10 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	 * HAL reads a reply after every segment in this mode.
 	 */
 	if (qca_tlv_reply_lenient && soc_type >= QCA_WCN3991 &&
+	    config->dnld_mode != QCA_SKIP_EVT_NONE && qca_honour_dnld_mode) {
+		bt_dev_info(hdev, "QCA r0s: file download mode %d honoured: no reply awaited before the last segment",
+			    config->dnld_mode);
+	} else if (qca_tlv_reply_lenient && soc_type >= QCA_WCN3991 &&
 	    config->dnld_mode != QCA_SKIP_EVT_NONE) {
 		bt_dev_info(hdev, "QCA r0s: waiting for every segment's reply (file download mode %d)",
 			    config->dnld_mode);
