@@ -750,21 +750,74 @@ static int imx374_init_controls(struct imx374 *sensor)
 	return 0;
 }
 
+/*
+ * Bring-up (C2: the first stream-on reset the phone with nothing logged).
+ * trace_delay_ms announces each register write of the stream-on before it
+ * is made and waits; stream_stop_after ends the stream-on after a step:
+ * 1 powered, 2 global table, 3 mode table and the mode's other registers,
+ * 4 controls, 0 (default) all, ending with streaming on.
+ */
+static unsigned int trace_delay_ms;
+module_param(trace_delay_ms, uint, 0644);
+MODULE_PARM_DESC(trace_delay_ms, "Announce each stream-on register write and sleep this many ms (0: off)");
+
+static unsigned int stream_stop_after;
+module_param(stream_stop_after, uint, 0644);
+MODULE_PARM_DESC(stream_stop_after, "End the stream-on after this step (0: all)");
+
+static void imx374_trace(struct imx374 *sensor, u32 reg, u64 val)
+{
+	unsigned int ms = READ_ONCE(trace_delay_ms);
+
+	if (!ms)
+		return;
+	dev_info(sensor->dev, "about to write 0x%04x = 0x%02llx\n",
+		 (u32)(reg & CCI_REG_ADDR_MASK), val);
+	msleep(ms);
+}
+
+static void imx374_write(struct imx374 *sensor, u32 reg, u64 val, int *err)
+{
+	if (err && *err)
+		return;
+	imx374_trace(sensor, reg, val);
+	cci_write(sensor->regmap, reg, val, err);
+}
+
+static void imx374_write_table(struct imx374 *sensor, const char *name,
+			       const struct cci_reg_sequence *regs,
+			       unsigned int num, int *err)
+{
+	unsigned int i;
+
+	dev_info(sensor->dev, "writing %s (%u registers)\n", name, num);
+	if (!READ_ONCE(trace_delay_ms)) {
+		cci_multi_reg_write(sensor->regmap, regs, num, err);
+		return;
+	}
+	for (i = 0; i < num; i++)
+		imx374_write(sensor, regs[i].reg, regs[i].val, err);
+}
+
 static int imx374_setup(struct imx374 *sensor)
 {
 	int ret = 0;
 
 	/* sensor_imx374_cis_set_global_setting() */
-	cci_multi_reg_write(sensor->regmap, imx374_global_regs,
-			    ARRAY_SIZE(imx374_global_regs), &ret);
+	imx374_write_table(sensor, "the global setting", imx374_global_regs,
+			   ARRAY_SIZE(imx374_global_regs), &ret);
+	if (!ret && stream_stop_after == 2)
+		return -ECANCELED;
 	/* sensor_imx374_cis_mode_change() */
-	cci_multi_reg_write(sensor->regmap, imx374_1824x1368_regs,
-			    ARRAY_SIZE(imx374_1824x1368_regs), &ret);
-	cci_write(sensor->regmap, IMX374_REG_HDR_MODE, 0x00, &ret);
-	cci_write(sensor->regmap, IMX374_REG_EMB_0, 0x00, &ret);
-	cci_write(sensor->regmap, IMX374_REG_EMB_1, 0x00, &ret);
+	imx374_write_table(sensor, "the 1824x1368 mode", imx374_1824x1368_regs,
+			   ARRAY_SIZE(imx374_1824x1368_regs), &ret);
+	imx374_write(sensor, IMX374_REG_HDR_MODE, 0x00, &ret);
+	imx374_write(sensor, IMX374_REG_EMB_0, 0x00, &ret);
+	imx374_write(sensor, IMX374_REG_EMB_1, 0x00, &ret);
 	/* sensor_imx374_cis_long_term_exposure(), normal mode */
-	cci_write(sensor->regmap, IMX374_REG_CIT_SHIFT, 0x00, &ret);
+	imx374_write(sensor, IMX374_REG_CIT_SHIFT, 0x00, &ret);
+	if (!ret && stream_stop_after == 3)
+		return -ECANCELED;
 
 	return ret;
 }
@@ -776,11 +829,19 @@ static int imx374_enable_streams(struct v4l2_subdev *sd,
 	struct imx374 *sensor = to_imx374(sd);
 	int ret;
 
+	dev_info(sensor->dev, "stream-on: trace_delay_ms %u, stream_stop_after %u\n",
+		 trace_delay_ms, stream_stop_after);
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret < 0)
 		return ret;
+	if (stream_stop_after == 1) {
+		ret = -ECANCELED;
+		goto err_stop;
+	}
 
 	ret = imx374_setup(sensor);
+	if (ret == -ECANCELED)
+		goto err_stop;
 	if (ret) {
 		dev_err(sensor->dev, "failed to write the mode: %d\n", ret);
 		goto err_rpm_put;
@@ -789,17 +850,24 @@ static int imx374_enable_streams(struct v4l2_subdev *sd,
 	ret = __v4l2_ctrl_handler_setup(sd->ctrl_handler);
 	if (ret)
 		goto err_rpm_put;
+	if (stream_stop_after == 4) {
+		ret = -ECANCELED;
+		goto err_stop;
+	}
 
 	/* sensor_imx374_cis_stream_on(): hold, 0x0100 = 1, release */
-	cci_write(sensor->regmap, IMX374_REG_HOLD, 0x01, &ret);
-	cci_write(sensor->regmap, IMX374_REG_MODE_SELECT, IMX374_MODE_STREAMING,
-		  &ret);
-	cci_write(sensor->regmap, IMX374_REG_HOLD, 0x00, &ret);
+	imx374_write(sensor, IMX374_REG_HOLD, 0x01, &ret);
+	imx374_write(sensor, IMX374_REG_MODE_SELECT, IMX374_MODE_STREAMING, &ret);
+	imx374_write(sensor, IMX374_REG_HOLD, 0x00, &ret);
 	if (ret)
 		goto err_rpm_put;
+	dev_info(sensor->dev, "streaming\n");
 
 	return 0;
 
+err_stop:
+	dev_info(sensor->dev, "stream-on: stopped after step %u as asked\n",
+		 stream_stop_after);
 err_rpm_put:
 	pm_runtime_put_autosuspend(sensor->dev);
 	return ret;
