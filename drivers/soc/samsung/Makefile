@@ -17,5 +17,6 @@ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
 obj-$(CONFIG_EXYNOS2200_G3D_TEST)	+= exynos2200-g3d-test.o
 obj-$(CONFIG_EXYNOS2200_AUDTEST)	+= exynos2200-audtest.o
 obj-$(CONFIG_EXYNOS2200_CAMTEST)	+= exynos2200-camtest.o
+obj-$(CONFIG_EXYNOS2200_GNSS)	+= exynos2200-gnss.o
 
 obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
