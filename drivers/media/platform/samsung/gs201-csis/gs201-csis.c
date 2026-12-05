@@ -816,6 +816,20 @@ static inline void wdma_write(struct gs201_csis *csis, u32 reg, u32 val)
  * common control, then the common control with enable last)
  */
 
+/*
+ * Exynos 2200 (CSIS v8.0) PHY_CMN_CTRL ENABLE_DAT, as csi_hw_s_lane(): one
+ * bit per D-PHY data lane; in C-PHY mode the vendor's own table ("TO DO:
+ * set valid lane values for Cphy"), 0x3 for one or two trios and 0xf for
+ * three, which is what stock streams its C-PHY cameras with.
+ */
+static u32 gs201_csis_v8_enable_dat(struct gs201_csis *csis, unsigned int lanes)
+{
+	if (!csis->cphy)
+		return GENMASK(lanes - 1, 0);
+
+	return lanes >= 3 ? 0xf : 0x3;
+}
+
 static void gs201_csis_link_start(struct gs201_csis *csis,
 				  const struct v4l2_mbus_framefmt *mf,
 				  const struct gs201_csis_format *f,
@@ -895,7 +909,7 @@ static void gs201_csis_link_start(struct gs201_csis *csis,
 		/* csi_hw_s_lane() and csi_hw_enable(): the clock and used lanes */
 		link_write(csis, CSIS_PHY_CMN_CTRL, CSIS_V8_PHY_CMN_ENABLE_CLK |
 			   FIELD_PREP(CSIS_V8_PHY_CMN_ENABLE_DAT,
-				      GENMASK(lanes - 1, 0)));
+				      gs201_csis_v8_enable_dat(csis, lanes)));
 	else if (csis->soc->phy_cmn_ctrl)
 		link_write(csis, CSIS_PHY_CMN_CTRL, CSIS_PHY_CMN_CTRL_ENABLE);
 
