@@ -14,13 +14,15 @@
  * interrupt masks. It binds to its own I2C address, so it needs no MFD
  * parent (the mainline max77705 MFD driver refuses this chip revision).
  *
- * Everything that changes hardware state is opt-in, by module parameter:
- *  - role_switch: follow the CC state with the USB role switch (dwc3).
- *    Off: read-only status reporting.
- *  - vbus: allow the charger's OTG boost (VBUS out) when the phone is the
- *    source. Off: never writes the charger.
- * Both can be changed at runtime; turning one off undoes what it did. When
- * in doubt the port stays in device mode with VBUS off.
+ * Everything that changes hardware state is opt-in, by device tree property
+ * or module parameter:
+ *  - maxim,enable-host-role / role_switch: follow the CC state with the USB
+ *    role switch (dwc3). Off: read-only status reporting.
+ *  - maxim,enable-otg-vbus / vbus: allow the charger's OTG boost (VBUS out)
+ *    when the phone is the source. Off: never writes the charger.
+ * A module parameter of -1 (the default) follows the device tree, 0 or 1
+ * overrides it. Both can be changed at runtime; turning one off undoes what
+ * it did. When in doubt the port stays in device mode with VBUS off.
  *
  * Register and value sources (Samsung's GPL kernel for the S22,
  * github.com/ExtremeXT/android_kernel_samsung_s5e9925):
@@ -142,15 +144,15 @@ static bool max77705_mode_otg_capable(unsigned int mode)
 	return mode == 0x0 || mode == 0x4 || mode == 0x5;
 }
 
-static bool role_switch;
-module_param(role_switch, bool, 0644);
+static int role_switch = -1;
+module_param(role_switch, int, 0644);
 MODULE_PARM_DESC(role_switch,
-		 "Switch the USB controller to host when the port is the data host (default: off, read-only)");
+		 "Switch the USB controller to host when the port is the data host: -1 follow DT maxim,enable-host-role (default), 0 off, 1 on");
 
-static bool vbus;
-module_param(vbus, bool, 0644);
+static int vbus = -1;
+module_param(vbus, int, 0644);
 MODULE_PARM_DESC(vbus,
-		 "Allow the charger's OTG boost (VBUS out, 900 mA limit) when the port is the source (default: off)");
+		 "Allow the charger's OTG boost (VBUS out, 900 mA limit) when the port is the source: -1 follow DT maxim,enable-otg-vbus (default), 0 off, 1 on");
 
 static unsigned int poll_ms = 200;
 module_param(poll_ms, uint, 0644);
@@ -181,6 +183,8 @@ struct max77705_usbc {
 	struct mutex lock;
 
 	u8 hw_rev, fw_rev, fw_minor;
+	bool dt_host_role;		/* maxim,enable-host-role */
+	bool dt_otg_vbus;		/* maxim,enable-otg-vbus */
 
 	struct max77705_usbc_status cur;	/* last read */
 	struct max77705_usbc_status prev;	/* the read before */
@@ -216,15 +220,36 @@ static inline bool st_vbusdet(const struct max77705_usbc_status *st)
 	return st_reg(st, MAX77705_BC_STATUS) & BC_VBUSDET;
 }
 
+static inline bool st_water(const struct max77705_usbc_status *st)
+{
+	return st_reg(st, MAX77705_CC_STATUS1) & CC1_CONNSTAT;
+}
+
+/* Module parameter -1 follows the device tree; 0 and 1 override it. */
+static bool max77705_role_enabled(const struct max77705_usbc *mx)
+{
+	int p = READ_ONCE(role_switch);
+
+	return p < 0 ? mx->dt_host_role : p > 0;
+}
+
+static bool max77705_vbus_enabled(const struct max77705_usbc *mx)
+{
+	int p = READ_ONCE(vbus);
+
+	return p < 0 ? mx->dt_otg_vbus : p > 0;
+}
+
 /*
  * The data role the vendor driver acts on: host only when the firmware
  * reports us as the source (cc_SOURCE) and the data role as DFP. A sink
  * (laptop, charger), an accessory, or a source that swapped to UFP over PD
- * stays a device.
+ * stays a device. Like max77705_notify_dr_status(), nothing becomes a host
+ * while the CC block reports water in the port.
  */
 static enum usb_role st_wanted_role(const struct max77705_usbc_status *st)
 {
-	if (st_ccstat(st) == CCSTAT_SOURCE && st_dfp(st))
+	if (st_ccstat(st) == CCSTAT_SOURCE && st_dfp(st) && !st_water(st))
 		return USB_ROLE_HOST;
 	return USB_ROLE_DEVICE;
 }
@@ -239,7 +264,7 @@ static int max77705_otg_enable(struct regulator_dev *rdev)
 	unsigned int dtls0, cnfg0, cnfg2, cnfg6, mode;
 	int ret;
 
-	if (!READ_ONCE(vbus))
+	if (!max77705_vbus_enabled(mx))
 		return -EPERM;
 
 	ret = regmap_read(mx->chg, MAX77705_CHG_DETAILS_00, &dtls0);
@@ -508,8 +533,9 @@ static void max77705_apply(struct max77705_usbc *mx)
 	if (ccstat != CCSTAT_SOURCE)
 		mx->vbus_fault = false;	/* detach (or role change) clears it */
 
-	want_vbus = READ_ONCE(vbus) && ccstat == CCSTAT_SOURCE && !mx->vbus_fault;
-	role = READ_ONCE(role_switch) ? st_wanted_role(st) : USB_ROLE_DEVICE;
+	want_vbus = max77705_vbus_enabled(mx) && ccstat == CCSTAT_SOURCE &&
+		    !st_water(st) && !mx->vbus_fault;
+	role = max77705_role_enabled(mx) ? st_wanted_role(st) : USB_ROLE_DEVICE;
 
 	/* Off is always safe and immediate; on waits for a stable state. */
 	max77705_vbus_check_fault(mx);
@@ -622,11 +648,13 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			     !!(st_reg(&st, MAX77705_CC_STATUS1) & CC1_CONNSTAT));
 	len += sysfs_emit_at(buf, len, "wanted_role: %s\n",
 			     usb_role_string(st_wanted_role(&st)));
-	len += sysfs_emit_at(buf, len, "applied_role: %s (role_switch=%d%s)\n",
-			     usb_role_string(mx->applied_role), READ_ONCE(role_switch),
+	len += sysfs_emit_at(buf, len, "applied_role: %s (role_switch=%d param=%d dt=%d%s)\n",
+			     usb_role_string(mx->applied_role), max77705_role_enabled(mx),
+			     READ_ONCE(role_switch), mx->dt_host_role,
 			     mx->role_sw ? "" : ", no switch");
-	len += sysfs_emit_at(buf, len, "vbus_out: %d (vbus=%d fault=%d%s)\n",
-			     mx->otg_on, READ_ONCE(vbus), mx->vbus_fault,
+	len += sysfs_emit_at(buf, len, "vbus_out: %d (vbus=%d param=%d dt=%d fault=%d%s)\n",
+			     mx->otg_on, max77705_vbus_enabled(mx), READ_ONCE(vbus),
+			     mx->dt_otg_vbus, mx->vbus_fault,
 			     mx->vbus_reg ? "" : ", no regulator");
 	len += sysfs_emit_at(buf, len, "usbc_regs_06_0d: %*ph\n",
 			     MAX77705_STATUS_LEN, st.regs);
@@ -798,8 +826,13 @@ static int max77705_usbc_probe(struct i2c_client *client)
 		return ret;
 	mx->fw_minor = val & MAX77705_FW_MINOR_MASK;
 
-	dev_info(dev, "USB-C controller: hw rev %#04x, firmware %#04x.%u\n",
-		 mx->hw_rev, mx->fw_rev, mx->fw_minor);
+	mx->dt_host_role = device_property_read_bool(dev, "maxim,enable-host-role");
+	mx->dt_otg_vbus = device_property_read_bool(dev, "maxim,enable-otg-vbus");
+
+	dev_info(dev, "USB-C controller: hw rev %#04x, firmware %#04x.%u, host role %s, OTG VBUS %s\n",
+		 mx->hw_rev, mx->fw_rev, mx->fw_minor,
+		 max77705_role_enabled(mx) ? "on" : "off",
+		 max77705_vbus_enabled(mx) ? "on" : "off");
 
 	/*
 	 * The USB controller's role switch. Looked up even with role_switch=0,

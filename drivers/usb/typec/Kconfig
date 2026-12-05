@@ -100,8 +100,10 @@ config TYPEC_MAX77705_USBC
 	  MAX77705 (Samsung Galaxy S22, r0s) reports, by polling its status
 	  registers: switches the USB controller between device and host
 	  through the USB role switch and turns on the charger's OTG boost
-	  for VBUS. Both are off by default (module parameters role_switch
-	  and vbus); without them the driver only reports the CC state.
+	  for VBUS. Both are off unless the device tree asks for them
+	  (maxim,enable-host-role, maxim,enable-otg-vbus) or the module
+	  parameters role_switch and vbus override it; without them the
+	  driver only reports the CC state.
 
 	  If you choose to build this driver as a dynamically linked module,
 	  the module will be called max77705-usbc.ko.
