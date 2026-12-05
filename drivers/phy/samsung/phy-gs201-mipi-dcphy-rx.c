@@ -81,6 +81,11 @@
  *    include/is-hw-settle-4nm-lpe.h is_csi_settle_table, looked up as in
  *    is_hw_find_settle() (the rate rounded up to 10 Mbps). C-PHY is not
  *    described for this SoC yet.
+ *  - right after the power gating is lifted, and before the setfile, every
+ *    register of the slave (and of the bias block, for the first slave on)
+ *    is written to zero, as the vendor's __set_phy_state() does on
+ *    production silicon: the setfile only updates fields, and what the
+ *    other registers hold after power gating is not defined.
  *
  * Data file layout (little endian, our own format):
  *   header   { __le32 magic "ODPH"; __le16 version (1); __le16 num_sections;
@@ -259,6 +264,7 @@ struct gs201_dcphy_link {
 	bool claimed;		/* data lanes in use by the link before */
 	bool powered;
 	u32 pg_offset;		/* Exynos 2200: PMU power-gating word */
+	bool dphy_only;		/* Exynos 2200: D-PHY-only slave */
 };
 
 struct gs201_dcphy {
@@ -331,6 +337,15 @@ static int settle_clk = -1;
 module_param(settle_clk, int, 0644);
 MODULE_PARM_DESC(settle_clk, "D-PHY settle clock select, -1 vendor, 0 or 1");
 
+/*
+ * Exynos 2200: clear the slave's registers (and the bias block's, for the
+ * first link powered) at power-on, as the vendor does on production
+ * silicon. 0 skips it (the behaviour before; diagnosis only).
+ */
+static bool clear_regs = true;
+module_param(clear_regs, bool, 0644);
+MODULE_PARM_DESC(clear_regs, "Exynos 2200: zero the slave's and bias block's registers at power-on as the vendor (default on)");
+
 static struct gs201_dcphy *gs201_dcphy_traced;
 
 static void gs201_dcphy_trace_mmio(const char *op, const void __iomem *addr,
@@ -384,6 +399,7 @@ struct gs201_dcphy_layout {
 	u32 partner_clk;
 	u32 reset_bits;
 	u32 pg_offset;
+	bool dphy_only;		/* Exynos 2200: a D-PHY-only slave (no combo lanes) */
 };
 
 struct gs201_dcphy_soc {
@@ -439,7 +455,7 @@ static const struct gs201_dcphy_layout exynos2200_dcphy_layout[] = {
 	{ 0x2300, 4, false, false, 0, BIT(2), 0xa90 },
 	{ 0x2b00, 4, false, false, 0, BIT(3), 0xa94 },
 	{ 0x3300, 4, false, false, 0, BIT(7), 0xa98 },
-	{ 0x3b00, 4, false, false, 0, BIT(4), 0xa9c },
+	{ 0x3b00, 4, false, false, 0, BIT(4), 0xa9c, true },
 };
 
 static const struct gs201_dcphy_soc gs201_dcphy_exynos2200 = {
@@ -631,6 +647,96 @@ static int exynos2200_dcphy_power_gate(struct gs201_dcphy *dcphy, u32 ofs,
 	}
 
 	return ret;
+}
+
+/*
+ * Exynos 2200, production silicon: the vendor's __set_phy_state()
+ * (phy-exynos-mipi.c, CONFIG_PABLO_V10_1_0, which is the S22's; v10.0.0 is
+ * EVT0) zeroes the whole register map of the slave after every power-on,
+ * and that of the shared bias/PLL block when it is the first one on
+ * (__set_def_cfg_0800_0000_bias_pll(), _combo(), _dphy()). Only then does
+ * csi_hw_s_phy_set() write the setfile, whose entries are all
+ * read-modify-writes and leave every other register as found. Without the
+ * clear, the registers the setfile does not name (ANA_CON5-7, TIME_CON2,
+ * the deskew block, 0x5c-0xa0) keep whatever the slave came out of power
+ * gating with: on the phone they read non-zero and differently per lane
+ * (lane 2's TIME_CON2 0x11, the others 0) and between boots.
+ *
+ * Offsets within a lane block. A combo slave (reset bits other than 4) has
+ * the clock lane, three combo data lanes ("CSD") and one D-PHY data lane
+ * ("SD") at 0x400; a D-PHY-only slave the clock lane and four SD lanes.
+ */
+static const u16 exynos2200_dcphy_clr_bias[] = {
+	0x000, 0x004, 0x008, 0x00c, 0x010, 0x014,
+	0x100, 0x104, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124,
+};
+
+static const u16 exynos2200_dcphy_clr_sc[] = {
+	0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x40, 0x70, 0x74,
+};
+
+static const u16 exynos2200_dcphy_clr_csd[] = {
+	0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24,
+	0x30, 0x34, 0x38, 0x40, 0x44, 0x48, 0x4c, 0x50,
+	0x5c, 0x60, 0x64, 0x68, 0x6c, 0x70, 0x74, 0x78, 0x7c,
+	0x80, 0x84, 0x88, 0x8c, 0x90, 0x94, 0x98, 0x9c, 0xa0,
+};
+
+static const u16 exynos2200_dcphy_clr_sd[] = {
+	0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18,
+	0x30, 0x34, 0x38, 0x40, 0x44, 0x48, 0x4c, 0x50,
+	0x70, 0x74, 0x7c, 0x84, 0x88, 0x90, 0x94, 0x98, 0xa0,
+};
+
+#define DCPHY_E2200_COMBO_LANES	3
+
+/* Zero one lane block's registers; log those that were not zero. */
+static void exynos2200_dcphy_clear_block(struct gs201_dcphy *dcphy,
+					 const char *name, void __iomem *blk,
+					 const u16 *offs, unsigned int n)
+{
+	char buf[192];
+	int len = 0;
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		u32 v = readl(blk + offs[i]);
+
+		if (v && len < sizeof(buf) - 16)
+			len += scnprintf(buf + len, sizeof(buf) - len,
+					 " %02x=%x", offs[i], v);
+		writel(0, blk + offs[i]);
+	}
+	dev_info(dcphy->dev, "cleared %s:%s\n", name, len ? buf : " (all zero)");
+}
+
+static void exynos2200_dcphy_clear(struct gs201_dcphy_link *link, bool bias)
+{
+	struct gs201_dcphy *dcphy = link->dcphy;
+	void __iomem *base = dcphy->base + link->offset;
+	char name[16];
+	unsigned int l;
+
+	if (bias)
+		exynos2200_dcphy_clear_block(dcphy, "bias", dcphy->base + DCPHY_BIAS_BASE,
+					     exynos2200_dcphy_clr_bias,
+					     ARRAY_SIZE(exynos2200_dcphy_clr_bias));
+
+	snprintf(name, sizeof(name), "link%u clk", link->index);
+	exynos2200_dcphy_clear_block(dcphy, name, base, exynos2200_dcphy_clr_sc,
+				     ARRAY_SIZE(exynos2200_dcphy_clr_sc));
+
+	for (l = 0; l < 4; l++) {
+		bool csd = !link->dphy_only && l < DCPHY_E2200_COMBO_LANES;
+
+		snprintf(name, sizeof(name), "link%u d%u", link->index, l);
+		exynos2200_dcphy_clear_block(dcphy, name,
+					     base + (l + 1) * DCPHY_LANE_STRIDE,
+					     csd ? exynos2200_dcphy_clr_csd :
+						   exynos2200_dcphy_clr_sd,
+					     csd ? ARRAY_SIZE(exynos2200_dcphy_clr_csd) :
+						   ARRAY_SIZE(exynos2200_dcphy_clr_sd));
+	}
 }
 
 /*
@@ -1091,6 +1197,10 @@ static int exynos2200_dcphy_power_on(struct gs201_dcphy_link *link)
 	if (ret)
 		goto err_pg;
 	dcphy->active++;
+
+	/* __set_phy_state(): the register clear, the bias block's only if first */
+	if (clear_regs)
+		exynos2200_dcphy_clear(link, dcphy->active == 1);
 	if (stop_after == 2) {
 		ret = -ECANCELED;
 		goto err_active;
@@ -1280,16 +1390,17 @@ static const struct phy_ops gs201_dcphy_ops = {
 
 /*
  * Bring-up: the registers of every powered link's lanes (0x00-0x6c of the
- * clock lane and of each data lane) and the bias block. Only while at least
- * one link is powered, so the isolation is released.
+ * clock lane and of each data lane; 0x00-0xa0 on the Exynos 2200) and the
+ * bias block. Only while at least one link is powered, so the isolation is
+ * released.
  */
 static void gs201_dcphy_dump_lane(struct seq_file *s, const char *name,
-				  void __iomem *lane)
+				  void __iomem *lane, unsigned int last)
 {
 	unsigned int off;
 
 	seq_printf(s, "%s:", name);
-	for (off = 0; off <= 0x6c; off += 4)
+	for (off = 0; off <= last; off += 4)
 		seq_printf(s, " %08x", readl(lane + off));
 	seq_putc(s, '\n');
 }
@@ -1297,6 +1408,7 @@ static void gs201_dcphy_dump_lane(struct seq_file *s, const char *name,
 static int gs201_dcphy_regs_show(struct seq_file *s, void *unused)
 {
 	struct gs201_dcphy *dcphy = s->private;
+	unsigned int last = dcphy->soc->exynos2200 ? 0xa0 : 0x6c;
 	unsigned int i, l, off;
 	char name[24];
 
@@ -1310,6 +1422,13 @@ static int gs201_dcphy_regs_show(struct seq_file *s, void *unused)
 	seq_puts(s, "bias:");
 	for (off = 0; off <= 0x14; off += 4)
 		seq_printf(s, " %08x", readl(dcphy->base + DCPHY_BIAS_BASE + off));
+	/* Exynos 2200: also the PLL words the vendor clears (0x100-0x124) */
+	if (dcphy->soc->exynos2200) {
+		seq_puts(s, " pll:");
+		for (off = 0x100; off <= 0x124; off += 4)
+			seq_printf(s, " %08x",
+				   readl(dcphy->base + DCPHY_BIAS_BASE + off));
+	}
 	seq_putc(s, '\n');
 
 	for (i = 0; i < dcphy->num_links; i++) {
@@ -1318,11 +1437,12 @@ static int gs201_dcphy_regs_show(struct seq_file *s, void *unused)
 		if (!link->powered)
 			continue;
 		snprintf(name, sizeof(name), "link%u clk", i);
-		gs201_dcphy_dump_lane(s, name, gs201_dcphy_clk_lane(link));
+		/* Exynos 2200: to 0xa0, the last register the vendor clears */
+		gs201_dcphy_dump_lane(s, name, gs201_dcphy_clk_lane(link), last);
 		for (l = 0; l < link->lanes; l++) {
 			snprintf(name, sizeof(name), "link%u d%u", i, l);
 			gs201_dcphy_dump_lane(s, name,
-					      gs201_dcphy_data_lane(link, l));
+					      gs201_dcphy_data_lane(link, l), last);
 		}
 	}
 	mutex_unlock(&dcphy->lock);
@@ -1434,6 +1554,7 @@ static int gs201_dcphy_probe(struct platform_device *pdev)
 		link->partner_clk = soc->layout[i].partner_clk;
 		link->reset_bits = soc->layout[i].reset_bits;
 		link->pg_offset = soc->layout[i].pg_offset;
+		link->dphy_only = soc->layout[i].dphy_only;
 		if (!link->max_lanes)
 			continue;
 
