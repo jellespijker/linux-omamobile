@@ -43,8 +43,11 @@
  *
  * Safety: nothing is touched at probe. The module has no device table, so
  * it is never loaded by itself. Once the CP is powered the module cannot be
- * unloaded (reboot instead), system sleep is held off, and the CP is reset
- * at shutdown as stock does. The NV file is a RAM copy the user provides;
+ * unloaded (reboot instead), system sleep is held off unless allow_sleep
+ * is set (then the stock pda_active handshake runs around each sleep and the
+ * mailbox wakes the AP), and the CP is reset at shutdown as stock does.
+ * Writing "off" to "stage" resets the CP (power_off_cp()); it cannot be
+ * powered again in the same boot. The NV file is a RAM copy the user provides;
  * this driver never writes any partition.
  */
 
@@ -117,6 +120,7 @@
 /* stock cpif node: mif,int_ap2cp_* and mif,irq_cp2ap_* */
 #define INT_AP2CP_MSG		0
 #define INT_AP2CP_WAKEUP	1
+#define INT_AP2CP_ACTIVE	3
 #define IRQ_CP2AP_MSG		0
 #define IRQ_CP2AP_ACTIVE	3
 
@@ -158,6 +162,8 @@
 #define IPC_CP2AP_MSG		(IPC_CMSG + 0x04)
 #define IPC_AP2CP_STATUS	(IPC_CMSG + 0x08)
 #define IPC_CP2AP_STATUS	(IPC_CMSG + 0x0c)
+#define IPC_AP2CP_KTIME_SEC	(IPC_CMSG + 0x38)
+#define IPC_AP2CP_KTIME_USEC	(IPC_CMSG + 0x3c)
 #define IPC_CLK_TABLE		0x200
 #define IPC_SBD_DESC		0x800	/* buff_desc_offset, DESC_RGN_OFFSET */
 #define IPC_SBD_BUFF		0x10000	/* BUFF_RGN_OFFSET */
@@ -270,6 +276,7 @@ enum cp_stage {
 	CP_ONLINE,
 	CP_CRASHED,
 	CP_FAILED,
+	CP_STOPPED,	/* reset by "off" or the radio guard; no re-power */
 };
 
 static const char * const cp_stage_names[] = {
@@ -282,6 +289,7 @@ static const char * const cp_stage_names[] = {
 	[CP_ONLINE] = "online",
 	[CP_CRASHED] = "crashed",
 	[CP_FAILED] = "failed",
+	[CP_STOPPED] = "off-stopped",
 };
 
 static char *fw_name = "r0s-modem/modem.bin";
@@ -308,6 +316,10 @@ static bool radio_guard = true;
 module_param(radio_guard, bool, 0644);
 MODULE_PARM_DESC(radio_guard, "Reset the CP if it ever reports a radio access technology (cp2ap rat_mode != 0)");
 
+static bool allow_sleep;
+module_param(allow_sleep, bool, 0444);
+MODULE_PARM_DESC(allow_sleep, "Let the system sleep with the CP up: stock pda_active handshake, mailbox as wake source (default: hold sleep off)");
+
 static bool poweroff_at_shutdown = true;
 module_param(poweroff_at_shutdown, bool, 0444);
 MODULE_PARM_DESC(poweroff_at_shutdown, "Reset the CP at reboot/shutdown, as stock's power_off_cp()");
@@ -328,6 +340,8 @@ struct cp_dev {
 	struct mutex lock;		/* stage changes */
 	enum cp_stage stage;
 	bool module_held;
+	bool powered_once;
+	bool irq_wake_on;
 
 	struct cp_toc toc[TOC_NUM];
 	struct completion init_start;
@@ -836,6 +850,8 @@ static void cp_cmd_work(struct work_struct *work)
 		dev_info(cp->dev, "unhandled CP commands %#x\n", cmds);
 }
 
+static void cp_power_off(struct cp_dev *cp, const char *why);
+
 /* Reset the CP if it ever reports an active radio access technology. */
 static void cp_guard_work(struct work_struct *work)
 {
@@ -851,10 +867,7 @@ static void cp_guard_work(struct work_struct *work)
 			radio_guard ? ": resetting the CP" : "");
 		if (radio_guard) {
 			mutex_lock(&cp->lock);
-			cp_mbox_send(cp, INT_AP2CP_WAKEUP);
-			usleep_range(5000, 10000);
-			cp_pmu_reset_assert(cp);
-			cp->stage = CP_FAILED;
+			cp_power_off(cp, "radio guard");
 			mutex_unlock(&cp->lock);
 			return;
 		}
@@ -869,18 +882,41 @@ static void cp_hold_module(struct cp_dev *cp)
 	if (cp->module_held)
 		return;
 	__module_get(THIS_MODULE);
-	pm_stay_awake(cp->dev);
+	if (!allow_sleep)
+		pm_stay_awake(cp->dev);
 	cp->module_held = true;
+}
+
+/* power_off_cp(): wake the CP, then the reset-assert sequence */
+static void cp_power_off(struct cp_dev *cp, const char *why)
+{
+	cancel_delayed_work(&cp->guard_work);
+	if (cp->wdt_enabled) {
+		disable_irq_nosync(cp->irq_wdt);
+		cp->wdt_enabled = false;
+	}
+	dev_info(cp->dev, "resetting the CP (%s)\n", why);
+	cp_mbox_send(cp, INT_AP2CP_WAKEUP);
+	usleep_range(5000, 10000);
+	cp_pmu_reset_assert(cp);
+	cp->stage = CP_STOPPED;
+	if (!allow_sleep)
+		pm_relax(cp->dev);
 }
 
 static int cp_stage_power(struct cp_dev *cp)
 {
 	int err;
 
+	if (cp->powered_once) {
+		dev_err(cp->dev, "the CP was powered once this boot: reboot first\n");
+		return -EBUSY;
+	}
 	if (cp_pmu_is_on(cp)) {
 		dev_err(cp->dev, "CP_STATUS already on: not touching it\n");
 		return -EBUSY;
 	}
+	cp->powered_once = true;
 	/* mailbox: everything masked and cleared (mcu_ipc probe) */
 	writel(MBOX_RX_MASK, cp->mbox + MBOX_INTMR0);
 	writel(MBOX_RX_MASK, cp->mbox + MBOX_INTCR0);
@@ -1122,6 +1158,8 @@ static int cp_stage_online(struct cp_dev *cp)
 	cp->stage = CP_ONLINE;
 	enable_irq(cp->irq_wdt);
 	cp->wdt_enabled = true;
+	if (allow_sleep && !enable_irq_wake(cp->irq_mbox))
+		cp->irq_wake_on = true;
 	dev_info(cp->dev, "CP ONLINE (cp2ap %#x)\n", ipc_rd(cp, IPC_CP2AP_STATUS));
 	schedule_delayed_work(&cp->guard_work, HZ);
 	return 0;
@@ -1175,6 +1213,13 @@ static ssize_t stage_store(struct device *dev, struct device_attribute *attr,
 	struct cp_dev *cp = dev_get_drvdata(dev);
 	int target, err;
 
+	if (sysfs_streq(buf, "off")) {
+		mutex_lock(&cp->lock);
+		if (cp->stage != CP_OFF && cp->stage != CP_STOPPED)
+			cp_power_off(cp, "requested");
+		mutex_unlock(&cp->lock);
+		return count;
+	}
 	target = sysfs_match_string(cp_stage_names, buf);
 	if (target < CP_POWERED || target > CP_ONLINE || target == CP_BOOTING)
 		return -EINVAL;
@@ -1251,6 +1296,50 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(status);
 
+/*
+ * The RFS requests the CP has queued for the AP (SBD channel 245, CP to AP),
+ * read without consuming them: per frame its length and first 16 bytes
+ * (the SIPC5 header and the start of the RFS header), for learning the RFS
+ * message format. Root only: later bytes of a request can hold a file path.
+ */
+#define SBD_RFS_ID	3
+#define RFS_PEEK_MAX	32
+static ssize_t rfs_peek_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct cp_dev *cp = dev_get_drvdata(dev);
+	u32 rpwp = IPC_SBD_DESC + sizeof(struct cp_sbd_global_desc);
+	u32 len = cp_sbd_links[SBD_RFS_ID][3];
+	u32 cell = rpwp + 2 * 2 * 2 * SBD_NUM_CH, i, n_fr = 0;
+	u16 rp, wp;
+	ssize_t n = 0;
+
+	if (cp->stage != CP_ONLINE)
+		return -ENODEV;
+	/* the DL buff_pos/buff_len arrays of ring 3 follow rings 0-2 and 3 UL */
+	for (i = 0; i < SBD_RFS_ID; i++)
+		cell += 8 * (cp_sbd_links[i][1] + cp_sbd_links[i][3]);
+	cell += 8 * cp_sbd_links[SBD_RFS_ID][1];
+	rp = readw(cp->ipc + rpwp + 2 * (2 * SBD_NUM_CH + SBD_RFS_ID));
+	wp = readw(cp->ipc + rpwp + 2 * (3 * SBD_NUM_CH + SBD_RFS_ID));
+	n += sysfs_emit_at(buf, n, "rfs DL rp %u wp %u len %u\n", rp, wp, len);
+	if (rp >= len || wp >= len)
+		return n;
+	for (i = rp; i != wp && n_fr < RFS_PEEK_MAX; i = (i + 1) % len, n_fr++) {
+		u32 pos = ipc_rd(cp, cell + 4 * i);
+		u32 flen = ipc_rd(cp, cell + 4 * (len + i));
+		u8 b[16];
+
+		if (pos + sizeof(b) > IPC_RGN_SIZE)
+			break;
+		memcpy_fromio(b, cp->ipc + pos, sizeof(b));
+		n += sysfs_emit_at(buf, n, "[%u] len %u: %*ph\n", i, flen,
+				   (int)sizeof(b), b);
+	}
+	return n;
+}
+static DEVICE_ATTR_ADMIN_RO(rfs_peek);
+
 /* The CP bootloader's text log. Private: it carries the chip's lot ID. */
 static ssize_t cp_bootlog_read(struct file *f, struct kobject *kobj,
 			       const struct bin_attribute *attr, char *buf,
@@ -1271,6 +1360,7 @@ static BIN_ATTR_ADMIN_RO(cp_bootlog, IPC_BOOTLOG_SIZE);
 static struct attribute *cp_attrs[] = {
 	&dev_attr_stage.attr,
 	&dev_attr_status.attr,
+	&dev_attr_rfs_peek.attr,
 	NULL,
 };
 
@@ -1377,18 +1467,55 @@ static void cp_shutdown(struct platform_device *pdev)
 	struct cp_dev *cp = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&cp->guard_work);
-	if (cp->stage == CP_OFF || !poweroff_at_shutdown)
+	if (cp->stage == CP_OFF || cp->stage == CP_STOPPED ||
+	    !poweroff_at_shutdown)
 		return;
-	if (cp->wdt_enabled) {
-		disable_irq(cp->irq_wdt);
-		cp->wdt_enabled = false;
-	}
-	/* power_off_cp() */
-	dev_info(cp->dev, "shutdown: resetting the CP\n");
-	cp_mbox_send(cp, INT_AP2CP_WAKEUP);
-	usleep_range(5000, 10000);
-	cp_pmu_reset_assert(cp);
+	cp_power_off(cp, "shutdown");
 }
+
+/*
+ * suspend_cp() / resume_cp() of modem_ctrl_s5000ap.c, run as stock does from
+ * the noirq phase: the kernel time, pda_active 0 or 1, and the mailbox
+ * interrupt int_ap2cp_active. Only with allow_sleep; otherwise the wakeup
+ * hold taken at power-on keeps the system awake.
+ */
+static void cp_set_kerneltime(struct cp_dev *cp)
+{
+	struct timespec64 ts;
+
+	ktime_get_real_ts64(&ts);
+	/* get_utc_time(): seconds within the hour, then microseconds */
+	ipc_wr(cp, IPC_AP2CP_KTIME_SEC, ts.tv_sec % 3600);
+	ipc_wr(cp, IPC_AP2CP_KTIME_USEC, ts.tv_nsec / NSEC_PER_USEC);
+}
+
+static int cp_suspend_noirq(struct device *dev)
+{
+	struct cp_dev *cp = dev_get_drvdata(dev);
+
+	if (!allow_sleep || cp->stage != CP_ONLINE)
+		return 0;
+	cp_set_kerneltime(cp);
+	ipc_update(cp, IPC_AP2CP_STATUS, SBI_PDA_ACTIVE, 0);
+	cp_mbox_send(cp, INT_AP2CP_ACTIVE);
+	return 0;
+}
+
+static int cp_resume_noirq(struct device *dev)
+{
+	struct cp_dev *cp = dev_get_drvdata(dev);
+
+	if (!allow_sleep || cp->stage != CP_ONLINE)
+		return 0;
+	cp_set_kerneltime(cp);
+	ipc_update(cp, IPC_AP2CP_STATUS, SBI_PDA_ACTIVE, SBI_PDA_ACTIVE);
+	cp_mbox_send(cp, INT_AP2CP_ACTIVE);
+	return 0;
+}
+
+static const struct dev_pm_ops cp_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(cp_suspend_noirq, cp_resume_noirq)
+};
 
 static void cp_remove(struct platform_device *pdev)
 {
@@ -1414,6 +1541,7 @@ static struct platform_driver cp_driver = {
 		.name = "exynos2200-cp",
 		.of_match_table = cp_of_match,
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&cp_pm_ops),
 	},
 };
 module_platform_driver(cp_driver);
