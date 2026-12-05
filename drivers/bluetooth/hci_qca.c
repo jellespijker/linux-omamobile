@@ -156,7 +156,7 @@ MODULE_PARM_DESC(log_host_wake, "Log HOST_WAKE edges (bring-up)");
 static unsigned int stock_baud_switch;
 module_param(stock_baud_switch, uint, 0644);
 MODULE_PARM_DESC(stock_baud_switch,
-		 "1: after the speed change wait for the vendor event; 2: also do the change itself as stock (bring-up)");
+		 "1: after the speed change wait for the vendor event; 2: also do the change itself as stock; 3: as 2 with stock's 20 ms before flow control on (bring-up)");
 
 /* Bring-up: log every in-band sleep byte received from the controller */
 static bool log_ibs;
@@ -1735,6 +1735,9 @@ static int qca_r0s_stock_set_speed(struct hci_uart *hu, unsigned int speed)
 	}
 
 	cts_before = serdev_device_get_cts(hu->serdev);
+	/* Watch from before the command, to see an answer at either speed */
+	WRITE_ONCE(qca_r0s_vse_seen, false);
+	WRITE_ONCE(qca_r0s_watch_events, true);
 	serdev_device_set_flow_control(hu->serdev, false);
 
 	skb_queue_tail(&qca->txq, skb);
@@ -1744,14 +1747,21 @@ static int qca_r0s_stock_set_speed(struct hci_uart *hu, unsigned int speed)
 	serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
 
 	host_set_baudrate(hu, speed);
+	/*
+	 * 3: as the stock HAL in order and timing (stock kernel log: the
+	 * rate change 11 ms after flow control off, flow control on 20 ms
+	 * after the rate change): CRTSCTS stays off for 20 ms after the
+	 * switch. 2: CRTSCTS on at once.
+	 */
+	if (stock_baud_switch == 3)
+		msleep(20);
 	serdev_device_set_flow_control(hu->serdev, true);
 
 	bt_dev_info(hu->hdev, "r0s: stock speed change to %u (code 0x%02x): CTS %d before, %d after the switch",
 		    speed, code, cts_before, serdev_device_get_cts(hu->serdev));
 
-	WRITE_ONCE(qca_r0s_vse_seen, false);
-	WRITE_ONCE(qca_r0s_watch_events, true);
-	msleep(20);
+	if (stock_baud_switch != 3)
+		msleep(20);
 	end = jiffies + msecs_to_jiffies(500);
 	while (time_before(jiffies, end) && !READ_ONCE(qca_r0s_vse_seen))
 		usleep_range(5000, 10000);
@@ -1782,7 +1792,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		if (!speed)
 			return 0;
 
-		if (stock_baud_switch == 2 && hu->serdev)
+		if (stock_baud_switch >= 2 && hu->serdev)
 			return qca_r0s_stock_set_speed(hu, speed);
 
 		/* Disable flow control for wcn3990 to deassert RTS while
