@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): exynos2200-r0s-audio-hvc.dts with
+ * cpu2 and cpu3 back, with the C2 idle state of the other little cores.
+ *
+ * The board file marks them "fail" (they "fail to come up consistently,
+ * which leads to a hang later", inherited from the S22+), so the kernel
+ * never sees them. The stock kernel runs all eight with PSCI through the
+ * hypervisor; if CPU_ON over SMC, past the hypervisor, is why these two
+ * came up unreliably, they should come up here. Boot -audio-hvc first:
+ * this adds one change on top of it.
+ */
+
+#include "exynos2200-r0s-audio-hvc.dts"
+
+&cpu2 {
+	status = "okay";
+	cpu-idle-states = <&little_cpu_sleep>;
+};
+
+&cpu3 {
+	status = "okay";
+	cpu-idle-states = <&little_cpu_sleep>;
+};

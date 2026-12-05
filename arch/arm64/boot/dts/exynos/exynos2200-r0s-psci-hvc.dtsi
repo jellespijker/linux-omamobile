@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): PSCI through the hypervisor
+ *
+ * The stock bootloader prints "Change PSCI method to HVC" and patches
+ * /psci/method in the stock device tree before it starts the stock kernel
+ * (last_kmsg, bootloader section); the stock base0.dts itself says "smc",
+ * as exynos2200.dtsi does. Our DTB does not get that patch, so every PSCI
+ * call (CPU_ON, CPU_SUSPEND, CPU_OFF, SYSTEM_RESET) has so far gone
+ * straight to EL3 past the EL2 hypervisor. This switches the conduit to
+ * HVC, as stock runs.
+ *
+ * The conduit is also the SMCCC conduit: arm_smccc_1_1_*() users (the
+ * Spectre workaround discovery, SMCCC SOC_ID, TRNG) go through HVC too.
+ * The Samsung drivers in this tree call arm_smccc_smc()/arm_smccc_hvc()
+ * explicitly and are not affected.
+ *
+ * For test only, in its own DTBs; the plain board file keeps "smc".
+ */
+
+&{/psci} {
+	method = "hvc";
+};

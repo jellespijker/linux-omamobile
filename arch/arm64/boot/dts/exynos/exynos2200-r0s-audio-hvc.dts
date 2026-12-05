@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): exynos2200-r0s-audio.dts with PSCI
+ * through the hypervisor (exynos2200-r0s-psci-hvc.dtsi), as stock.
+ * Nothing else differs: a boot of this and one of -audio compare the
+ * conduit alone. cpu2 and cpu3 stay off, as in the board file; see
+ * exynos2200-r0s-audio-hvc-8cpu.dts for them.
+ */
+
+#include "exynos2200-r0s-audio.dts"
+#include "exynos2200-r0s-psci-hvc.dtsi"
