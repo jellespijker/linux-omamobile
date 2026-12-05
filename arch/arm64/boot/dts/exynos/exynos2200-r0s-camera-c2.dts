@@ -76,3 +76,14 @@
 &csis0_in {
 	remote-endpoint = <&imx374_out>;
 };
+
+/*
+ * CMU_TOP's CLKCMU_CSIS_DCPHY (stock exynos_is clocks list the CSIS gates;
+ * the CMU_CSIS DCPHY USER mux of allcsis_cmu_init selects it). Its CMU_TOP
+ * gate is in manual mode at the bootloader's value, which may be closed:
+ * the PHY keeps it enabled from probe on.
+ */
+&csis_dcphy {
+	clocks = <&cmu_top CLK_DOUT_CMU_CSIS_DCPHY>;
+	clock-names = "dcphy";
+};
