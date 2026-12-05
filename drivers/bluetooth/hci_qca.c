@@ -1258,10 +1258,13 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
 
-	if (READ_ONCE(qca_r0s_watch_events))
-		bt_dev_info(hdev, "QCA r0s: event after the last segment (%u bytes): %*ph",
+	if (READ_ONCE(qca_r0s_watch_events)) {
+		bt_dev_info(hdev, "QCA r0s: event while watching (%u bytes): %*ph",
 			    skb->len, (int)min_t(unsigned int, skb->len, 24),
 			    skb->data);
+		if (skb->len && skb->data[0] == HCI_EV_VENDOR)
+			WRITE_ONCE(qca_r0s_vse_seen, true);
+	}
 
 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
 		struct hci_event_hdr *hdr = (void *)skb->data;

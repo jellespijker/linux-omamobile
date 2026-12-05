@@ -56,6 +56,18 @@ int qca_read_soc_version(struct hci_dev *hdev, struct qca_btsoc_version *ver,
 			    (int)min_t(unsigned int, skb->len, 20), skb->data);
 
 	/*
+	 * tlv_reply_lenient: on the retry after a failed setup (run 3) the
+	 * reply came with the Command Complete's own header still in front,
+	 * "01 00 fc" (ncmd 1, opcode 0xfc00), then the expected parameters.
+	 */
+	if (qca_tlv_reply_lenient && soc_type >= QCA_WCN3991 &&
+	    skb->len == rlen + 3 && skb->data[1] == 0x00 &&
+	    skb->data[2] == 0xfc && skb->data[4] == rtype) {
+		bt_dev_info(hdev, "QCA r0s: version reply carried its Command Complete header; removed");
+		skb_pull(skb, 3);
+	}
+
+	/*
 	 * tlv_reply_lenient: a WCN3991-or-newer reply longer than expected
 	 * is taken as the stock HAL takes it (status byte, sub-opcode, then
 	 * the fields at fixed offsets); a reply to an earlier patch segment
@@ -388,9 +400,17 @@ module_param_named(last_seg_wait_ms, qca_last_seg_wait_ms, uint, 0644);
 MODULE_PARM_DESC(last_seg_wait_ms,
 		 "with tlv_reply_lenient: send the last patch segment without waiting for its reply and sleep this long, in ms (bring-up)");
 
-/* Set while waiting after the last segment; hci_qca logs events then */
+/*
+ * Set while waiting after the last segment; hci_qca logs the events it
+ * receives then and sets qca_r0s_vse_seen on a vendor event. The r0s
+ * controller sends "ff 05 00 00 00 13 01" about 140 ms after the last
+ * segment of the patch and of the NVM (runs 3, 2026-12-05); the wait ends
+ * 50 ms after it.
+ */
 bool qca_r0s_watch_events;
 EXPORT_SYMBOL_GPL(qca_r0s_watch_events);
+bool qca_r0s_vse_seen;
+EXPORT_SYMBOL_GPL(qca_r0s_vse_seen);
 
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
@@ -682,10 +702,22 @@ static int qca_tlv_send_segment(struct hci_dev *hdev, int seg_size,
 				     cmd);
 		if (err)
 			return err;
+		WRITE_ONCE(qca_r0s_vse_seen, false);
 		WRITE_ONCE(qca_r0s_watch_events, true);
-		msleep(qca_last_seg_wait_ms);
+		{
+			unsigned long end = jiffies +
+				msecs_to_jiffies(qca_last_seg_wait_ms);
+
+			while (time_before(jiffies, end) &&
+			       !READ_ONCE(qca_r0s_vse_seen))
+				msleep(20);
+		}
+		if (READ_ONCE(qca_r0s_vse_seen))
+			msleep(50);
 		WRITE_ONCE(qca_r0s_watch_events, false);
-		bt_dev_info(hdev, "QCA r0s: done waiting after the last segment");
+		bt_dev_info(hdev, "QCA r0s: done waiting after the last segment (%s)",
+			    READ_ONCE(qca_r0s_vse_seen) ? "vendor event seen" :
+			    "timed out, no vendor event");
 		return 0;
 	}
 
@@ -941,6 +973,27 @@ static int qca_disable_soc_logging(struct hci_dev *hdev)
 	kfree_skb(skb);
 
 	return 0;
+}
+
+/*
+ * tlv_reply_lenient on WCN6855: the r0s controller does not answer
+ * 0xfc17 with sub-opcode 0x14 within 2 s (run 3: "command 0xfc17 tx
+ * timeout", the setup failed and the retry lost the patch). The stock HAL
+ * (PatchDLManager::EnableControllerLog) sends 0xfc17 "00 00" (or "00 01"
+ * on a debug build) and, in its unified-HCI mode, reads no reply. Do the
+ * same: send it without a wait, then give the controller a moment.
+ */
+static void qca_r0s_stock_controller_log(struct hci_dev *hdev)
+{
+	static const u8 cmd[2] = { 0x00, 0x00 };
+	int err;
+
+	err = __hci_cmd_send(hdev, QCA_DISABLE_LOGGING, sizeof(cmd), cmd);
+	bt_dev_info(hdev, "QCA r0s: sent 0xfc17 %*ph as the stock HAL does, no wait (%d)",
+		    (int)sizeof(cmd), cmd, err);
+	WRITE_ONCE(qca_r0s_watch_events, true);
+	msleep(100);
+	WRITE_ONCE(qca_r0s_watch_events, false);
 }
 
 int qca_set_bdaddr_rome(struct hci_dev *hdev, const bdaddr_t *bdaddr)
@@ -1276,6 +1329,10 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	case QCA_WCN6750:
 	case QCA_WCN6855:
 	case QCA_WCN7850:
+		if (soc_type == QCA_WCN6855 && qca_tlv_reply_lenient) {
+			qca_r0s_stock_controller_log(hdev);
+			break;
+		}
 		err = qca_disable_soc_logging(hdev);
 		if (err < 0)
 			return err;
