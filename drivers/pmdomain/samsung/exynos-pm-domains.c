@@ -177,6 +177,7 @@ enum exynos_pd_seq_block {
 	EXYNOS_PD_SEQ_SYSREG,
 	EXYNOS_PD_SEQ_PMU,
 	EXYNOS_PD_SEQ_G3D,
+	EXYNOS_PD_SEQ_CMU2,
 	EXYNOS_PD_SEQ_NUM_BLOCKS,
 };
 
@@ -185,6 +186,7 @@ static const char * const exynos_pd_seq_block_names[] = {
 	[EXYNOS_PD_SEQ_SYSREG] = "sysreg",
 	[EXYNOS_PD_SEQ_PMU] = "PMU",
 	[EXYNOS_PD_SEQ_G3D] = "G3D",
+	[EXYNOS_PD_SEQ_CMU2] = "CMU2",
 };
 
 /*
@@ -239,9 +241,15 @@ struct exynos_pd_pmucal {
 	unsigned int num_save;
 	const struct exynos_pd_seq *off;
 	unsigned int num_off;
-	/* Smallest sizes of the CMU and system register syscons */
+	/*
+	 * Smallest sizes of the CMU and system register syscons; zero: the
+	 * sequences do not use that block and it is not looked up. cmu2: a
+	 * second CMU ("samsung,cmu2-syscon"), for a domain whose sequences
+	 * set two (ALLCSIS: CMU_ALLCSIS and CMU_CSIS).
+	 */
 	resource_size_t cmu_size;
 	resource_size_t sysreg_size;
+	resource_size_t cmu2_size;
 };
 
 struct exynos_pm_domain_config {
@@ -264,6 +272,8 @@ struct exynos_pm_domain_config {
 	bool s2mpu;
 	/* How many S2MPU instances the hypervisor has, for fault reporting */
 	unsigned int s2mpu_instances;
+	/* pmucal domains: the parameter that lets the domain be switched off */
+	const bool *off_allowed;
 	/* Registers of the block to set after power-on and before power-off */
 	const struct exynos_pd_seq *on_seq;
 	unsigned int num_on_seq;
@@ -1762,8 +1772,10 @@ static int exynos2200_pmucal_power(struct exynos_pm_domain *pd, bool power_on)
 	int err;
 
 	if (!power_on) {
-		if (!audio_off_allowed) {
-			dev_info(pd->dev, "power-off refused: audio_off_allowed is not set\n");
+		if (!pd->cfg->off_allowed || !*pd->cfg->off_allowed) {
+			dev_info(pd->dev, "power-off refused: %s is not set\n",
+				 pd->cfg->off_allowed == &audio_off_allowed ?
+				 "audio_off_allowed" : "camera_off_allowed");
 			return -EBUSY;
 		}
 
@@ -1853,17 +1865,29 @@ static int exynos2200_pmucal_probe(struct exynos_pm_domain *pd)
 
 	pd->seq_regmap[EXYNOS_PD_SEQ_PMU] = pd->regmap;
 
-	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_CMU, "samsung,cmu-syscon",
-				    p->cmu_size);
-	if (ret)
-		return ret;
+	if (p->cmu_size) {
+		ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_CMU,
+					    "samsung,cmu-syscon", p->cmu_size);
+		if (ret)
+			return ret;
+	}
 
-	ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_SYSREG, "samsung,sysreg",
-				    p->sysreg_size);
-	if (ret)
-		return ret;
+	if (p->sysreg_size) {
+		ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_SYSREG,
+					    "samsung,sysreg", p->sysreg_size);
+		if (ret)
+			return ret;
+	}
 
-	if (!of_property_present(dev->of_node, "samsung,dtzpc"))
+	if (p->cmu2_size) {
+		ret = exynos2200_g3d_syscon(pd, EXYNOS_PD_SEQ_CMU2,
+					    "samsung,cmu2-syscon", p->cmu2_size);
+		if (ret)
+			return ret;
+	}
+
+	if ((pd->cfg->smc_offset || pd->cfg->smc_at_ac) &&
+	    !of_property_present(dev->of_node, "samsung,dtzpc"))
 		return dev_err_probe(dev, -EINVAL, "missing samsung,dtzpc\n");
 
 	pd->save_buf = devm_kcalloc(dev, p->num_save, sizeof(*pd->save_buf),
@@ -1903,6 +1927,7 @@ static const struct exynos_pm_domain_config exynos2200_aud_cfg = {
 	.no_smc_at_probe	= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
+	.off_allowed		= &audio_off_allowed,
 	.pmucal			= &exynos2200_aud_pmucal,
 	.power			= exynos2200_pmucal_power,
 	.probe			= exynos2200_pmucal_probe,
@@ -1916,7 +1941,237 @@ static const struct exynos_pm_domain_config exynos2200_vts_cfg = {
 	.no_smc_at_probe	= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
+	.off_allowed		= &audio_off_allowed,
 	.pmucal			= &exynos2200_vts_pmucal,
+	.power			= exynos2200_pmucal_power,
+	.probe			= exynos2200_pmucal_probe,
+};
+
+/*
+ * Exynos 2200 (s5e9925), the camera receiver blocks: stock
+ * pd_csis@15861f00 (cal_id 0xb1380004, cmu_id 0x17000000, no need_smc,
+ * parent pd_nocl1c) and its child pd_allcsis@15862000 (cal_id 0xb1380006,
+ * need_smc 0x17010204, cmu_id 0x170e0000), base0.dts:12105-12137. The
+ * CSIS links, the DC-PHYs, the CSIS WDMA and the three CSIS SysMMUs are in
+ * pd_allcsis (stock power-domains of sysmmu_d0/d1/d2_csis, base0.dts:377,
+ * 392, 407). Every register and value is from the vendor kernel,
+ * drivers/soc/samsung/cal-if/s5e9925/pmucal/flexpmu_cal_local_s5e9925.h:
+ * csis_on, csis_off (csis_cmu_init and csis_save are empty) and
+ * allcsis_on, allcsis_cmu_init, allcsis_save, allcsis_off, in the order of
+ * pmucal_local_enable()/pmucal_local_disable(), as for AUD above.
+ *
+ * pd_csis also powers MIPI_DCPHY_M0S4S4S4S4S2 (PMU 0x0710) before CSIS
+ * itself. Its stock parent, NOCL1C (PMU 0x1a80), has no domain here: the
+ * power-on refuses unless its status (0x1a84 bit 0) reads on.
+ *
+ * allcsis_cmu_init sets CMU_ALLCSIS (0x170e0000, "samsung,cmu2-syscon")
+ * and CMU_CSIS (0x17000000, "samsung,cmu-syscon": in pd_csis, on by then)
+ * and SYSREG_CSIS (0x17020000). In allcsis_save, the two CMU_CSIS dividers
+ * are saved only while CSIS_STATUS is on (PMUCAL_SAVE_RESTORE with
+ * cond 0x15860000 + 0x1f04 bit 0): pd_csis is the parent, so it always is
+ * while pd_allcsis is on. The PMUCAL_READ debug reads are left out.
+ *
+ * The access controller of ALLCSIS is D_TZPC_CSIS at 0x17010000
+ * ("samsung,dtzpc", need_smc minus 0x204 as for AUD); the hypervisor's
+ * S2MPU instances CSIS_D0..D2 are numbers 4-6 of the stock s2mpu node
+ * (base0.dts:9547-9553), restored through the domain's number as for AUD.
+ *
+ * Bring-up: neither domain is switched off unless camera_off_allowed is
+ * set; seq_stop_after and trace_delay_ms apply as for AUD.
+ */
+static bool camera_off_allowed;
+module_param(camera_off_allowed, bool, 0644);
+MODULE_PARM_DESC(camera_off_allowed,
+		 "Exynos 2200: let the CSIS and ALLCSIS domains be switched off (bring-up)");
+
+#define EXYNOS2200_PMU_NOCL1C_STATUS	0x1a84
+
+/* csis_on */
+static const struct exynos_pd_seq exynos2200_csis_on_seq[] = {
+	PD_SEQ(WRITE, "MIPI_DCPHY_M0S4S4S4S4S2_CONFIGURATION", PMU, 0x0710, BIT(0), 0x1),
+	PD_SEQ(WRITE, "CSIS_CONFIGURATION", PMU, 0x1f00, BIT(0), 0x1),
+	PD_SEQ(WAIT, "CSIS_STATUS", PMU, 0x1f04, BIT(0), 0x1),
+};
+
+/* csis_cmu_init and csis_save are empty */
+static const struct exynos_pd_seq exynos2200_csis_cmu_init_seq[] = { };
+static const struct exynos_pd_seq exynos2200_csis_save_seq[] = { };
+
+/* csis_off */
+static const struct exynos_pd_seq exynos2200_csis_off_seq[] = {
+	PD_SEQ(WRITE, "CSIS_CONFIGURATION", PMU, 0x1f00, BIT(0), 0x0),
+	PD_SEQ(WAIT, "CSIS_STATUS", PMU, 0x1f04, BIT(0), 0x0),
+	PD_SEQ(WRITE, "MIPI_DCPHY_M0S4S4S4S4S2_CONFIGURATION", PMU, 0x0710, BIT(0), 0x0),
+};
+
+/* allcsis_on */
+static const struct exynos_pd_seq exynos2200_allcsis_on_seq[] = {
+	PD_SEQ(WRITE, "ALLCSIS_CONFIGURATION", PMU, 0x2000, BIT(0), 0x1),
+	PD_SEQ(WAIT, "ALLCSIS_STATUS", PMU, 0x2004, BIT(0), 0x1),
+};
+
+/* allcsis_cmu_init: CMU2 = CMU_ALLCSIS, CMU = CMU_CSIS, SYSREG = SYSREG_CSIS */
+static const struct exynos_pd_seq exynos2200_allcsis_cmu_init_seq[] = {
+	PD_SEQ(WRITE, "ALLCSIS_CMU_ALLCSIS_CONTROLLER_OPTION", CMU2, 0x0800, 0xff000000, 0xf1000000),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CSIS_DCPHY", CMU, 0x1800, 0x1f, 0x0),
+	PD_SEQ(WRITE, "CLK_CON_DIV_DIV_CLK_CSIS_NOCP", CMU, 0x1804, 0x1f, 0x1),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKCMU_CSIS_NOC_USER", CMU, 0x0630, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKCMU_CSIS_DCPHY_USER", CMU, 0x0620, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKCMU_CSIS_OIS_MCU_USER", CMU, 0x0640, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_CSIS_RCO_USER", CMU, 0x0610, BIT(4), 0x10),
+	PD_SEQ(WRITE, "PLL_CON0_MUX_CLKALIVE_CSIS_NOC_USER", CMU, 0x0600, BIT(4), 0x10),
+	PD_SEQ(WRITE, "CSIS_CMU_CSIS_CONTROLLER_OPTION", CMU, 0x0800, 0xff000000, 0xf1000000),
+	PD_SEQ(WRITE, "BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104, U32_MAX, 0xffffffff),
+	PD_SEQ(WRITE, "BUS_COMPONENT_DRCG_EN_1", SYSREG, 0x0400, U32_MAX, 0xffffffff),
+	PD_SEQ(WRITE, "MEMCLK", SYSREG, 0x0108, BIT(0), 0x0),
+	PD_SEQ(WRITE, "QCH_CON_OIS_MCU_TOP_QCH", CMU2, 0x3090, 0x7, 0x6),
+};
+
+/* allcsis_save, without the PMUCAL_READ entries */
+static const struct exynos_pd_seq exynos2200_allcsis_save_seq[] = {
+	PD_SAVE("QCH_CON_ALLCSIS_CMU_ALLCSIS_QCH", CMU2, 0x3040),
+	PD_SAVE("QCH_CON_CSIS_PDP_QCH_DMA", CMU2, 0x3044),
+	PD_SAVE("QCH_CON_CSIS_PDP_QCH_MCB", CMU2, 0x3048),
+	PD_SAVE("QCH_CON_CSIS_PDP_QCH_PDP", CMU2, 0x304c),
+	PD_SAVE("QCH_CON_CSIS_PDP_QCH_PDP_VOTF", CMU2, 0x3050),
+	PD_SAVE("QCH_CON_CSIS_PDP_QCH_VOTF0", CMU2, 0x3054),
+	PD_SAVE("QCH_CON_CSIS_PDP_QCH_VOTF1", CMU2, 0x3058),
+	PD_SAVE("QCH_CON_LH_AST_MI_OTF0_BRPCSIS_QCH", CMU2, 0x305c),
+	PD_SAVE("QCH_CON_LH_AST_MI_OTF1_BRPCSIS_QCH", CMU2, 0x3060),
+	PD_SAVE("QCH_CON_LH_AST_SI_OTF0_CSISCSTAT_QCH", CMU2, 0x3064),
+	PD_SAVE("QCH_CON_LH_AST_SI_OTF1_CSISCSTAT_QCH", CMU2, 0x3068),
+	PD_SAVE("QCH_CON_LH_AST_SI_OTF2_CSISCSTAT_QCH", CMU2, 0x306c),
+	PD_SAVE("QCH_CON_LH_AST_SI_OTF3_CSISCSTAT_QCH", CMU2, 0x3070),
+	PD_SAVE("QCH_CON_LH_AST_SI_OTF_CSISBRP_QCH", CMU2, 0x3074),
+	PD_SAVE("QCH_CON_LH_AXI_MI_LP_INT_P0OIS_CSIS_QCH", CMU2, 0x3078),
+	PD_SAVE("QCH_CON_LH_AXI_SI_D0_CSIS_QCH", CMU2, 0x307c),
+	PD_SAVE("QCH_CON_LH_AXI_SI_D1_CSIS_QCH", CMU2, 0x3080),
+	PD_SAVE("QCH_CON_LH_AXI_SI_D2_CSIS_QCH", CMU2, 0x3084),
+	PD_SAVE("QCH_CON_LH_AXI_SI_LP_INT_P0OIS_CSIS_QCH", CMU2, 0x3088),
+	PD_SAVE("QCH_CON_LH_AXI_SI_LP_INT_P0P1_CSIS_QCH", CMU2, 0x308c),
+	PD_SAVE("QCH_CON_OIS_MCU_TOP_QCH", CMU2, 0x3090),
+	PD_SAVE("QCH_CON_PPMU_D0_QCH", CMU2, 0x3094),
+	PD_SAVE("QCH_CON_PPMU_D1_QCH", CMU2, 0x3098),
+	PD_SAVE("QCH_CON_PPMU_D2_QCH", CMU2, 0x309c),
+	PD_SAVE("QCH_CON_QE_CSIS_WDMA0_QCH", CMU2, 0x30a0),
+	PD_SAVE("QCH_CON_QE_CSIS_WDMA1_QCH", CMU2, 0x30a4),
+	PD_SAVE("QCH_CON_QE_CSIS_WDMA2_QCH", CMU2, 0x30a8),
+	PD_SAVE("QCH_CON_QE_CSIS_WDMA3_QCH", CMU2, 0x30ac),
+	PD_SAVE("QCH_CON_QE_CSIS_WDMA4_QCH", CMU2, 0x30b0),
+	PD_SAVE("QCH_CON_QE_PDP_D0_QCH", CMU2, 0x30b4),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_ALLCSIS_NOCD_QCH", CMU2, 0x30bc),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_ALLCSIS_NOCP_QCH", CMU2, 0x30c0),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_ALLCSIS_OIS_MCU_CPU_SW_RESET_QCH", CMU2, 0x30c4),
+	PD_SAVE("QCH_CON_RSTNSYNC_CLK_ALLCSIS_OIS_MCU_QCH", CMU2, 0x30c8),
+	PD_SAVE("QCH_CON_RSTNSYNC_SR_CLK_ALLCSIS_NOCD_QCH", CMU2, 0x30cc),
+	PD_SAVE("QCH_CON_RSTNSYNC_SR_CLK_ALLCSIS_NOCP_QCH", CMU2, 0x30d0),
+	PD_SAVE("QCH_CON_RSTNSYNC_SR_CLK_ALLCSIS_OIS_MCU_QCH", CMU2, 0x30d4),
+	PD_SAVE("QCH_CON_SIU_G_PPMU_CSIS_QCH", CMU2, 0x30d8),
+	PD_SAVE("QCH_CON_SLH_AST_SI_G_PPMU_CSIS_QCH", CMU2, 0x30dc),
+	PD_SAVE("QCH_CON_SLH_AXI_MI_P_CSIS_QCH", CMU2, 0x30e0),
+	PD_SAVE("QCH_CON_SLH_AXI_SI_LP_CSISPERIC2_QCH", CMU2, 0x30e4),
+	PD_SAVE("QCH_CON_SYSMMU_D0_CSIS_QCH_S1", CMU2, 0x30e8),
+	PD_SAVE("QCH_CON_SYSMMU_D0_CSIS_QCH_S2", CMU2, 0x30ec),
+	PD_SAVE("QCH_CON_SYSMMU_D1_CSIS_QCH_S1", CMU2, 0x30f0),
+	PD_SAVE("QCH_CON_SYSMMU_D1_CSIS_QCH_S2", CMU2, 0x30f4),
+	PD_SAVE("QCH_CON_SYSMMU_D2_CSIS_QCH_S1", CMU2, 0x30f8),
+	PD_SAVE("QCH_CON_SYSMMU_D2_CSIS_QCH_S2", CMU2, 0x30fc),
+	PD_SAVE("QCH_CON_VGEN_LITE_D0_QCH", CMU2, 0x3100),
+	PD_SAVE("QCH_CON_VGEN_LITE_D1_QCH", CMU2, 0x3104),
+	PD_SAVE("ALLCSIS_CMU_ALLCSIS_CONTROLLER_OPTION", CMU2, 0x0800),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CSIS_DCPHY", CMU, 0x1800),
+	PD_SAVE("CLK_CON_DIV_DIV_CLK_CSIS_NOCP", CMU, 0x1804),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_CSIS_NOC_USER", CMU, 0x0600),
+	PD_SAVE("PLL_CON0_MUX_CLKALIVE_CSIS_RCO_USER", CMU, 0x0610),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_CSIS_DCPHY_USER", CMU, 0x0620),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_CSIS_NOC_USER", CMU, 0x0630),
+	PD_SAVE("PLL_CON0_MUX_CLKCMU_CSIS_OIS_MCU_USER", CMU, 0x0640),
+	PD_SAVE("QCH_CON_CSIS_CMU_CSIS_QCH", CMU, 0x302c),
+	PD_SAVE("QCH_CON_D_TZPC_CSIS_QCH", CMU, 0x3030),
+	PD_SAVE("QCH_CON_LH_AXI_MI_LP_INT_P0P1_CSIS_QCH", CMU, 0x3034),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS0", CMU, 0x3038),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS1", CMU, 0x303c),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS2", CMU, 0x3040),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS3", CMU, 0x3044),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS4", CMU, 0x3048),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS5", CMU, 0x304c),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS6", CMU, 0x3050),
+	PD_SAVE("QCH_CON_MIPI_PHY_LINK_WRAP_QCH_UFD", CMU, 0x3054),
+	PD_SAVE("QCH_CON_SLH_AST_SI_OTF_CSISUFD_QCH", CMU, 0x3058),
+	PD_SAVE("QCH_CON_SLH_AXI_MI_LP_UFDCSIS_QCH", CMU, 0x305c),
+	PD_SAVE("QCH_CON_SYSREG_CSIS_QCH", CMU, 0x3060),
+	PD_SAVE("CSIS_CMU_CSIS_CONTROLLER_OPTION", CMU, 0x0800),
+	PD_SAVE("BUS_COMPONENT_DRCG_EN", SYSREG, 0x0104),
+	PD_SAVE("BUS_COMPONENT_DRCG_EN_1", SYSREG, 0x0400),
+	PD_SAVE("MEMCLK", SYSREG, 0x0108),
+};
+
+/* allcsis_off */
+static const struct exynos_pd_seq exynos2200_allcsis_off_seq[] = {
+	PD_SEQ(WRITE, "QCH_CON_OIS_MCU_TOP_QCH", CMU2, 0x3090, 0x7, 0x4),
+	PD_SEQ(WRITE, "CSIS_CMU_CSIS_CONTROLLER_OPTION", CMU, 0x0800, BIT(24), 0x0),
+	PD_SEQ(WRITE, "ALLCSIS_CMU_ALLCSIS_CONTROLLER_OPTION", CMU2, 0x0800, BIT(24), 0x0),
+	PD_SEQ(WRITE, "ALLCSIS_CONFIGURATION", PMU, 0x2000, BIT(0), 0x0),
+	PD_SEQ(WAIT, "ALLCSIS_STATUS", PMU, 0x2004, BIT(0), 0x0),
+};
+
+static const struct exynos_pd_pmucal exynos2200_csis_pmucal =
+	EXYNOS_PD_PMUCAL(exynos2200_csis, 0, 0);
+
+static const struct exynos_pd_pmucal exynos2200_allcsis_pmucal = {
+	.on = exynos2200_allcsis_on_seq,
+	.num_on = ARRAY_SIZE(exynos2200_allcsis_on_seq),
+	.cmu_init = exynos2200_allcsis_cmu_init_seq,
+	.num_cmu_init = ARRAY_SIZE(exynos2200_allcsis_cmu_init_seq),
+	.save = exynos2200_allcsis_save_seq,
+	.num_save = ARRAY_SIZE(exynos2200_allcsis_save_seq),
+	.off = exynos2200_allcsis_off_seq,
+	.num_off = ARRAY_SIZE(exynos2200_allcsis_off_seq),
+	.cmu_size = 0x3064,	/* CMU_CSIS, up to QCH_CON_SYSREG_CSIS_QCH */
+	.sysreg_size = 0x404,	/* SYSREG_CSIS, up to BUS_COMPONENT_DRCG_EN_1 */
+	.cmu2_size = 0x3108,	/* CMU_ALLCSIS, up to QCH_CON_VGEN_LITE_D1_QCH */
+};
+
+static int exynos2200_csis_power(struct exynos_pm_domain *pd, bool power_on)
+{
+	unsigned int val;
+	int err;
+
+	if (power_on) {
+		err = regmap_read(pd->regmap, EXYNOS2200_PMU_NOCL1C_STATUS, &val);
+		if (err)
+			return err;
+		if (!(val & BIT(0))) {
+			dev_err(pd->dev, "NOCL1C (stock parent pd_nocl1c) is off (status %#x): not powering on\n",
+				val);
+			return -EIO;
+		}
+	}
+
+	return exynos2200_pmucal_power(pd, power_on);
+}
+
+static const struct exynos_pm_domain_config exynos2200_csis_cfg = {
+	.local_pwr_cfg		= BIT(0),
+	.use_parent_regmap	= true,
+	.status_timeout_us	= 200000,
+	.no_smc_at_probe	= true,
+	.off_allowed		= &camera_off_allowed,
+	.pmucal			= &exynos2200_csis_pmucal,
+	.power			= exynos2200_csis_power,
+	.probe			= exynos2200_pmucal_probe,
+};
+
+static const struct exynos_pm_domain_config exynos2200_allcsis_cfg = {
+	.local_pwr_cfg		= BIT(0),
+	.smc_offset		= 0x0204,
+	.use_parent_regmap	= true,
+	.status_timeout_us	= 200000,
+	.no_smc_at_probe	= true,
+	.s2mpu			= true,
+	.s2mpu_instances	= 50,
+	.off_allowed		= &camera_off_allowed,
+	.pmucal			= &exynos2200_allcsis_pmucal,
 	.power			= exynos2200_pmucal_power,
 	.probe			= exynos2200_pmucal_probe,
 };
@@ -2225,6 +2480,12 @@ static const struct of_device_id exynos_pm_domain_of_match[] = {
 	}, {
 		.compatible = "samsung,exynos2200-vts-pd",
 		.data = &exynos2200_vts_cfg,
+	}, {
+		.compatible = "samsung,exynos2200-csis-pd",
+		.data = &exynos2200_csis_cfg,
+	}, {
+		.compatible = "samsung,exynos2200-allcsis-pd",
+		.data = &exynos2200_allcsis_cfg,
 	}, {
 		.compatible = "samsung,exynos2200-chub-pd",
 		.data = &exynos2200_chub_cfg,
