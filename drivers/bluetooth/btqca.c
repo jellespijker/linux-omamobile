@@ -528,6 +528,22 @@ static unsigned int qca_post_nvm_scan_pause_ms = 300;
 module_param_named(post_nvm_scan_pause_ms, qca_post_nvm_scan_pause_ms, uint, 0644);
 MODULE_PARM_DESC(post_nvm_scan_pause_ms, "pause before the speed scan, in ms (bring-up)");
 
+/*
+ * Bring-up: the stock HAL rewrites two NVM tags for this chip family
+ * (PatchDLManager::UpdateNewNvmFormat, used when the product ID is above
+ * 0x0a): tag 17 byte 1 to its UART speed, and tag 27 (sleep) to
+ * out-of-band sleep: byte 1 = 3, bytes 5-8 = 01 01 09 08 ("OOB enabled
+ * SLEEP_EN: 1, BT_WAKE: 9, HOST_WAKE: 8", the chip's GPIOs wired to the
+ * AP's BT_WAKE and HOST_WAKE). The driver instead only sets byte 0 bit 0,
+ * leaving the file's in-band sleep (byte 1 = 1). nvm_stock_sleep=1 writes
+ * stock's tag 27; pair with nvm_ibs=0 and hci_uart ibs_off=1. BT_WAKE is
+ * held at "awake" by the board's pin state.
+ */
+static bool qca_nvm_stock_sleep;
+module_param_named(nvm_stock_sleep, qca_nvm_stock_sleep, bool, 0644);
+MODULE_PARM_DESC(nvm_stock_sleep,
+		 "NVM tag 27 as the stock HAL writes it: out-of-band sleep on chip GPIOs 9/8 (bring-up)");
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -788,6 +804,18 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				 * enabling deep sleep feature on controller.
 				 */
 				tlv_nvm->data[0] |= 0x01;
+
+				if (qca_nvm_stock_sleep && tag_len >= 9) {
+					bt_dev_info(hdev, "QCA r0s: NVM tag 27 file %*ph",
+						    (int)min_t(int, tag_len, 11), tlv_nvm->data);
+					tlv_nvm->data[1] = 0x03;
+					tlv_nvm->data[5] = 0x01;
+					tlv_nvm->data[6] = 0x01;
+					tlv_nvm->data[7] = 0x09;
+					tlv_nvm->data[8] = 0x08;
+					bt_dev_info(hdev, "QCA r0s: NVM tag 27 now %*ph (stock out-of-band sleep)",
+						    (int)min_t(int, tag_len, 11), tlv_nvm->data);
+				}
 
 				break;
 			}
