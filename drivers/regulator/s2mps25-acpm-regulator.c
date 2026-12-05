@@ -24,6 +24,8 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 #include <linux/seq_file.h>
@@ -103,6 +105,50 @@ static const struct s2mps2x_ldo_reg s2mps26_ldo_regs[] = {
 	{ "LDO19S", 0xee, 0 }, { "LDO20S", 0xef, 0 },
 };
 
+/*
+ * Bring-up: rails that stock keeps on with no consumer in its tree, which
+ * the bootloader leaves off on this phone, switchable one at a time from
+ * debugfs at their stock voltage and mode (sensors stage S1d). Stock's
+ * regulator core programs such a rail's voltage into its constraints and
+ * enables it with its regulator-initial-mode at registration; this does
+ * the same two writes, only for these entries:
+ *
+ *  - LDO19S: dtbo7.dts s_l19_reg "vdd_ldo19s" 2900000-2900000 uV,
+ *    initial-mode 3, always-on, boot-on; vendor s2mps26-regulator.h
+ *    S2MPS26_REG_LDO19S_CTRL 0xEE, s2mps26_regulator.c LDO19 in group 2
+ *    (S2MPS26_LDO_MIN2 1800000 + S2MPS26_LDO_STEP2 25000 per step):
+ *    selector 44. The bootloader leaves 0x3c (3.3 V), off.
+ *  - LDO22M, LDO27M: dtbo7.dts l22_reg "vdd_ldo22", l27_reg "vdd_ldo27",
+ *    1600000-1900000 uV, initial-mode 3, always-on; vendor
+ *    S2MPS25_REG_LDO22M_CTRL 0xCE, _LDO27M_CTRL 0xD3, group 2
+ *    (S2MPS25_LDO_MIN2 1500000 + S2MPS25_LDO_STEP2 12500): 1.8 V is
+ *    selector 24, where the bootloader left them.
+ *  - LDO29M: dtbo7.dts l29_reg "vdd_ldo29", 1800000-1800000 uV,
+ *    initial-mode 1 (SEC_OPMODE_SUSPEND: field 1, "changed by PWREN"),
+ *    always-on; S2MPS25_REG_LDO29M_CTRL 0xD5, group 2: selector 24.
+ *
+ * Mode values: s2mps2x_of_map_mode() in the vendor drivers maps the DT's
+ * SEC_OPMODE_SUSPEND/ON to the enable field 1/3 (bits 7:6,
+ * S2MPSxx_ENABLE_SHIFT 6). Nothing here runs unless allow_stock_on is set.
+ */
+struct s2mps2x_stock_rail {
+	const char *name;
+	u8 ctrl;
+	u8 sel;
+	u8 mode;
+	unsigned int uV;
+};
+
+static const struct s2mps2x_stock_rail s2mps25_stock_rails[] = {
+	{ "LDO22M", 0xce, 24, 3, 1800000 },
+	{ "LDO27M", 0xd3, 24, 3, 1800000 },
+	{ "LDO29M", 0xd5, 24, 1, 1800000 },
+};
+
+static const struct s2mps2x_stock_rail s2mps26_stock_rails[] = {
+	{ "LDO19S", 0xee, 44, 3, 2900000 },
+};
+
 struct s2mps2x_chip {
 	const char *name;
 	u8 sid;
@@ -110,6 +156,8 @@ struct s2mps2x_chip {
 	unsigned int num_descs;
 	const struct s2mps2x_ldo_reg *ldo_regs;
 	unsigned int num_ldo_regs;
+	const struct s2mps2x_stock_rail *stock_rails;
+	unsigned int num_stock_rails;
 };
 
 struct s2mps2x {
@@ -242,6 +290,8 @@ static const struct s2mps2x_chip s2mps25_chip = {
 	.num_descs = ARRAY_SIZE(s2mps25_descs),
 	.ldo_regs = s2mps25_ldo_regs,
 	.num_ldo_regs = ARRAY_SIZE(s2mps25_ldo_regs),
+	.stock_rails = s2mps25_stock_rails,
+	.num_stock_rails = ARRAY_SIZE(s2mps25_stock_rails),
 };
 
 static const struct s2mps2x_chip s2mps26_chip = {
@@ -251,6 +301,8 @@ static const struct s2mps2x_chip s2mps26_chip = {
 	.num_descs = ARRAY_SIZE(s2mps26_descs),
 	.ldo_regs = s2mps26_ldo_regs,
 	.num_ldo_regs = ARRAY_SIZE(s2mps26_ldo_regs),
+	.stock_rails = s2mps26_stock_rails,
+	.num_stock_rails = ARRAY_SIZE(s2mps26_stock_rails),
 };
 
 static bool dump_ldos = true;
@@ -303,6 +355,104 @@ static int s2mps2x_ldos_show(struct seq_file *sf, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(s2mps2x_ldos);
 
+static bool allow_stock_on;
+module_param(allow_stock_on, bool, 0644);
+MODULE_PARM_DESC(allow_stock_on,
+		 "Allow debugfs stock_on to switch a listed rail on at its stock voltage (bring-up)");
+
+static int s2mps2x_update(struct s2mps2x *pmic, u8 reg, u8 val, u8 mask)
+{
+	return pmic->acpm->ops->pmic.update_reg(pmic->acpm, S2MPS2X_ACPM_CHAN,
+						S2MPS2X_PAGE_PMIC1, reg,
+						pmic->chip->sid, val, mask);
+}
+
+/*
+ * echo NAME > stock_on: voltage selector first (with the rail still off),
+ * read back, then the enable field. echo "off NAME": enable field 0, as
+ * the vendor's disable. A rail found on is left alone.
+ */
+static ssize_t s2mps2x_stock_on_write(struct file *file, const char __user *ubuf,
+				      size_t len, loff_t *ppos)
+{
+	struct s2mps2x *pmic = file->private_data;
+	const struct s2mps2x_stock_rail *r = NULL;
+	char buf[32], *name;
+	bool off = false;
+	unsigned int i;
+	u8 ctrl;
+	int ret;
+
+	if (!allow_stock_on)
+		return -EPERM;
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	name = strim(buf);
+	if (!strncmp(name, "off ", 4)) {
+		off = true;
+		name = strim(name + 4);
+	}
+
+	for (i = 0; i < pmic->chip->num_stock_rails; i++)
+		if (!strcmp(name, pmic->chip->stock_rails[i].name))
+			r = &pmic->chip->stock_rails[i];
+	if (!r)
+		return -ENOENT;
+
+	ret = s2mps2x_read(pmic, S2MPS2X_PAGE_PMIC1, r->ctrl, &ctrl);
+	if (ret)
+		return ret;
+	dev_info(pmic->dev, "%s: control 0x%02x before\n", r->name, ctrl);
+
+	if (off) {
+		ret = s2mps2x_update(pmic, r->ctrl, 0, S2MPS2X_LDO_ENABLE_MASK);
+		goto out;
+	}
+
+	if (ctrl & S2MPS2X_LDO_ENABLE_MASK) {
+		dev_info(pmic->dev, "%s: already on, left alone\n", r->name);
+		return len;
+	}
+
+	if ((ctrl & S2MPS2X_LDO_VSEL_MASK) != r->sel) {
+		ret = s2mps2x_update(pmic, r->ctrl, r->sel, S2MPS2X_LDO_VSEL_MASK);
+		if (ret)
+			return ret;
+		ret = s2mps2x_read(pmic, S2MPS2X_PAGE_PMIC1, r->ctrl, &ctrl);
+		if (ret)
+			return ret;
+		dev_info(pmic->dev, "%s: selector 0x%02x (%u uV) written, control 0x%02x\n",
+			 r->name, r->sel, r->uV, ctrl);
+		if ((ctrl & S2MPS2X_LDO_VSEL_MASK) != r->sel ||
+		    (ctrl & S2MPS2X_LDO_ENABLE_MASK)) {
+			dev_err(pmic->dev, "%s: read back wrong, not enabling\n",
+				r->name);
+			return -EIO;
+		}
+	}
+
+	ret = s2mps2x_update(pmic, r->ctrl, r->mode << 6, S2MPS2X_LDO_ENABLE_MASK);
+out:
+	if (ret)
+		return ret;
+	ret = s2mps2x_read(pmic, S2MPS2X_PAGE_PMIC1, r->ctrl, &ctrl);
+	if (ret)
+		return ret;
+	dev_info(pmic->dev, "%s: control 0x%02x after (%s)\n", r->name, ctrl,
+		 off ? "off" : "on at stock voltage and mode");
+	return len;
+}
+
+static const struct file_operations s2mps2x_stock_on_fops = {
+	.owner	= THIS_MODULE,
+	.open	= simple_open,
+	.write	= s2mps2x_stock_on_write,
+	.llseek	= noop_llseek,
+};
+
 static void s2mps2x_debugfs_remove(void *dir)
 {
 	debugfs_remove_recursive(dir);
@@ -347,6 +497,9 @@ static int s2mps2x_probe(struct platform_device *pdev)
 		struct dentry *dir = debugfs_create_dir(dev_name(dev), NULL);
 
 		debugfs_create_file("ldos", 0400, dir, pmic, &s2mps2x_ldos_fops);
+		if (pmic->chip->num_stock_rails)
+			debugfs_create_file("stock_on", 0200, dir, pmic,
+					    &s2mps2x_stock_on_fops);
 		ret = devm_add_action_or_reset(dev, s2mps2x_debugfs_remove, dir);
 		if (ret)
 			return ret;
