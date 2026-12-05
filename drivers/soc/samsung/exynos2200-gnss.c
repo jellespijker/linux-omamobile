@@ -226,6 +226,10 @@ module_param(fw_verify, bool, 0644);
 MODULE_PARM_DESC(fw_verify,
 		 "After LOAD_FIRMWARE, have the hypervisor verify the image and grant stage 2 (HVC 0xc6000110/0xc6000111; stock: yes)");
 
+static bool trace_ioctl = true;
+module_param(trace_ioctl, bool, 0644);
+MODULE_PARM_DESC(trace_ioctl, "Log every ioctl on /dev/gnss_ipc (the daemon's start-up sequence)");
+
 static bool trace_ipc;
 module_param(trace_ipc, bool, 0644);
 MODULE_PARM_DESC(trace_ipc, "Hex-dump the start of every IPC frame in both directions");
@@ -1088,6 +1092,10 @@ static long kgnss_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	struct kgnss *g = kgnss_from_file(f);
 	struct kgnss_apreg ap;
 	int err;
+
+	if (trace_ioctl)
+		dev_info(g->dev, "ioctl %#x (nr %#x) by %s, state %s\n", cmd,
+			 _IOC_NR(cmd), current->comm, kgnss_state_names[g->state]);
 
 	switch (cmd) {
 	case KGNSS_IOCTL_POWER_ON:
