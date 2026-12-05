@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B), camera stage C4: the rear ultrawide
+ * camera (Samsung S5K2LA), the first one on a MIPI C-PHY link, included by
+ * exynos2200-r0s-camera-c4-hvc-usbhost.dts after a camera-c3 board, whose
+ * front and tele cameras stay as they are.
+ *
+ * Values from the stock device tree of the phone (dtbo7.dts, the overlay
+ * of this board revision, and base0.dts in ~/android/factory/r0s/ap/dts):
+ *
+ *  - sensor: is-2la@10 on hsi2c_30 (fragment@99, rev_reg 0x0002 = 0xa202),
+ *    the module node is_sensor_2la (position 4, id 4, mclk_ch 1,
+ *    mclk_freq 0x4b00 kHz, sensor_i2c_ch 4), its power_seq
+ *    scenario_normal_on/off, reset gpc0-1 ("sen_rst low"/"sen_rst high")
+ *  - S2MPB02 outputs of the sensor's own rails, with the stock voltages,
+ *    the same in dtbo0-7:
+ *      LDO4  VDDD_1.05V_WIDESUB  1.05 V  (0x100590)
+ *      LDO6  VDDIO_1.8V_SUB      1.80 V  (0x1b7740, exynos2200-r0s-camera-c3.dtsi)
+ *      LDO12 VDDA_2.8V_WIDESUB   2.80 V  (0x2ab980)
+ *      BUCK2                     1.30 V  (0x13d620, exynos2200-r0s-camera.dts)
+ *    LDO4 and LDO12 are the ultrawide's alone in the stock tree. LDO6 is
+ *    shared with the tele (and, on stock, the wide), BUCK2 and the
+ *    buck-boost with every camera: each sensor driver holds its own
+ *    consumer of them, and the regulator core keeps a rail on while any
+ *    consumer has it enabled, as stock's SHARED_PIN0/1 counts do.
+ *  - hsi2c_30 (CMGP USI3, stock hsi2c@14F60000, usi-offset 0x30) with the
+ *    stock pad states: "default"/"off_i2c" = hsi2c30_bus_in (inputs, no
+ *    pull), "on_i2c" = hsi2c30_bus. 400 kHz instead of stock's 1 MHz
+ *    fast-plus, as for the other cameras.
+ *  - MCLK1 on gpg1-1: sensor_mclk1_out (output, pulled down) while off,
+ *    sensor_mclk1_fn (function 2, CIS_CLK1) while on (base0.dts
+ *    sensor_mclk1_out/fn), CMU_TOP's CIS_CLK1 at 19.2 MHz (OSCCLK / 4)
+ *    behind its Q-channel request.
+ *  - link: stock is_sensor4 (the 2LA, id 4) uses csi_ch 1, CSIS1
+ *    @0x17040000 (GIC SPI 0x10b), phys mipi_phy_csis1 (slave 1, reset bit
+ *    1, power gating 0xa8c), use_cphy 1, no scramble, and
+ *    phy_setfile = cphy_2la_setfile (fragment@101), given here as the
+ *    PHY's link@1 node. The mode used (module node mode8, 2016x1512) has
+ *    CSI_DATA_LANES_3 (three trios), 0x919 = 2329 Msps and LRTE_DISABLE.
+ *  - WDMA: context 0, as for the other cameras; only one link streams at
+ *    a time.
+ *
+ * Test: omamobile device/r0s/tests/camera-c3.sh SENSOR=ultrawide (the
+ * modules are kept from autoloading by its setup stage).
+ */
+
+#include <dt-bindings/media/video-interfaces.h>
+
+&pinctrl_peric0 {
+	sensor_mclk1_out: sensor-mclk1-out-pins {
+		samsung,pins = "gpg1-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	sensor_mclk1_fn: sensor-mclk1-fn-pins {
+		samsung,pins = "gpg1-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+&pinctrl_cmgp {
+	hsi2c30_bus_in: hsi2c30-bus-in-pins {
+		samsung,pins = "gpm6-0", "gpm6-1";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+&s2mpb02 {
+	regulators {
+		s2mpb02_ldo4: ldo4 {
+			regulator-name = "VDDD_1.05V_WIDESUB";
+			regulator-min-microvolt = <1050000>;
+			regulator-max-microvolt = <1050000>;
+		};
+
+		s2mpb02_ldo12: ldo12 {
+			regulator-name = "VDDA_2.8V_WIDESUB";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+		};
+	};
+};
+
+&usi_cmgp3 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "okay";
+};
+
+&hsi2c_30 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default", "on_i2c", "off_i2c";
+	pinctrl-0 = <&hsi2c30_bus_in>;
+	pinctrl-1 = <&hsi2c30_bus>;
+	pinctrl-2 = <&hsi2c30_bus_in>;
+	status = "okay";
+
+	/* Samsung S5K2LA, rear ultrawide camera (stock is-2la@10) */
+	s5k2la: camera@10 {
+		compatible = "samsung,s5k2la";
+		reg = <0x10>;
+
+		bb-supply = <&s2mpb02_bb>;
+		buck2-supply = <&s2mpb02_buck2>;
+		vdda-supply = <&s2mpb02_ldo12>;
+		vddd-supply = <&s2mpb02_ldo4>;
+		vddio-supply = <&s2mpb02_ldo6>;
+
+		reset-gpios = <&gpc0 1 GPIO_ACTIVE_LOW>;
+
+		clocks = <&cmu_top CLK_GOUT_CMU_CIS_CLK1_QCH>;
+		assigned-clocks = <&cmu_top CLK_MOUT_CMU_MUX_CIS_CLK1>,
+				  <&cmu_top CLK_DOUT_CMU_DIV_CIS_CLK1>;
+		assigned-clock-parents = <&xtcxo>;
+		assigned-clock-rates = <0>, <19200000>;
+
+		pinctrl-names = "default", "init", "sleep";
+		pinctrl-0 = <&sensor_mclk1_fn>;
+		pinctrl-1 = <&sensor_mclk1_out>;
+		pinctrl-2 = <&sensor_mclk1_out>;
+
+		orientation = <1>;	/* back */
+
+		port {
+			s5k2la_out: endpoint {
+				remote-endpoint = <&csis1_in>;
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <1164800000>;
+			};
+		};
+	};
+};
+
+&csis_dcphy {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* dtbo7.dts cphy_2la_setfile, comm 0-8 and lane 0-16 */
+	link@1 {
+		reg = <1>;
+		samsung,cphy-setfile-comm =
+			<0x1000 0x00 0x20 0x10 0x05 0x00>,
+			<0x1004 0x00 0x20 0x110 0x05 0x00>,
+			<0x1008 0x00 0x20 0x3223 0x05 0x00>,
+			<0x1010 0x00 0x20 0x240 0x05 0x00>,
+			<0x1114 0x00 0x20 0x500 0x05 0x00>,
+			<0x1118 0x00 0x20 0x10 0x05 0x00>,
+			<0x111c 0x00 0x20 0x3d40 0x05 0x00>,
+			<0x1120 0x00 0x20 0x1e00 0x05 0x00>,
+			<0x1124 0x00 0x20 0x1300 0x05 0x00>;
+		samsung,cphy-setfile-lane =
+			<0x04 0x00 0x20 0x3d40 0x00 0x03>,
+			<0x08 0x00 0x20 0x77 0x00 0x03>,
+			<0x0c 0x00 0x20 0x9f41 0x00 0x03>,
+			<0x10 0x00 0x20 0x05 0x00 0x03>,
+			<0x14 0x00 0x20 0x8600 0x00 0x03>,
+			<0x18 0x00 0x20 0x4040 0x00 0x03>,
+			<0x1c 0x00 0x20 0x2200 0x00 0x03>,
+			<0x20 0x00 0x20 0xe08 0x00 0x03>,
+			<0x24 0x00 0x20 0x40 0x00 0x03>,
+			<0x30 0x00 0x08 0x00 0x01 0x03>,
+			<0x30 0x08 0x01 0x00 0x02 0x03>,
+			<0x34 0x00 0x20 0x34 0x00 0x03>,
+			<0x5c 0x00 0x20 0x1000 0x00 0x03>,
+			<0x64 0x00 0x20 0x1501 0x00 0x03>,
+			<0x68 0x00 0x20 0x23 0x00 0x03>,
+			<0x9c 0x00 0x20 0x80 0x00 0x03>,
+			<0x00 0x00 0x20 0x01 0x00 0x03>;
+	};
+};
+
+/ {
+	soc@0 {
+		csis1: csis@17040000 {
+			compatible = "samsung,exynos2200-csis";
+			reg = <0x17040000 0x1000>, <0x17140000 0x300>,
+			      <0x17141000 0x500>;
+			reg-names = "link", "dma", "wdma";
+			interrupts = <GIC_SPI 267 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 273 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "link", "wdma";
+			phys = <&csis_dcphy 1>;
+			google,csis-link = <1>;
+			google,wdma-context = <0>;
+			google,csis-sysreg = <&syscon_csis>;
+			power-domains = <&pd_allcsis>;
+
+			port {
+				csis1_in: endpoint {
+					remote-endpoint = <&s5k2la_out>;
+					bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+					data-lanes = <1 2 3>;
+				};
+			};
+		};
+	};
+};
