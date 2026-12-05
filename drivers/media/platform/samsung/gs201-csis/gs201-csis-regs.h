@@ -184,7 +184,11 @@
  * SYSREG_CSIS instead of gs201's SC_CON/EBUF_IN registers.
  */
 
-/* CMN_CTRL bits 15:12 are DESKEW_LEVEL (reset 2), never written by the vendor */
+/*
+ * CMN_CTRL bits 15:12 are DESKEW_LEVEL (vendor table reset 2; it reads 5
+ * after the soft reset on the Exynos 2200), never written by the vendor
+ */
+#define CSIS_V8_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 12)
 #define CSIS_V8_INTERLEAVE_VC_ONLY	2	/* exynos_is_dt.h CSI_MODE_VC_ONLY */
 #define CSIS_V8_UPD_SDW_ALL		U32_MAX	/* csi_hw_enable() */
 #define CSIS_V8_PHY_CMN_ENABLE_CLK	BIT(0)

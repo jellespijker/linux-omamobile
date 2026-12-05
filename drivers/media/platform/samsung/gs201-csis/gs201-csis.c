@@ -572,6 +572,16 @@ MODULE_PARM_DESC(qurgent, "Write the DMA common QURGENT enable at start (bring-u
  * camera does) instead of writing them as 0. The values after the reset
  * are logged either way.
  */
+/*
+ * Exynos 2200: CMN_CTRL DESKEW_LEVEL (bits 15:12, csi_fields[] of
+ * is-hw-csi-v8_0.h). The vendor never writes it, so it stays at what the
+ * soft reset leaves (5 on this SoC, the first C2 runs); -1 keeps that,
+ * 0..15 sets it (diagnosis).
+ */
+static int deskew_level = -1;
+module_param(deskew_level, int, 0644);
+MODULE_PARM_DESC(deskew_level, "Exynos 2200: link DESKEW_LEVEL, -1 keep the reset value (vendor), 0..15 set");
+
 static bool link_rmw;
 module_param(link_rmw, bool, 0644);
 MODULE_PARM_DESC(link_rmw, "Keep unnamed link control bits as the soft reset left them (bring-up)");
@@ -882,8 +892,19 @@ static void gs201_csis_link_start(struct gs201_csis *csis,
 	 * and uses the sensor's interleave mode, VC only for every IMX374
 	 * mode (module_imx374.dtsi CSI_MODE_VC_ONLY).
 	 */
-	if (csis->soc->v8)
-		cmn_keep |= link_read(csis, CSIS_CMN_CTRL) & CSIS_CMN_CTRL_F13;
+	if (csis->soc->v8) {
+		/*
+		 * All of DESKEW_LEVEL (15:12), which the vendor never writes:
+		 * keeping only bits 15:13 turned the reset value 5 into 4.
+		 */
+		u32 level = link_read(csis, CSIS_CMN_CTRL) & CSIS_V8_CMN_CTRL_DESKEW_LEVEL;
+
+		if (deskew_level >= 0 && deskew_level <= 15)
+			level = FIELD_PREP(CSIS_V8_CMN_CTRL_DESKEW_LEVEL, deskew_level);
+		cmn_keep = (cmn_keep & ~CSIS_V8_CMN_CTRL_DESKEW_LEVEL) | level;
+		dev_info(csis->dev, "link %u: DESKEW_LEVEL %lu\n", csis->link_id,
+			 FIELD_GET(CSIS_V8_CMN_CTRL_DESKEW_LEVEL, level));
+	}
 	link_write(csis, CSIS_CMN_CTRL, cmn_keep | CSIS_CMN_CTRL_CSI_EN |
 		   FIELD_PREP(CSIS_CMN_CTRL_LANE_NUMBER, lanes - 1) |
 		   FIELD_PREP(CSIS_CMN_CTRL_INTERLEAVE,
