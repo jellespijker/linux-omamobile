@@ -353,7 +353,7 @@
 		};
 	};
 
-	/* The hub's I2C channel 6 pads: STK33915 at 0x48, no driver: scan only */
+	/* The hub's I2C channel 6 pads: STK33915 (front light and proximity) */
 	i2c_chub_light: i2c-chub-light {
 		compatible = "i2c-gpio";
 		sda-gpios = <&gph4 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
@@ -363,6 +363,38 @@
 		pinctrl-names = "default";
 		#address-cells = <1>;
 		#size-cells = <0>;
+
+		/*
+		 * Sensortek STK33915, 7-bit 0x48 (the hub's 8-bit 0x90), on
+		 * mainline stk3310. The STK33915 is not in that driver's ID
+		 * list; it logs "new unknown chip id" and goes on. Its family
+		 * (the vendor stk3a8x driver) keeps the classic Sitronix map
+		 * the driver uses: STATE 0x00, PSCTRL 0x01, ALSCTRL 0x02, INT
+		 * 0x04, FLAG 0x10, PS 0x11/0x12, ALS 0x13/0x14, PDT_ID 0x3e
+		 * [inferred: no datasheet].
+		 *
+		 * No interrupt: stock routes the light/proximity interrupt to
+		 * the hub's own CPU (one of CHUB pins 20, 21, 23 = gph5-0,
+		 * gph5-1, gph5-3, set to EINT in the hub firmware's pin table,
+		 * which of them is not known), and GPIO_CHUB has no EINT path
+		 * to the AP (EINTN banks), so the driver polls.
+		 *
+		 * Supplies: the same always-on rails as the other hub sensors
+		 * (sensor_ldo, sensor_io, both from LDO29M). The stk33xx
+		 * binding has no supply properties, and the stock tree names
+		 * no supply for this chip (it is the hub's). Its IR LED's rail
+		 * is not known: S2MPB02 LDO18 is named "VDD_PROXY_LED_3P3"
+		 * (3.3 V, dtbo7.dts) but has no consumer in the stock tree,
+		 * and S2MPB02 is only described in the camera DTBs. If the
+		 * proximity reading never moves, that rail is the suspect.
+		 *
+		 * Disabled here, enabled by exynos2200-r0s-audio.dts.
+		 */
+		stk33915: light-sensor@48 {
+			compatible = "sensortek,stk3310";
+			reg = <0x48>;
+			status = "disabled";
+		};
 	};
 };
 
