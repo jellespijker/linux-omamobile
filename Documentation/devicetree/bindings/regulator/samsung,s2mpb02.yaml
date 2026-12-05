@@ -15,6 +15,9 @@ description: |
   Only the regulators are described here. Each output is a child of the
   "regulators" node; outputs that are not described are left alone.
 
+  The bucks and the buck-boost take regulator-initial-mode and
+  regulator-allowed-modes: 1 is forced PWM, 2 automatic PWM/PFM.
+
 properties:
   compatible:
     const: samsung,s2mpb02
@@ -50,6 +53,14 @@ examples:
             reg = <0x59>;
 
             regulators {
+                buck1 {
+                    regulator-name = "VDDD_0.92V_CAM";
+                    regulator-min-microvolt = <925000>;
+                    regulator-max-microvolt = <925000>;
+                    regulator-allowed-modes = <1 2>;
+                    regulator-initial-mode = <1>;
+                };
+
                 buck2 {
                     regulator-name = "S2MPB02_BUCK2";
                     regulator-min-microvolt = <1300000>;

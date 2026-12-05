@@ -11,11 +11,19 @@
  * drivers/regulator/s2mpb02-regulator.c (regulators[]: which register holds
  * which output's voltage and enable bits).
  *
- *   0x0b/0x0c  BUCK1 control (enable bits 7:6) / voltage
+ *   0x0b/0x0c  BUCK1 control (enable bits 7:6, mode bits 3:2) / voltage
  *   0x0d/0x0e  BUCK2 control / voltage          0.4 V + 6.25 mV steps
  *   0x0f/0x10  BB control / voltage             2.6 V + 12.5 mV steps
  *   0x1e-0x2f  LDO1-LDO18: enable bit 7, voltage bits 6:0
  *              LDO1-5 0.6 V + 12.5 mV steps, LDO6-18 0.6 V + 25 mV steps
+ *
+ * The bucks and the buck-boost have an operating mode in bits 3:2 of their
+ * control register: 3 forced PWM, 2 automatic PWM/PFM (vendor
+ * S2MPB02_BUCK_MODE_FPWM/_AUTO, s2m_set_buck_mode(), built with
+ * CONFIG_SEC_PM as the phone's kernel is). The device tree's
+ * regulator-initial-mode and -allowed-modes take the vendor's numbers,
+ * 1 forced PWM (REGULATOR_MODE_FAST) and 2 automatic (REGULATOR_MODE_NORMAL);
+ * stock sets the wide camera's core supply, BUCK1, to forced PWM.
  *
  * Only outputs described in the device tree are registered; the others,
  * and the LED registers, are never written. The chip has no interrupt
@@ -24,6 +32,7 @@
  * regulator core applies the device tree constraints.
  */
 
+#include <linux/bits.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -54,6 +63,9 @@
 #define S2MPB02_LDO_VSEL_MASK	0x7f
 #define S2MPB02_BUCK_VSEL_MASK	0xff
 #define S2MPB02_BUCK_ENABLE_MASK 0xc0
+#define S2MPB02_BUCK_MODE_MASK	GENMASK(3, 2)
+#define S2MPB02_BUCK_MODE_FPWM	(3 << 2)
+#define S2MPB02_BUCK_MODE_AUTO	(2 << 2)
 #define S2MPB02_LDO_ENABLE_MASK	0x80
 #define S2MPB02_RAMP_DELAY	12000	/* uV/us */
 #define S2MPB02_ENABLE_TIME_LDO	180	/* us */
@@ -80,6 +92,70 @@ static const struct regulator_ops s2mpb02_ops = {
 	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
 };
 
+/* Vendor s2m_set_buck_mode() */
+static int s2mpb02_buck_set_mode(struct regulator_dev *rdev, unsigned int mode)
+{
+	unsigned int val;
+
+	switch (mode) {
+	case REGULATOR_MODE_FAST:
+		val = S2MPB02_BUCK_MODE_FPWM;
+		break;
+	case REGULATOR_MODE_NORMAL:
+		val = S2MPB02_BUCK_MODE_AUTO;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return regmap_update_bits(rdev->regmap, rdev->desc->enable_reg,
+				  S2MPB02_BUCK_MODE_MASK, val);
+}
+
+/* Vendor s2m_get_buck_mode(); the other two codes are not named there */
+static unsigned int s2mpb02_buck_get_mode(struct regulator_dev *rdev)
+{
+	unsigned int val;
+
+	if (regmap_read(rdev->regmap, rdev->desc->enable_reg, &val))
+		return REGULATOR_MODE_INVALID;
+
+	switch (val & S2MPB02_BUCK_MODE_MASK) {
+	case S2MPB02_BUCK_MODE_FPWM:
+		return REGULATOR_MODE_FAST;
+	case S2MPB02_BUCK_MODE_AUTO:
+		return REGULATOR_MODE_NORMAL;
+	default:
+		return REGULATOR_MODE_INVALID;
+	}
+}
+
+/* Vendor s2mpb02_of_map_mode(): 1 forced PWM, 2 automatic */
+static unsigned int s2mpb02_buck_of_map_mode(unsigned int mode)
+{
+	switch (mode) {
+	case 1:
+		return REGULATOR_MODE_FAST;
+	case 2:
+		return REGULATOR_MODE_NORMAL;
+	default:
+		return REGULATOR_MODE_INVALID;
+	}
+}
+
+static const struct regulator_ops s2mpb02_buck_ops = {
+	.list_voltage		= regulator_list_voltage_linear,
+	.map_voltage		= regulator_map_voltage_linear,
+	.is_enabled		= regulator_is_enabled_regmap,
+	.enable			= regulator_enable_regmap,
+	.disable		= regulator_disable_regmap,
+	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
+	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
+	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
+	.set_mode		= s2mpb02_buck_set_mode,
+	.get_mode		= s2mpb02_buck_get_mode,
+};
+
 #define S2MPB02_LDO(_n, _step) {					\
 	.name		= "ldo" #_n,					\
 	.of_match	= of_match_ptr("ldo" #_n),			\
@@ -104,7 +180,8 @@ static const struct regulator_ops s2mpb02_ops = {
 	.of_match	= of_match_ptr(_name),				\
 	.regulators_node = of_match_ptr("regulators"),			\
 	.id		= _id,						\
-	.ops		= &s2mpb02_ops,					\
+	.ops		= &s2mpb02_buck_ops,				\
+	.of_map_mode	= s2mpb02_buck_of_map_mode,			\
 	.type		= REGULATOR_VOLTAGE,				\
 	.owner		= THIS_MODULE,					\
 	.min_uV		= _min,						\
