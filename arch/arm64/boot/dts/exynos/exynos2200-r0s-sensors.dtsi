@@ -225,6 +225,15 @@
 				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
 			};
 
+			/*
+			 * gph3-1 (CHUB pin 13): output low in the hub's board
+			 * pin table (fw 0x16978), no pull
+			 */
+			chub_prox_led_en: chub-prox-led-en-pins {
+				samsung,pins = "gph3-1";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+			};
+
 			/* The same pads in the hub's I2C functions (fw 0x16978) */
 			chub_i2c3_bus: chub-i2c3-bus-pins {
 				samsung,pins = "gph1-2", "gph1-3";
@@ -287,6 +296,25 @@
 		pinctrl-0 = <&chub_sensor_io_en>;
 		pinctrl-names = "default";
 		regulator-always-on;
+	};
+
+	/*
+	 * CHUB pin 13 (gph3-1): the proximity IR LED's power switch. The
+	 * hub's proximity enable (fw 0x11d1c) logs "SSP_p_Power On" and sets
+	 * its GPIO 13 high (fw 0x11bc4: gpio_set(13, 1); GPIO 13 = hub
+	 * 0x402d0060 bank, pin 1 = gph3-1, fw table 0x11f92c) before it
+	 * enables PS in STATE, and sets it low ("SSP_p_Power Off") after PS
+	 * is off. What it switches (a load switch for the LED anode, perhaps
+	 * from S2MPB02 LDO18 "VDD_PROXY_LED_3P3") is not known [inferred].
+	 */
+	prox_led: regulator-prox-led {
+		compatible = "regulator-fixed";
+		regulator-name = "prox_led";
+		gpio = <&gph3 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-0 = <&chub_prox_led_en>;
+		pinctrl-names = "default";
 	};
 
 	/* I3C_CHUB's pads (the hub's I3C channel 0): LSM6DSO */
@@ -365,13 +393,14 @@
 		#size-cells = <0>;
 
 		/*
-		 * Sensortek STK33915, 7-bit 0x48 (the hub's 8-bit 0x90), on
-		 * mainline stk3310. The STK33915 is not in that driver's ID
-		 * list; it logs "new unknown chip id" and goes on. Its family
-		 * (the vendor stk3a8x driver) keeps the classic Sitronix map
-		 * the driver uses: STATE 0x00, PSCTRL 0x01, ALSCTRL 0x02, INT
-		 * 0x04, FLAG 0x10, PS 0x11/0x12, ALS 0x13/0x14, PDT_ID 0x3e
-		 * [inferred: no datasheet].
+		 * Sensortek STK33915 (STK3A9x family, PDT_ID 0x65), 7-bit
+		 * 0x48 (the hub's 8-bit 0x90), on stk3310 with its own
+		 * compatible. The hub firmware's stk3a9x driver (read as
+		 * data) uses the STK3310 STATE bits (PS 0, ALS 1, WAIT 2),
+		 * PSCTRL 0x01, ALSCTRL 0x02 and PS data 0x11/0x12 (MSB
+		 * first), plus a software reset (0x80) and an init table in
+		 * the extended registers that the driver writes for this
+		 * compatible; see stk3310.c.
 		 *
 		 * No interrupt: stock routes the light/proximity interrupt to
 		 * the hub's own CPU (one of CHUB pins 20, 21, 23 = gph5-0,
@@ -380,19 +409,17 @@
 		 * to the AP (EINTN banks), so the driver polls.
 		 *
 		 * Supplies: the same always-on rails as the other hub sensors
-		 * (sensor_ldo, sensor_io, both from LDO29M). The stk33xx
-		 * binding has no supply properties, and the stock tree names
-		 * no supply for this chip (it is the hub's). Its IR LED's rail
-		 * is not known: S2MPB02 LDO18 is named "VDD_PROXY_LED_3P3"
-		 * (3.3 V, dtbo7.dts) but has no consumer in the stock tree,
-		 * and S2MPB02 is only described in the camera DTBs. If the
-		 * proximity reading never moves, that rail is the suspect.
+		 * (sensor_ldo, sensor_io, both from LDO29M); the IR LED's
+		 * switch is prox_led (gph3-1, above). S2MPB02 LDO18
+		 * "VDD_PROXY_LED_3P3" has no consumer in the stock tree; with
+		 * it on and gph3-1 low the PS reading stayed 0.
 		 *
 		 * Disabled here, enabled by exynos2200-r0s-audio.dts.
 		 */
 		stk33915: light-sensor@48 {
-			compatible = "sensortek,stk3310";
+			compatible = "sensortek,stk33915";
 			reg = <0x48>;
+			vled-supply = <&prox_led>;
 			status = "disabled";
 		};
 	};
