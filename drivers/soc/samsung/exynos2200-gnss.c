@@ -283,6 +283,8 @@ struct kgnss {
 	atomic_t opened;
 	u32 rx_frames;
 	u32 tx_frames;
+	u32 mbox_irqs[16];	/* GNSS-to-AP mailbox interrupts, by bit */
+	u32 rx_bad;
 
 	struct miscdevice misc;
 };
@@ -426,6 +428,10 @@ static irqreturn_t kgnss_mbox_irq(int irq, void *data)
 
 	if (!stat)
 		return IRQ_NONE;
+
+	for (unsigned int i = 0; i < 16; i++)
+		if (stat & BIT(16 + i))
+			g->mbox_irqs[i]++;
 
 	if (stat & BIT(16 + KGNSS_IRQ_BCMD))
 		complete_all(&g->bcmd_cmpl);
@@ -839,6 +845,7 @@ static void kgnss_rx_work(struct work_struct *work)
 	goto done;
 
 bad:
+	g->rx_bad++;
 	dev_err_ratelimited(g->dev,
 			    "RX: bad frame at %u (header %*ph, %u left), dropping the queue\n",
 			    out, KGNSS_HDR_SIZE, hdr, rest);
@@ -1198,11 +1205,17 @@ static ssize_t kepler_status_show(struct device *dev, struct device_attribute *a
 		       g->sw_init_count, g->reset_count, g->rx_frames,
 		       g->tx_frames, skb_queue_len(&g->rxq),
 		       atomic_read(&g->opened));
+	n += sysfs_emit_at(buf, n,
+			   "mbox irqs bcmd %u fault %u ipc %u wake_clr %u simple_lock %u; rx_bad %u\n",
+			   g->mbox_irqs[KGNSS_IRQ_BCMD],
+			   g->mbox_irqs[KGNSS_IRQ_RSP_FAULT_INFO],
+			   g->mbox_irqs[KGNSS_IRQ_IPC_MSG], g->mbox_irqs[4],
+			   g->mbox_irqs[KGNSS_IRQ_SIMPLE_LOCK], g->rx_bad);
 	/* The mailbox and queues only once this driver has powered the core */
 	if (g->state != KGNSS_OFFLINE)
 		n += sysfs_emit_at(buf, n,
 				   "mbox SR %#x %#x %#x %#x INTSR0 %#x INTMR0 %#x\n"
-				   "TX head %u tail %u RX head %u tail %u\n",
+				   "TX head %u tail %u RX head %u tail %u tx_ipc_msg %#x rx_ipc_msg %#x\n",
 				   kgnss_sr_get(g, 0), kgnss_sr_get(g, 1),
 				   kgnss_sr_get(g, 2), kgnss_sr_get(g, 3),
 				   readl(g->mbox + KGNSS_MBOX_INTSR0),
@@ -1210,7 +1223,9 @@ static ssize_t kepler_status_show(struct device *dev, struct device_attribute *a
 				   kgnss_qreg(g, KGNSS_QREG_TX_HEAD),
 				   kgnss_qreg(g, KGNSS_QREG_TX_TAIL),
 				   kgnss_qreg(g, KGNSS_QREG_RX_HEAD),
-				   kgnss_qreg(g, KGNSS_QREG_RX_TAIL));
+				   kgnss_qreg(g, KGNSS_QREG_RX_TAIL),
+				   kgnss_qreg(g, KGNSS_QREG_TX_IPC_MSG),
+				   kgnss_qreg(g, KGNSS_QREG_RX_IPC_MSG));
 	return n;
 }
 static DEVICE_ATTR_RO(kepler_status);
