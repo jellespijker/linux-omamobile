@@ -125,6 +125,27 @@ static unsigned int oper_speed;
 module_param(oper_speed, uint, 0644);
 MODULE_PARM_DESC(oper_speed, "Operating UART speed instead of the board's, 0 for the board's (bring-up)");
 
+/*
+ * Bring-up (r0s): the controller's BT_WAKE input (chip GPIO 9) and HOST_WAKE
+ * output (chip GPIO 8) are wired to gpc8-1 and gpa0-3 (stock bt_qca6490
+ * "gpios" 1 and 2); the board gives them as r0s,bt-wake-gpios and
+ * r0s,host-wake-gpios. Stock (drivers/bluetooth/btpower.c, BT_LPM) starts
+ * BT_WAKE low, raises it from the serial driver before every transmit
+ * (s3c2410_serial_wake_peer) and lowers it 1 s after the last one; both
+ * lines are active high (ACTIVE_LOW_WAKE_HOST_GPIO is not defined).
+ *
+ * bt_wake: -1 leave the board's pin state (high), 0 drive low, 1 drive
+ * high, 2 as stock: low, high before each transmit, low 1 s after.
+ * log_host_wake: log HOST_WAKE edges (both directions).
+ */
+static int bt_wake = -1;
+module_param(bt_wake, int, 0644);
+MODULE_PARM_DESC(bt_wake, "BT_WAKE: -1 leave, 0 low, 1 high, 2 stock toggling (bring-up)");
+
+static bool log_host_wake;
+module_param(log_host_wake, bool, 0644);
+MODULE_PARM_DESC(log_host_wake, "Log HOST_WAKE edges (bring-up)");
+
 /* Bring-up: log every in-band sleep byte received from the controller */
 static bool log_ibs;
 module_param(log_ibs, bool, 0644);
@@ -297,6 +318,11 @@ struct qca_serdev {
 	bool bdaddr_property_broken;
 	bool support_hfp_hw_offload;
 	const char *firmware_name[2];
+	/* Bring-up (r0s): stock BT_WAKE (gpc8-1) and HOST_WAKE (gpa0-3) */
+	struct gpio_desc *r0s_bt_wake;
+	struct gpio_desc *r0s_host_wake;
+	struct delayed_work r0s_bt_wake_off;
+	unsigned int r0s_host_wake_edges;
 };
 
 static int qca_regulator_enable(struct qca_serdev *qcadev);
@@ -304,6 +330,88 @@ static void qca_regulator_disable(struct qca_serdev *qcadev);
 static void qca_power_off(struct hci_uart *hu);
 static void qca_controller_memdump(struct work_struct *work);
 static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb);
+
+static void qca_r0s_bt_wake_off_work(struct work_struct *work)
+{
+	struct qca_serdev *qcadev = container_of(to_delayed_work(work),
+						 struct qca_serdev,
+						 r0s_bt_wake_off);
+
+	if (bt_wake == 2)
+		gpiod_set_value_cansleep(qcadev->r0s_bt_wake, 0);
+}
+
+static irqreturn_t qca_r0s_host_wake_irq(int irq, void *data)
+{
+	struct qca_serdev *qcadev = data;
+	int level = gpiod_get_value_cansleep(qcadev->r0s_host_wake);
+
+	qcadev->r0s_host_wake_edges++;
+	if (qcadev->r0s_host_wake_edges <= 50)
+		dev_info(&qcadev->serdev_hu.serdev->dev,
+			 "r0s: HOST_WAKE %d (edge %u)\n", level,
+			 qcadev->r0s_host_wake_edges);
+	return IRQ_HANDLED;
+}
+
+static void qca_r0s_wake_init(struct serdev_device *serdev,
+			      struct qca_serdev *qcadev)
+{
+	struct device *dev = &serdev->dev;
+	int irq, ret;
+
+	INIT_DELAYED_WORK(&qcadev->r0s_bt_wake_off, qca_r0s_bt_wake_off_work);
+
+	if (bt_wake >= 0) {
+		qcadev->r0s_bt_wake = devm_gpiod_get_optional(dev, "r0s,bt-wake",
+							      GPIOD_ASIS);
+		if (IS_ERR(qcadev->r0s_bt_wake)) {
+			dev_warn(dev, "r0s: no BT_WAKE (%ld)\n",
+				 PTR_ERR(qcadev->r0s_bt_wake));
+			qcadev->r0s_bt_wake = NULL;
+		}
+	}
+	if (qcadev->r0s_bt_wake) {
+		gpiod_direction_output(qcadev->r0s_bt_wake, bt_wake == 1);
+		dev_info(dev, "r0s: BT_WAKE driven %d (bt_wake=%d)\n",
+			 bt_wake == 1, bt_wake);
+	}
+
+	if (!log_host_wake)
+		return;
+	qcadev->r0s_host_wake = devm_gpiod_get_optional(dev, "r0s,host-wake",
+							GPIOD_IN);
+	if (IS_ERR_OR_NULL(qcadev->r0s_host_wake)) {
+		dev_warn(dev, "r0s: no HOST_WAKE\n");
+		qcadev->r0s_host_wake = NULL;
+		return;
+	}
+	irq = gpiod_to_irq(qcadev->r0s_host_wake);
+	ret = irq < 0 ? irq :
+	      devm_request_threaded_irq(dev, irq, NULL, qca_r0s_host_wake_irq,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+					IRQF_ONESHOT, "r0s-bt-host-wake", qcadev);
+	dev_info(dev, "r0s: HOST_WAKE %d, edge logging %s (%d)\n",
+		 gpiod_get_value_cansleep(qcadev->r0s_host_wake),
+		 ret ? "off" : "on", ret);
+}
+
+static void qca_r0s_wake_log(struct hci_uart *hu, const char *when)
+{
+	struct qca_serdev *qcadev;
+
+	if (!hu->serdev)
+		return;
+	qcadev = serdev_device_get_drvdata(hu->serdev);
+	if (!qcadev->r0s_bt_wake && !qcadev->r0s_host_wake)
+		return;
+	bt_dev_info(hu->hdev, "r0s: %s: BT_WAKE %d, HOST_WAKE %d (%u edges)", when,
+		    qcadev->r0s_bt_wake ?
+		    gpiod_get_value_cansleep(qcadev->r0s_bt_wake) : -1,
+		    qcadev->r0s_host_wake ?
+		    gpiod_get_value_cansleep(qcadev->r0s_host_wake) : -1,
+		    qcadev->r0s_host_wake_edges);
+}
 
 static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
 {
@@ -972,6 +1080,15 @@ static int qca_enqueue(struct hci_uart *hu, struct sk_buff *skb)
 
 	BT_DBG("hu %p qca enq skb %p tx_ibs_state %d", hu, skb,
 	       qca->tx_ibs_state);
+
+	if (bt_wake == 2 && hu->serdev) {
+		struct qca_serdev *qsd = serdev_device_get_drvdata(hu->serdev);
+
+		if (qsd->r0s_bt_wake) {
+			gpiod_set_value(qsd->r0s_bt_wake, 1);
+			mod_delayed_work(system_wq, &qsd->r0s_bt_wake_off, HZ);
+		}
+	}
 
 	if (test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
 		/* As SSR is in progress, ignore the packets */
@@ -2133,6 +2250,8 @@ retry:
 	if (ret)
 		goto out;
 
+	qca_r0s_wake_log(hu, "after power-on");
+
 	if (cold_cycle_ms && (!retries || cold_cycle_retries) && hu->serdev)
 		bt_dev_info(hdev, "r0s cold cycle: CTS %d after power-on",
 			    serdev_device_get_cts(hu->serdev));
@@ -2219,6 +2338,8 @@ retry:
 	}
 
 out:
+	if (ret)
+		qca_r0s_wake_log(hu, "setup failed");
 	if (ret) {
 		qca_power_off(hu);
 
@@ -2581,6 +2702,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	qcadev->serdev_hu.serdev = serdev;
 	data = device_get_match_data(&serdev->dev);
 	serdev_device_set_drvdata(serdev, qcadev);
+	qca_r0s_wake_init(serdev, qcadev);
 	device_property_read_string_array(&serdev->dev, "firmware-name",
 					 qcadev->firmware_name, ARRAY_SIZE(qcadev->firmware_name));
 	device_property_read_u32(&serdev->dev, "max-speed",
@@ -2751,6 +2873,8 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 {
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct qca_power *power = qcadev->bt_power;
+
+	cancel_delayed_work_sync(&qcadev->r0s_bt_wake_off);
 
 	switch (qcadev->btsoc_type) {
 	case QCA_WCN3988:

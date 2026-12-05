@@ -544,6 +544,18 @@ module_param_named(nvm_stock_sleep, qca_nvm_stock_sleep, bool, 0644);
 MODULE_PARM_DESC(nvm_stock_sleep,
 		 "NVM tag 27 as the stock HAL writes it: out-of-band sleep on chip GPIOs 9/8 (bring-up)");
 
+/*
+ * Bring-up, runs 6A-9C: after the patch download the controller answers
+ * the EDL version read but answers board ID (0x23) and build info (0x20)
+ * with status 0x10 at once, and ignores HCI_Reset. pre_patch_probe=1 sends
+ * the same commands (board ID, build info, HCI_Read_Local_Version) before
+ * the download, to tell whether the ROM answers them at all.
+ */
+static bool qca_pre_patch_probe;
+module_param_named(pre_patch_probe, qca_pre_patch_probe, bool, 0644);
+MODULE_PARM_DESC(pre_patch_probe,
+		 "before the patch download, send board ID, build info and HCI_Read_Local_Version (bring-up)");
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -1413,6 +1425,23 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	else if (soc_type == QCA_WCN6855 && qca_patch_config >= 0)
 		/* Bring-up: the outcome is logged, the download goes on */
 		qca_send_patch_config_val(hdev, qca_patch_config);
+
+	if (qca_pre_patch_probe) {
+		static const u8 build_info[] = { EDL_GET_BUILD_INFO_CMD };
+		u16 bid = 0;
+		int e;
+
+		WRITE_ONCE(qca_r0s_watch_events, true);
+		e = qca_read_fw_board_id(hdev, &bid);
+		WRITE_ONCE(qca_r0s_watch_events, false);
+		bt_dev_info(hdev, "QCA r0s: before the patch: board ID read %d, 0x%04x",
+			    e, bid);
+		qca_r0s_stock_cmd(hdev, "GetBuildInfoReq before the patch",
+				  EDL_PATCH_CMD_OPCODE, build_info,
+				  sizeof(build_info));
+		qca_r0s_stock_cmd(hdev, "HCI_Read_Local_Version before the patch",
+				  HCI_OP_READ_LOCAL_VERSION, NULL, 0);
+	}
 
 	if (qca_rampatch_override && *qca_rampatch_override) {
 		bt_dev_info(hdev, "QCA r0s: patch file qca/%s (module parameter)",

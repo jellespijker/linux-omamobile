@@ -1475,6 +1475,15 @@
 					vddrfa1p7-supply = <&vreg_pmu_rfa_1p7>;
 
 					max-speed = <115200>;
+
+					/*
+					 * Bring-up only (hci_qca bt_wake and
+					 * log_host_wake parameters): stock
+					 * bt_qca6490 "gpios" 1 and 2, both
+					 * active high in btpower.c.
+					 */
+					r0s,bt-wake-gpios = <&gpc8 1 GPIO_ACTIVE_HIGH>;
+					r0s,host-wake-gpios = <&gpa0 3 GPIO_ACTIVE_HIGH>;
 				};
 			};
 		};
