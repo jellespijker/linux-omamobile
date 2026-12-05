@@ -1074,8 +1074,13 @@ static int kgnss_ioctl_fault(struct kgnss *g, unsigned long arg)
 	reinit_completion(&g->fault_cmpl);
 	kgnss_mbox_ring(g, KGNSS_INT_REQ_FAULT_INFO);
 	if (!wait_for_completion_timeout(&g->fault_cmpl, msecs_to_jiffies(1000))) {
-		dev_err(g->dev, "fault info request timed out\n");
-		return -EIO;
+		/*
+		 * The stock ioctl returns 0 here (no dump), not an error: the
+		 * core only answers once its patch runs, and the daemon asks
+		 * after every failed code load.
+		 */
+		dev_err(g->dev, "fault info request timed out, no dump\n");
+		return 0;
 	}
 	size = kgnss_sr_get(g, KGNSS_BCMD_CTRL3);
 	dev_info(g->dev, "fault info: %#x bytes\n", size);
