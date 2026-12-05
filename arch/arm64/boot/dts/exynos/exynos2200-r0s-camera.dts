@@ -116,9 +116,30 @@
  * D_TZPC_CSIS (pd_allcsis need_smc 0x17010204 minus 0x204). The S2MPU
  * fault interrupts are those of instances 4-6, CSIS_D0..D2, of the stock
  * s2mpu node (base0.dts:9547-9554: SPI 0x123, 0x127, 0x12b).
+ *
+ * pd_csis's stock parent is pd_nocl1c@15861a80 (cal_id 0xb1380002,
+ * need_smc 0x1a610204, cmu_id 0x1a600000, base0.dts:12082-12090), the
+ * camera blocks' bus, which the bootloader leaves off (C2 pre: PMU 0x1a84
+ * = 0): CMU_NOCL1C, SYSREG_NOCL1C (nocl1c_cmu_init's 0x1a620000) and
+ * D_TZPC_NOCL1C (need_smc minus 0x204).
  */
 / {
 	soc@0 {
+		cmu_nocl1c: syscon@1a600000 {
+			compatible = "samsung,exynos2200-nocl1c-cmu", "syscon";
+			reg = <0x1a600000 0x8000>;
+		};
+
+		dtzpc_nocl1c: dtzpc@1a610000 {
+			compatible = "samsung,exynos2200-dtzpc";
+			reg = <0x1a610000 0x1000>;
+		};
+
+		syscon_nocl1c: syscon@1a620000 {
+			compatible = "samsung,exynos2200-nocl1c-sysreg", "syscon";
+			reg = <0x1a620000 0x10000>;
+		};
+
 		cmu_csis: syscon@17000000 {
 			compatible = "samsung,exynos2200-csis-cmu", "syscon";
 			reg = <0x17000000 0x8000>;
@@ -142,11 +163,22 @@
 };
 
 &pmu_system_controller {
+	pd_nocl1c: power-domain@1a80 {
+		compatible = "samsung,exynos2200-nocl1c-pd";
+		reg = <0x1a80 0x20>;
+		#power-domain-cells = <0>;
+		label = "nocl1c";
+		samsung,dtzpc = <&dtzpc_nocl1c>;
+		samsung,cmu-syscon = <&cmu_nocl1c>;
+		samsung,sysreg = <&syscon_nocl1c>;
+	};
+
 	pd_csis: power-domain@1f00 {
 		compatible = "samsung,exynos2200-csis-pd";
 		reg = <0x1f00 0x20>;
 		#power-domain-cells = <0>;
 		label = "csis";
+		power-domains = <&pd_nocl1c>;
 	};
 
 	pd_allcsis: power-domain@2000 {

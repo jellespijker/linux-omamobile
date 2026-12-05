@@ -8,11 +8,12 @@
  * by the IMX374 driver, and the front link: DC-PHY, CSIS0 and CSIS WDMA
  * context 0 (exynos2200-r0s-csis.dtsi).
  *
- *  - hsi2c_7 keeps its pads in the I2C function (stock on_i2c state) all
- *    the time: the sensor driver does not switch the bus's pads. While the
- *    sensor is off the internal pull-ups (stock hsi2c7_bus, pud 3) then
- *    feed its unpowered I/O a few microamps, which stock avoids by
- *    switching to hsi2c7_bus_in.
+ *  - hsi2c_7 keeps the stock pad states of exynos2200-r0s-camera.dts:
+ *    inputs without pull while the sensor is off ("default"/"off_i2c"),
+ *    the I2C function only once its rails are up ("on_i2c", stock
+ *    scenario_normal_on 50). The sensor driver switches them, as stock's
+ *    is_i2c_pin_control() does. With the pads in the I2C function from
+ *    boot (first C2 run) the controller timed out on the first transfer.
  *  - The MCLK0 pad: "init" and "sleep" the output pulled down (stock
  *    pin1, sensor_mclk0_out), "default" the CIS_CLK0 function (stock
  *    pin2, sensor_mclk0_fn); the driver selects them around the clock.
@@ -32,11 +33,6 @@
 /delete-node/ &camtest;
 
 &hsi2c_7 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&hsi2c7_bus>;
-	/delete-property/ pinctrl-1;
-	/delete-property/ pinctrl-2;
-
 	imx374: camera@10 {
 		compatible = "sony,imx374";
 		reg = <0x10>;
