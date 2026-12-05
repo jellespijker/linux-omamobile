@@ -16,7 +16,13 @@
  * read-only (require_ro=0 overrides that). The test runs inside insmod;
  * it returns 0 when every read succeeded and matched, -EIO otherwise.
  *
- *   insmod ufs-exynos-dmatest.ko dev=/dev/disk/by-partlabel/super zone=high mb=1024
+ * A system bus fatal error makes the UFS core reset the host and requeue the
+ * request, so the read usually still succeeds. Each read therefore also
+ * notes the host's fatal error count (ufs_stats UFS_EVT_FATAL_ERR) before
+ * and after, and the summary gives, per 16 MiB of physical memory, how many
+ * reads met one. phys_min/phys_max restrict the buffers to a range.
+ *
+ *   insmod ufs-exynos-dmatest.ko dev=/dev/sda30 zone=low phys_min=0xb6000000
  */
 
 #include <linux/bio.h>
@@ -32,6 +38,9 @@
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/vmalloc.h>
+#include <scsi/scsi_device.h>
+#include <scsi/scsi_host.h>
+#include <ufs/ufshcd.h>
 
 static char *dev;
 module_param(dev, charp, 0444);
@@ -65,6 +74,18 @@ static bool stop_on_error = true;
 module_param(stop_on_error, bool, 0444);
 MODULE_PARM_DESC(stop_on_error, "Stop at the first failed read");
 
+static unsigned long long phys_min;
+module_param(phys_min, ullong, 0444);
+MODULE_PARM_DESC(phys_min, "Only use buffers at or above this physical address");
+
+static unsigned long long phys_max;
+module_param(phys_max, ullong, 0444);
+MODULE_PARM_DESC(phys_max, "Only use buffers below this physical address (0: no limit)");
+
+static unsigned int slow_ms = 100;
+module_param(slow_ms, uint, 0444);
+MODULE_PARM_DESC(slow_ms, "Report reads that take longer than this, in ms (host resets and retries)");
+
 static bool require_ro = true;
 module_param(require_ro, bool, 0444);
 MODULE_PARM_DESC(require_ro, "Refuse a block device that is not read-only");
@@ -80,7 +101,17 @@ struct dmatest {
 	u32 *crc;
 	sector_t start, end;	/* sectors read: [start, end) */
 	unsigned int errors, mismatches;
+	/* The UFS host behind the device, for its fatal error count */
+	struct ufs_hba *hba;
+	unsigned int sbfes_chunks, slow_chunks;
+	/* Per 16 MiB of physical address space: chunks read, with SBFES, slow */
+	struct dmatest_bucket {
+		u32 chunks, sbfes, slow, max_ms;
+	} *bucket;
+	unsigned int nbuckets;
 };
+
+#define DMATEST_BUCKET_SHIFT	24
 
 static int dmatest_cmp_pfn(const void *a, const void *b)
 {
@@ -93,6 +124,9 @@ static int dmatest_cmp_pfn(const void *a, const void *b)
 static bool dmatest_wanted(struct page *page, enum dmatest_zone z)
 {
 	phys_addr_t pa = page_to_phys(page);
+
+	if (pa < phys_min || (phys_max && pa + PAGE_SIZE > phys_max))
+		return false;
 
 	switch (z) {
 	case DMATEST_LOW:
@@ -108,7 +142,8 @@ static bool dmatest_wanted(struct page *page, enum dmatest_zone z)
 static int dmatest_alloc(struct dmatest *t, unsigned int want, enum dmatest_zone z)
 {
 	gfp_t gfp = GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY;
-	unsigned int tries = 2 * want + 1024;
+	unsigned long tries = 8UL * want + 65536;
+	unsigned long n = 0;
 	LIST_HEAD(rejected);
 	struct page *page, *tmp;
 
@@ -121,6 +156,10 @@ static int dmatest_alloc(struct dmatest *t, unsigned int want, enum dmatest_zone
 
 	while (t->npages < want && tries--) {
 		if (fatal_signal_pending(current))
+			break;
+		/* Rejected pages are held too: stop before memory runs short */
+		if (!(++n % 4096) &&
+		    si_mem_available() < ((long)min_free_mb << (20 - PAGE_SHIFT)))
 			break;
 		page = alloc_page(gfp);
 		if (!page)
@@ -149,6 +188,7 @@ static void dmatest_free(struct dmatest *t)
 		__free_page(t->pages[i]);
 	kvfree(t->pages);
 	kvfree(t->crc);
+	kvfree(t->bucket);
 }
 
 /* The page that buffer @i of chunk @c uses in pass @pass */
@@ -186,51 +226,124 @@ static void dmatest_log_chunk(struct dmatest *t, unsigned int pass,
 	}
 }
 
+static u64 dmatest_fatal_count(struct dmatest *t)
+{
+	return t->hba ? READ_ONCE(t->hba->ufs_stats.event[UFS_EVT_FATAL_ERR].cnt) : 0;
+}
+
+/* Read @c's sectors into the pages pass @pass uses for it; checksum them */
+static int dmatest_read_chunk(struct dmatest *t, unsigned int pass,
+			      unsigned int c, sector_t sector, u32 *crcp)
+{
+	struct bio *bio;
+	unsigned int i;
+	u32 crc = ~0U;
+	int ret;
+
+	bio = bio_alloc(t->bdev, t->per_bio, REQ_OP_READ, GFP_KERNEL);
+	bio->bi_iter.bi_sector = sector;
+	for (i = 0; i < t->per_bio; i++) {
+		struct page *p = dmatest_page(t, pass, c, i);
+
+		/* A pattern, so that a read that writes nothing shows */
+		memset_page(p, 0, 0xa5, PAGE_SIZE);
+		__bio_add_page(bio, p, PAGE_SIZE, 0);
+	}
+	ret = submit_bio_wait(bio);
+	bio_put(bio);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < t->per_bio; i++) {
+		void *va = kmap_local_page(dmatest_page(t, pass, c, i));
+
+		crc = crc32_le(crc, va, PAGE_SIZE);
+		kunmap_local(va);
+	}
+	*crcp = crc;
+	return 0;
+}
+
+static void dmatest_account(struct dmatest *t, unsigned int pass,
+			    unsigned int c, bool sbfes, u32 ms)
+{
+	phys_addr_t lo = page_to_phys(dmatest_page(t, pass, c, 0));
+	unsigned int i;
+
+	for (i = 1; i < t->per_bio; i++)
+		lo = min(lo, page_to_phys(dmatest_page(t, pass, c, i)));
+	i = lo >> DMATEST_BUCKET_SHIFT;
+	if (!t->bucket || i >= t->nbuckets)
+		return;
+	t->bucket[i].chunks++;
+	if (sbfes)
+		t->bucket[i].sbfes++;
+	if (ms > slow_ms)
+		t->bucket[i].slow++;
+	t->bucket[i].max_ms = max(t->bucket[i].max_ms, ms);
+}
+
 static int dmatest_pass(struct dmatest *t, unsigned int pass)
 {
 	sector_t sector = t->start;
-	unsigned int c, i;
+	unsigned int c;
 	u64 bytes = 0;
 	ktime_t t0 = ktime_get();
 
 	for (c = 0; c < t->nchunks; c++) {
-		struct bio *bio;
-		u32 crc = ~0U;
+		u64 f0 = dmatest_fatal_count(t), nf;
+		ktime_t c0 = ktime_get();
+		u32 crc = 0, ms;
 		int ret;
 
 		if (fatal_signal_pending(current))
 			return -EINTR;
 
-		bio = bio_alloc(t->bdev, t->per_bio, REQ_OP_READ, GFP_KERNEL);
-		bio->bi_iter.bi_sector = sector;
-		for (i = 0; i < t->per_bio; i++) {
-			struct page *p = dmatest_page(t, pass, c, i);
+		ret = dmatest_read_chunk(t, pass, c, sector, &crc);
+		ms = ktime_ms_delta(ktime_get(), c0);
+		nf = dmatest_fatal_count(t) - f0;
+		dmatest_account(t, pass, c, nf, ms);
+		if (nf || ms > slow_ms) {
+			if (nf)
+				t->sbfes_chunks++;
+			else
+				t->slow_chunks++;
+			/* The first few in full, then a line each */
+			if (t->sbfes_chunks + t->slow_chunks <= 4) {
+				dmatest_log_chunk(t, pass, c, sector,
+						  nf ? "HOST FATAL ERRORS" : "SLOW", (int)nf);
+			} else {
+				phys_addr_t pa = page_to_phys(dmatest_page(t, pass, c, 0));
 
-			/* A pattern, so that a read that writes nothing shows */
-			memset_page(p, 0, 0xa5, PAGE_SIZE);
-			__bio_add_page(bio, p, PAGE_SIZE, 0);
+				pr_err("ufs-dmatest: pass %u chunk %u: %llu fatal errors, %u ms, first buffer %pa\n",
+				       pass, c, nf, ms, &pa);
+			}
 		}
-		ret = submit_bio_wait(bio);
-		bio_put(bio);
 
 		if (ret) {
 			t->errors++;
 			dmatest_log_chunk(t, pass, c, sector, "READ ERROR", ret);
 			if (stop_on_error)
 				return ret;
+		} else if (pass == 0) {
+			t->crc[c] = crc;
+			bytes += (u64)t->per_bio << PAGE_SHIFT;
 		} else {
-			for (i = 0; i < t->per_bio; i++) {
-				void *va = kmap_local_page(dmatest_page(t, pass, c, i));
+			if (t->crc[c] != crc) {
+				u32 again = 0;
+				int r2;
 
-				crc = crc32_le(crc, va, PAGE_SIZE);
-				kunmap_local(va);
-			}
-			if (pass == 0) {
-				t->crc[c] = crc;
-			} else if (t->crc[c] != crc) {
 				t->mismatches++;
 				dmatest_log_chunk(t, pass, c, sector,
 						  "DATA MISMATCH", 0);
+				/* Which pass was wrong: read once more into pass 0's pages */
+				r2 = dmatest_read_chunk(t, 0, c, sector, &again);
+				pr_err("ufs-dmatest: pass %u chunk %u: crc pass 0 %08x, pass %u %08x, re-read into pass 0 buffers %08x (%d): %s\n",
+				       pass, c, t->crc[c], pass, crc, again, r2,
+				       r2 ? "re-read failed" :
+				       again == t->crc[c] ? "THIS pass got wrong data" :
+				       again == crc ? "PASS 0 got wrong data" :
+				       "all three differ");
 				if (stop_on_error)
 					return -EIO;
 			}
@@ -243,10 +356,28 @@ static int dmatest_pass(struct dmatest *t, unsigned int pass)
 		cond_resched();
 	}
 
-	pr_info("ufs-dmatest: pass %u: %llu MiB in %lld ms, %u errors, %u mismatches\n",
+	pr_info("ufs-dmatest: pass %u: %llu MiB in %lld ms, %u errors, %u mismatches, %u chunks with host fatal errors, %u slow\n",
 		pass, bytes >> 20, ktime_ms_delta(ktime_get(), t0), t->errors,
-		t->mismatches);
+		t->mismatches, t->sbfes_chunks, t->slow_chunks);
 	return 0;
+}
+
+/* Chunks per 16 MiB of physical memory, with host fatal errors and slow ones */
+static void dmatest_bucket_report(struct dmatest *t)
+{
+	unsigned int i;
+
+	if (!t->bucket)
+		return;
+	for (i = 0; i < t->nbuckets; i++) {
+		const struct dmatest_bucket *b = &t->bucket[i];
+
+		if (!b->chunks)
+			continue;
+		pr_info("ufs-dmatest: region [%#011llx +16M): %u chunks, %u with host fatal errors, %u slow, max %u ms%s\n",
+			(u64)i << DMATEST_BUCKET_SHIFT, b->chunks, b->sbfes,
+			b->slow, b->max_ms, b->sbfes ? "  <<<" : "");
+	}
 }
 
 static void dmatest_histogram(struct dmatest *t)
@@ -266,6 +397,22 @@ static void dmatest_histogram(struct dmatest *t)
 		if (bucket[i])
 			pr_info("ufs-dmatest:   [%#011llx-%#011llx): %u pages\n",
 				(u64)i << 29, (u64)(i + 1) << 29, bucket[i]);
+}
+
+/*
+ * The UFS host behind @bdev, if the disk is a SCSI disk on ufshcd: its fatal
+ * error count tells which read met a system bus fatal error even when the
+ * SCSI layer retried it to success.
+ */
+static struct ufs_hba *dmatest_find_hba(struct block_device *bdev)
+{
+	struct scsi_device *sdev = bdev->bd_disk->queue->queuedata;
+
+	if (strncmp(bdev->bd_disk->disk_name, "sd", 2) || !sdev ||
+	    !sdev->host || !sdev->host->hostt->proc_name ||
+	    strcmp(sdev->host->hostt->proc_name, UFSHCD))
+		return NULL;
+	return shost_priv(sdev->host);
 }
 
 static int __init dmatest_init(void)
@@ -307,6 +454,11 @@ static int __init dmatest_init(void)
 		goto out_put;
 	}
 
+	t.hba = dmatest_find_hba(t.bdev);
+	if (!t.hba)
+		pr_warn("ufs-dmatest: %s is not on a UFS host: no fatal error attribution\n",
+			dev);
+
 	nr = bdev_nr_sectors(t.bdev);
 	t.start = (sector_t)offset_mb << (20 - SECTOR_SHIFT);
 	if (t.start >= nr)
@@ -332,6 +484,8 @@ static int __init dmatest_init(void)
 		ret = -ENOMEM;
 		goto out_free;
 	}
+	t.nbuckets = (page_to_phys(t.pages[t.npages - 1]) >> DMATEST_BUCKET_SHIFT) + 1;
+	t.bucket = kvcalloc(t.nbuckets, sizeof(*t.bucket), GFP_KERNEL);
 	t.crc = kvcalloc(t.nchunks, sizeof(*t.crc), GFP_KERNEL);
 	if (!t.crc) {
 		ret = -ENOMEM;
@@ -345,6 +499,9 @@ static int __init dmatest_init(void)
 		(unsigned long long)(nr >> (20 - SECTOR_SHIFT)), zone,
 		t.npages, t.npages >> (20 - PAGE_SHIFT), mb, avail_mb, &lo, &hi,
 		bio_kb, (unsigned long long)t.start);
+	if (phys_min || phys_max)
+		pr_info("ufs-dmatest: buffers limited to [%#llx-%#llx)\n",
+			phys_min, phys_max);
 	dmatest_histogram(&t);
 
 	for (pass = 0; pass < max(passes, 1U); pass++) {
@@ -353,10 +510,12 @@ static int __init dmatest_init(void)
 			break;
 	}
 
-	pr_info("ufs-dmatest: %s: %u errors, %u mismatches%s\n",
-		(t.errors || t.mismatches || ret) ? "FAIL" : "PASS", t.errors,
-		t.mismatches, ret == -EINTR ? " (interrupted)" : "");
-	if (!ret && (t.errors || t.mismatches))
+	dmatest_bucket_report(&t);
+	pr_info("ufs-dmatest: %s: %u errors, %u mismatches, %u chunks with host fatal errors, %u slow%s\n",
+		(t.errors || t.mismatches || t.sbfes_chunks || ret) ? "FAIL" : "PASS",
+		t.errors, t.mismatches, t.sbfes_chunks, t.slow_chunks,
+		ret == -EINTR ? " (interrupted)" : "");
+	if (!ret && (t.errors || t.mismatches || t.sbfes_chunks))
 		ret = -EIO;
 
 out_free:

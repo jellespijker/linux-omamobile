@@ -53,10 +53,18 @@ module_param_named(coherent, e2200_coherent, int, 0444);
 MODULE_PARM_DESC(coherent,
 		 "Exynos 2200: 0 = non-coherent DMA with the sysreg shareability bits cleared; -1 = as the device tree says");
 
+/* The Exynos 2200 host, for the run-time wlu switch */
+static struct exynos_ufs *e2200_host;
+
 static bool e2200_wlu = true;
-module_param_named(wlu, e2200_wlu, bool, 0444);
+static int e2200_wlu_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops e2200_wlu_ops = {
+	.set = e2200_wlu_set,
+	.get = param_get_bool,
+};
+module_param_cb(wlu, &e2200_wlu_ops, &e2200_wlu, 0644);
 MODULE_PARM_DESC(wlu,
-		 "Exynos 2200: use AXI WriteLineUnique for device-to-memory writes (stock: on)");
+		 "Exynos 2200: use AXI WriteLineUnique for device-to-memory writes (stock: on); writable at run time");
 
 static unsigned int e2200_sbfes_dumps = 4;
 module_param_named(sbfes_dumps, e2200_sbfes_dumps, uint, 0644);
@@ -1903,6 +1911,9 @@ static void exynos_ufs_exit(struct ufs_hba *hba)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
 
+	if (READ_ONCE(e2200_host) == ufs)
+		WRITE_ONCE(e2200_host, NULL);
+
 	phy_power_off(ufs->phy);
 	phy_exit(ufs->phy);
 }
@@ -2610,6 +2621,7 @@ static int exynos2200_ufs_drv_init(struct exynos_ufs *ufs)
 
 	ufs->dma_track = true;
 	ufs->dma_bits = e2200_dma_bits;
+	WRITE_ONCE(e2200_host, ufs);
 
 	if (e2200_coherent == 0 && dev_is_dma_coherent(dev)) {
 		/*
@@ -2633,6 +2645,46 @@ static int exynos2200_ufs_drv_init(struct exynos_ufs *ufs)
 	return ret;
 }
 
+static void exynos2200_ufs_write_wlu(struct exynos_ufs *ufs)
+{
+	hci_writel(ufs, (e2200_wlu ? WLU_EN : 0) | WLU_BURST_LEN(3),
+		   HCI_AXIDMA_RWDATA_BURST_LEN);
+}
+
+/*
+ * Change WriteLineUnique with no request in the host: stop the queues, wait
+ * for the doorbell to drain (at most a second), write, restart.
+ */
+static int e2200_wlu_set(const char *val, const struct kernel_param *kp)
+{
+	struct exynos_ufs *ufs = READ_ONCE(e2200_host);
+	struct ufs_hba *hba;
+	unsigned long deadline;
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret || !ufs)
+		return ret;
+
+	hba = ufs->hba;
+	blk_mq_quiesce_tagset(&hba->host->tag_set);
+	deadline = jiffies + HZ;
+	while (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &&
+	       time_before(jiffies, deadline))
+		usleep_range(100, 200);
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL)) {
+		ret = -EBUSY;
+	} else {
+		exynos2200_ufs_write_wlu(ufs);
+	}
+	blk_mq_unquiesce_tagset(&hba->host->tag_set);
+
+	dev_info(hba->dev, "WriteLineUnique %s: AXIDMA_RWDATA_BURST_LEN %#x (%d)\n",
+		 str_on_off(e2200_wlu),
+		 hci_readl(ufs, HCI_AXIDMA_RWDATA_BURST_LEN), ret);
+	return ret;
+}
+
 static int exynos2200_ufs_post_link(struct exynos_ufs *ufs)
 {
 	int ret = zumapro_ufs_post_link(ufs);
@@ -2644,7 +2696,7 @@ static int exynos2200_ufs_post_link(struct exynos_ufs *ufs)
 	 * WriteLineUnique.
 	 */
 	if (!ret && !e2200_wlu)
-		hci_writel(ufs, WLU_BURST_LEN(3), HCI_AXIDMA_RWDATA_BURST_LEN);
+		exynos2200_ufs_write_wlu(ufs);
 	return ret;
 }
 
