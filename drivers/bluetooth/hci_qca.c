@@ -153,9 +153,10 @@ MODULE_PARM_DESC(log_host_wake, "Log HOST_WAKE edges (bring-up)");
  * one; for this SoC it skips the Command Complete, persist.vendor.bt_uart.
  * skipcc defaults to 1). Logs what arrives.
  */
-static bool stock_baud_switch;
-module_param(stock_baud_switch, bool, 0644);
-MODULE_PARM_DESC(stock_baud_switch, "After the speed change, wait for the controller's vendor event as stock does (bring-up)");
+static unsigned int stock_baud_switch;
+module_param(stock_baud_switch, uint, 0644);
+MODULE_PARM_DESC(stock_baud_switch,
+		 "1: after the speed change wait for the vendor event; 2: also do the change itself as stock (bring-up)");
 
 /* Bring-up: log every in-band sleep byte received from the controller */
 static bool log_ibs;
@@ -1699,6 +1700,71 @@ static int qca_check_speeds(struct hci_uart *hu)
 	return 0;
 }
 
+/*
+ * stock_baud_switch=2: the speed change exactly as the stock HAL's
+ * SetBaudRateReq. With runs stockseq-1/2 (2026-12-05) the driver's own
+ * sequence left the controller silent with its RTS off: it clears the
+ * host's RTS and turns flow control off before 0xfc48, waits 1-10 ms
+ * after the command has left, and only then switches the host, so the
+ * controller's vendor event, sent at the new speed at once, met a host
+ * still at 115200 (one stray byte per attempt in the rx counter, no
+ * framing error). Stock only clears CRTSCTS (RTS stays asserted), writes
+ * the command, drains, switches the host at once, sets CRTSCTS again,
+ * sleeps 20 ms and reads the vendor event.
+ */
+static int qca_r0s_stock_set_speed(struct hci_uart *hu, unsigned int speed)
+{
+	struct qca_data *qca = hu->priv;
+	u8 code = qca_get_baudrate_value(speed);
+	u8 cmd[] = { 0x01, 0x48, 0xfc, 0x01, code };
+	struct qca_serdev *qcadev = serdev_device_get_drvdata(hu->serdev);
+	struct sk_buff *skb;
+	unsigned long end;
+	bool cts_before;
+
+	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, cmd, sizeof(cmd));
+	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
+
+	/* BT_WAKE up for the command, as stock's serial wake hook does */
+	if (bt_wake == 2 && qcadev->r0s_bt_wake) {
+		gpiod_set_value_cansleep(qcadev->r0s_bt_wake, 1);
+		mod_delayed_work(system_wq, &qcadev->r0s_bt_wake_off, HZ);
+	}
+
+	cts_before = serdev_device_get_cts(hu->serdev);
+	serdev_device_set_flow_control(hu->serdev, false);
+
+	skb_queue_tail(&qca->txq, skb);
+	hci_uart_tx_wakeup(hu);
+	while (!skb_queue_empty(&qca->txq))
+		usleep_range(100, 200);
+	serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
+
+	host_set_baudrate(hu, speed);
+	serdev_device_set_flow_control(hu->serdev, true);
+
+	bt_dev_info(hu->hdev, "r0s: stock speed change to %u (code 0x%02x): CTS %d before, %d after the switch",
+		    speed, code, cts_before, serdev_device_get_cts(hu->serdev));
+
+	WRITE_ONCE(qca_r0s_vse_seen, false);
+	WRITE_ONCE(qca_r0s_watch_events, true);
+	msleep(20);
+	end = jiffies + msecs_to_jiffies(500);
+	while (time_before(jiffies, end) && !READ_ONCE(qca_r0s_vse_seen))
+		usleep_range(5000, 10000);
+	WRITE_ONCE(qca_r0s_watch_events, false);
+
+	bt_dev_info(hu->hdev, "r0s: stock speed change: %s; CTS %d",
+		    READ_ONCE(qca_r0s_vse_seen) ?
+		    "vendor event seen at the new speed" :
+		    "no vendor event within 520 ms",
+		    serdev_device_get_cts(hu->serdev));
+	return 0;
+}
+
 static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 {
 	unsigned int speed, qca_baudrate;
@@ -1715,6 +1781,9 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		speed = qca_get_speed(hu, QCA_OPER_SPEED);
 		if (!speed)
 			return 0;
+
+		if (stock_baud_switch == 2 && hu->serdev)
+			return qca_r0s_stock_set_speed(hu, speed);
 
 		/* Disable flow control for wcn3990 to deassert RTS while
 		 * changing the baudrate of chip and host.
