@@ -2707,6 +2707,49 @@ static int gs201_csis_scan_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(gs201_csis_scan);
 
+/*
+ * The link's status, read only, by the vendor's register names and fields
+ * (csi/is-hw-csi-v8_0.h csi_regs[] and csi_fields[]): whether the D-PHY
+ * lanes leave the stop state (LP-11) for HS, the error sources, the frame
+ * counter. Meant to be sampled while streaming.
+ */
+static int gs201_csis_status_show(struct seq_file *s, void *unused)
+{
+	struct gs201_csis *csis = s->private;
+	static const struct { u32 reg; const char *name; } regs[] = {
+		{ 0x000, "CSIS_VERSION" }, { 0x004, "CSIS_CMN_CTRL" },
+		{ 0x010, "CSIS_INT_MSK0" }, { 0x014, "CSIS_INT_SRC0" },
+		{ 0x018, "CSIS_INT_MSK1" }, { 0x01c, "CSIS_INT_SRC1" },
+		{ 0x020, "FS_INT_MSK" }, { 0x024, "FS_INT_SRC" },
+		{ 0x028, "FE_INT_MSK" }, { 0x02c, "FE_INT_SRC" },
+		{ 0x040, "ISP_CONFIG_CH0" }, { 0x044, "ISP_RESOL_CH0" },
+		{ 0x048, "ISP_SYNC_CH0" }, { 0x500, "FRM_CNT_CH0" },
+		{ 0x700, "PHY_STATUS" }, { 0x704, "PHY_CMN_CTRL" },
+	};
+	unsigned int i;
+	u32 st, src0;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		seq_printf(s, "0x%03x %-16s 0x%08x\n", regs[i].reg, regs[i].name,
+			   link_read(csis, regs[i].reg));
+
+	st = link_read(csis, 0x700);
+	seq_printf(s, "PHY_STATUS: STOPSTATECLK %u ULPSCLK %u STOPSTATEDAT 0x%x ULPSDAT 0x%x\n",
+		   st & 1, (st >> 1) & 1, (st >> 4) & 0xf, (st >> 8) & 0xf);
+	src0 = link_read(csis, CSIS_INT_SRC0);
+	seq_printf(s, "INT_SRC0: ERR_ID %u ERR_CRC %u ERR_ECC %u ERR_WRONG_CFG %u ERR_OVER %u ERR_CRC_PH %u MAL_CRC %u ERR_SKEW %u ERR_DESKEW_OVER %u RXINVALIDCODEHS 0x%x ERR_SOT_HS 0x%x ERRSOTSYNCHS 0x%x PHY_TIMING_ERR %u\n",
+		   src0 & 1, (src0 >> 1) & 1, (src0 >> 2) & 1, (src0 >> 3) & 1,
+		   (src0 >> 4) & 1, (src0 >> 5) & 1, (src0 >> 6) & 1,
+		   (src0 >> 7) & 1, (src0 >> 8) & 1, (src0 >> 12) & 0xf,
+		   (src0 >> 16) & 0xf, (src0 >> 20) & 0xf, (src0 >> 24) & 1);
+	seq_printf(s, "stats: frame_start %u frame_end %u link_irqs %u\n",
+		   csis->stats.frame_start, csis->stats.frame_end,
+		   csis->stats.link_irqs);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(gs201_csis_status);
+
 /* -----------------------------------------------------------------------------
  * Async: the sensor
  */
@@ -3103,6 +3146,8 @@ no_wdma:
 			    &gs201_csis_regs_fops);
 	debugfs_create_file("scan", 0400, csis->debugfs, csis,
 			    &gs201_csis_scan_fops);
+	debugfs_create_file("status", 0400, csis->debugfs, csis,
+			    &gs201_csis_status_fops);
 
 	/*
 	 * Exynos 2200: the link's version (0x08000000 for CSIS v8.0). The
