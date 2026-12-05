@@ -75,6 +75,8 @@
 #define S5KGN3_REG_MODEL_ID		CCI_REG16(0x0000)	/* log_gn3 "model_id" */
 #define S5KGN3_REG_REVISION		CCI_REG16(0x0002)	/* stock rev_reg */
 #define S5KGN3_REVISION			0xc000			/* rev_reg = <0x02 0x02 0xc000> */
+/* What the Galaxy S22 (SM-S901B) this driver was brought up on reads */
+#define S5KGN3_REVISION_A0		0xa000
 #define S5KGN3_REG_FRAME_COUNT		CCI_REG8(0x0005)
 /* stream_on: 0x0100 = 0x0103, mode_select 1 and image_orientation 3 */
 #define S5KGN3_REG_MODE_ORIENT		CCI_REG16(0x0100)
@@ -4168,13 +4170,15 @@ static int s5kgn3_identify(struct s5kgn3 *sensor)
 	 * The vendor driver checks only the revision word (stock rev_reg
 	 * 0x0002 = 0xc000) and, without USE_CAMERA_CHECK_SENSOR_REV, only
 	 * logs a mismatch. The model ID it never compares, so it is logged.
+	 * The first phone this ran on read model ID 0x08e3 and revision
+	 * 0xa000, not stock's 0xc000, and streams the same tables.
 	 */
 	if (id == 0x0000 || id == 0xffff)
 		return dev_err_probe(sensor->dev, -ENODEV,
 				     "model ID 0x%04llx: no sensor\n", id);
-	if (rev != S5KGN3_REVISION)
-		dev_warn(sensor->dev, "revision 0x%04llx, stock expects 0x%04x\n",
-			 rev, S5KGN3_REVISION);
+	if (rev != S5KGN3_REVISION && rev != S5KGN3_REVISION_A0)
+		dev_warn(sensor->dev, "revision 0x%04llx, stock expects 0x%04x (0x%04x also seen)\n",
+			 rev, S5KGN3_REVISION, S5KGN3_REVISION_A0);
 
 	dev_info(sensor->dev, "S5KGN3 found (model ID 0x%04llx, revision 0x%04llx)\n",
 		 id, rev);
