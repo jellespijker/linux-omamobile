@@ -262,6 +262,12 @@ struct gs201_csis_stats {
 	u32 frame_end;
 	u32 link_errors;
 	u32 last_link_err;
+	/* v8: the per-VC sources behind INT_SRC1's errors, or-ed up */
+	u32 lost_fs_vc;
+	u32 lost_fe_vc;
+	u32 vresol_vc;
+	u32 hresol_vc;
+	bool errors_masked;
 	u32 wdma_done;
 	u32 wdma_errors;
 	u32 last_wdma_err;
@@ -581,6 +587,16 @@ MODULE_PARM_DESC(qurgent, "Write the DMA common QURGENT enable at start (bring-u
 static int deskew_level = -1;
 module_param(deskew_level, int, 0644);
 MODULE_PARM_DESC(deskew_level, "Exynos 2200: link DESKEW_LEVEL, -1 keep the reset value (vendor), 0..15 set");
+
+/*
+ * Error interrupt storm guard: after this many link error interrupts in
+ * one stream, the link's error interrupts are masked (frame start and end
+ * stay on) and the driver says so once; the error sources can still be
+ * read in debugfs status. 0: never mask.
+ */
+static unsigned int err_irq_limit = 2000;
+module_param(err_irq_limit, uint, 0644);
+MODULE_PARM_DESC(err_irq_limit, "Mask the link's error interrupts after this many in a stream (0: never)");
 
 static bool link_rmw;
 module_param(link_rmw, bool, 0644);
@@ -1457,6 +1473,31 @@ static irqreturn_t gs201_csis_link_irq(int irq, void *data)
 		fe = link_read(csis, CSIS_INT_SRC_FE);
 		link_write(csis, CSIS_INT_SRC_FE, fe);
 	}
+	/*
+	 * v8: INT_SRC1's LOST_FS, LOST_FE, VRESOL and HRESOL bits summarise
+	 * per-VC sources (ERR_LOST_FS 0x614, ERR_LOST_FE 0x61c, ERR_VRESOL
+	 * 0x624, ERR_HRESOL 0x62c), which must be cleared by writing them
+	 * back, as the vendor's csi_hw_g_err1_types() does; otherwise the
+	 * summary stays set and the interrupt fires again at once.
+	 */
+	if (csis->soc->v8 && (src1 & CSIS_INT1_ERRORS)) {
+		static const u32 regs[] = { CSIS_V8_ERR_LOST_FS, CSIS_V8_ERR_LOST_FE,
+					    CSIS_V8_ERR_VRESOL, CSIS_V8_ERR_HRESOL };
+		u32 v[ARRAY_SIZE(regs)];
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			v[i] = link_read(csis, regs[i]);
+			if (v[i])
+				link_write(csis, regs[i], v[i]);
+		}
+		spin_lock(&csis->slock);
+		csis->stats.lost_fs_vc |= v[0];
+		csis->stats.lost_fe_vc |= v[1];
+		csis->stats.vresol_vc |= v[2];
+		csis->stats.hresol_vc |= v[3];
+		spin_unlock(&csis->slock);
+	}
 	link_write(csis, CSIS_INT_SRC0, src0);
 	link_write(csis, CSIS_INT_SRC1, src1);
 
@@ -1494,6 +1535,18 @@ static irqreturn_t gs201_csis_link_irq(int irq, void *data)
 			csis->stats.int0_bits[bit]++;
 		for_each_set_bit(bit, &b1, 8)
 			csis->stats.int1_bits[bit]++;
+		if (err_irq_limit && !csis->stats.errors_masked &&
+		    csis->stats.link_errors >= err_irq_limit) {
+			/* Storm guard: frame start and end only from now on */
+			link_write(csis, CSIS_INT_MSK0, 0);
+			link_write(csis, CSIS_INT_MSK1, CSIS_INT1_FRAME_START |
+				   CSIS_INT1_FRAME_END);
+			csis->stats.errors_masked = true;
+			dev_warn(csis->dev, "link %u: %u error interrupts (last 0x%08x, lost FS VCs 0x%x, lost FE VCs 0x%x): error interrupts masked\n",
+				 csis->link_id, csis->stats.link_errors,
+				 csis->stats.last_link_err, csis->stats.lost_fs_vc,
+				 csis->stats.lost_fe_vc);
+		}
 	}
 	spin_unlock(&csis->slock);
 
@@ -2763,9 +2816,31 @@ static int gs201_csis_status_show(struct seq_file *s, void *unused)
 		   (src0 >> 4) & 1, (src0 >> 5) & 1, (src0 >> 6) & 1,
 		   (src0 >> 7) & 1, (src0 >> 8) & 1, (src0 >> 12) & 0xf,
 		   (src0 >> 16) & 0xf, (src0 >> 20) & 0xf, (src0 >> 24) & 1);
-	seq_printf(s, "stats: frame_start %u frame_end %u link_irqs %u\n",
+	seq_printf(s, "stats: frame_start %u frame_end %u link_irqs %u link_errors %u%s\n",
 		   csis->stats.frame_start, csis->stats.frame_end,
-		   csis->stats.link_irqs);
+		   csis->stats.link_irqs, csis->stats.link_errors,
+		   csis->stats.errors_masked ? " (error interrupts masked)" : "");
+	if (csis->soc->v8) {
+		u32 src1 = link_read(csis, CSIS_INT_SRC1);
+
+		seq_printf(s, "INT_SRC1: LINE_END %u FRAMEEND %u FRAMESTART %u ERR_LOST_FE %u ERR_LOST_FS %u HRESOL_MISMATCH %u VRESOL_MISMATCH %u\n",
+			   src1 & 1, (src1 >> 1) & 1, (src1 >> 2) & 1, (src1 >> 3) & 1,
+			   (src1 >> 4) & 1, (src1 >> 5) & 1, (src1 >> 6) & 1);
+		seq_printf(s, "per VC now: ERR_LOST_FS 0x%08x ERR_LOST_FE 0x%08x ERR_VRESOL 0x%08x ERR_HRESOL 0x%08x (MSK 0x%08x 0x%08x 0x%08x 0x%08x)\n",
+			   link_read(csis, CSIS_V8_ERR_LOST_FS), link_read(csis, CSIS_V8_ERR_LOST_FE),
+			   link_read(csis, CSIS_V8_ERR_VRESOL), link_read(csis, CSIS_V8_ERR_HRESOL),
+			   link_read(csis, CSIS_V8_ERR_LOST_FS - 4), link_read(csis, CSIS_V8_ERR_LOST_FE - 4),
+			   link_read(csis, CSIS_V8_ERR_VRESOL - 4), link_read(csis, CSIS_V8_ERR_HRESOL - 4));
+		seq_printf(s, "per VC seen this stream: lost FS 0x%x lost FE 0x%x VRESOL 0x%x HRESOL 0x%x\n",
+			   csis->stats.lost_fs_vc, csis->stats.lost_fe_vc,
+			   csis->stats.vresol_vc, csis->stats.hresol_vc);
+		seq_printf(s, "ISP_CONFIG/RESOL CH1 0x%08x 0x%08x CH2 0x%08x 0x%08x CH3 0x%08x 0x%08x; FRM_CNT CH1-3 0x%08x 0x%08x 0x%08x\n",
+			   link_read(csis, 0x50), link_read(csis, 0x54),
+			   link_read(csis, 0x60), link_read(csis, 0x64),
+			   link_read(csis, 0x70), link_read(csis, 0x74),
+			   link_read(csis, 0x504), link_read(csis, 0x508),
+			   link_read(csis, 0x50c));
+	}
 
 	return 0;
 }
