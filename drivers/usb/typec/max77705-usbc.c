@@ -14,6 +14,16 @@
  * interrupt masks. It binds to its own I2C address, so it needs no MFD
  * parent (the mainline max77705 MFD driver refuses this chip revision).
  *
+ * With an interrupt in the device tree (gpa0-0, the MAX77705's line) the
+ * driver also takes it, so that a plug or unplug wakes the system from
+ * suspend-to-idle and is seen at once: the polls stop in a sleep. It then
+ * owns the line: the PMIC's INTSRC_MASK (I2C 0x66, the "pmic" entry of
+ * reg-names; the pmic@66 node must be disabled) lets only the USBC block
+ * through, and in the USBC block only VBUSDetI (UIC_INT bit 5) and CCStatI
+ * (CC_INT bit 0) are unmasked (REG_UIC_INT_M .. REG_VDM_INT_M, 0x0e..0x11).
+ * The handler reads UIC_INT..VDM_INT (0x02..0x05, cleared on read) and runs
+ * the poll at once. The masks are put back at remove.
+ *
  * Everything that changes hardware state is opt-in, by device tree property
  * or module parameter:
  *  - maxim,enable-host-role / role_switch: follow the CC state with the USB
@@ -46,6 +56,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -111,6 +122,21 @@ static const char * const ccstat_names[] = {
 static const char * const ccistat_names[] = {
 	"not-ufp", "500mA", "1.5A", "3.0A",
 };
+
+/* USBC interrupts and their masks: REG_UIC_INT .. REG_VDM_INT_M */
+#define MAX77705_USBC_UIC_INT		0x02
+#define MAX77705_USBC_NR_INT		4	/* UIC, CC, PD, VDM */
+#define MAX77705_USBC_UIC_INT_M		0x0e
+#define UIC_VBUSDETI			BIT(5)		/* BIT_VBUSDetI */
+#define CC_CCSTATI			BIT(0)		/* BIT_CCStatI */
+
+/* PMIC block (I2C 0x66): max77705-private.h */
+#define MAX77705_PMIC_INTSRC_MASK	0x23	/* MAX77705_PMIC_REG_INTSRC_MASK */
+#define INTSRC_CHG_TOP_FG		GENMASK(2, 0)	/* MAX77705_SRC_IRQ_CHG/TOP/FG */
+#define INTSRC_USBC			BIT(3)		/* MAX77705_SRC_IRQ_USBC */
+
+/* An interrupt with nothing pending this many times in a row is dropped */
+#define MAX77705_IRQ_EMPTY_MAX		64
 
 /* Charger block (I2C 0x69): max77705_charger.h / max77705-private.h */
 #define MAX77705_CHG_DETAILS_00		0xb3	/* MAX77705_CHG_REG_DETAILS_00 */
@@ -181,6 +207,14 @@ struct max77705_usbc {
 
 	struct delayed_work work;
 	struct mutex lock;
+
+	/* the interrupt, if the device tree gives one */
+	struct i2c_client *client;
+	struct i2c_client *pmic_client;
+	int irq;
+	u8 saved_intsrc_mask;
+	u8 saved_int_m[MAX77705_USBC_NR_INT];
+	unsigned int irqs, irq_empty;
 
 	u8 hw_rev, fw_rev, fw_minor;
 	bool dt_host_role;		/* maxim,enable-host-role */
@@ -658,6 +692,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			     mx->vbus_reg ? "" : ", no regulator");
 	len += sysfs_emit_at(buf, len, "usbc_regs_06_0d: %*ph\n",
 			     MAX77705_STATUS_LEN, st.regs);
+	len += sysfs_emit_at(buf, len, "irq: %d, handled %u\n", mx->irq, mx->irqs);
 
 	if (mx->chg &&
 	    !regmap_read(mx->chg, MAX77705_CHG_DETAILS_00, &dtls0) &&
@@ -749,6 +784,124 @@ static const struct regmap_config max77705_chg_regmap = {
 static void max77705_unregister_i2c(void *client)
 {
 	i2c_unregister_device(client);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Interrupt (optional)                                                   */
+/* ---------------------------------------------------------------------- */
+
+static irqreturn_t max77705_usbc_irq(int irq, void *data)
+{
+	struct max77705_usbc *mx = data;
+	u8 ints[MAX77705_USBC_NR_INT];
+	int ret;
+
+	ret = i2c_smbus_read_i2c_block_data(mx->client, MAX77705_USBC_UIC_INT,
+					    sizeof(ints), ints);
+	if (ret != sizeof(ints)) {
+		dev_err_ratelimited(mx->dev, "failed to read UIC_INT..VDM_INT: %d\n",
+				    ret);
+		ints[0] = ints[1] = 0;
+	}
+
+	if ((ints[0] & UIC_VBUSDETI) || (ints[1] & CC_CCSTATI)) {
+		mx->irqs++;
+		mx->irq_empty = 0;
+		/* keep the system up while the poll looks */
+		pm_wakeup_event(mx->dev, 500);
+		mod_delayed_work(system_freezable_wq, &mx->work, 0);
+	} else if (++mx->irq_empty >= MAX77705_IRQ_EMPTY_MAX) {
+		dev_err(mx->dev, "interrupt with nothing pending %u times (%*ph): switching it off, polling only\n",
+			mx->irq_empty, (int)sizeof(ints), ints);
+		disable_irq_nosync(irq);
+	}
+
+	return IRQ_HANDLED;
+}
+
+static void max77705_usbc_irq_restore(void *data)
+{
+	struct max77705_usbc *mx = data;
+	int i;
+
+	disable_irq(mx->irq);
+	/* the handler may have queued a poll after remove() cancelled it */
+	cancel_delayed_work_sync(&mx->work);
+	for (i = 0; i < MAX77705_USBC_NR_INT; i++)
+		i2c_smbus_write_byte_data(mx->client,
+					  MAX77705_USBC_UIC_INT_M + i,
+					  mx->saved_int_m[i]);
+	i2c_smbus_write_byte_data(mx->pmic_client, MAX77705_PMIC_INTSRC_MASK,
+				  mx->saved_intsrc_mask);
+}
+
+static int max77705_usbc_setup_irq(struct max77705_usbc *mx,
+				   struct i2c_client *client)
+{
+	static const u8 int_m[MAX77705_USBC_NR_INT] = {
+		0xff & ~UIC_VBUSDETI, 0xff & ~CC_CCSTATI, 0xff, 0xff,
+	};
+	struct device *dev = mx->dev;
+	u8 ints[MAX77705_USBC_NR_INT];
+	int i, ret;
+
+	mx->client = client;
+	mx->irq = client->irq;
+	if (mx->irq <= 0)
+		return 0;
+
+	mx->pmic_client = i2c_new_ancillary_device(client, "pmic", 0x66);
+	if (IS_ERR(mx->pmic_client))
+		return dev_err_probe(dev, PTR_ERR(mx->pmic_client),
+				     "no PMIC I2C client (is pmic@66 disabled?)\n");
+	ret = devm_add_action_or_reset(dev, max77705_unregister_i2c,
+				       mx->pmic_client);
+	if (ret)
+		return ret;
+
+	ret = i2c_smbus_read_byte_data(mx->pmic_client, MAX77705_PMIC_INTSRC_MASK);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to read INTSRC_MASK\n");
+	mx->saved_intsrc_mask = ret;
+	ret = i2c_smbus_read_i2c_block_data(client, MAX77705_USBC_UIC_INT_M,
+					    sizeof(mx->saved_int_m),
+					    mx->saved_int_m);
+	if (ret != sizeof(mx->saved_int_m))
+		return dev_err_probe(dev, ret < 0 ? ret : -EIO,
+				     "failed to read the USBC interrupt masks\n");
+
+	for (i = 0; i < MAX77705_USBC_NR_INT; i++) {
+		ret = i2c_smbus_write_byte_data(client,
+						MAX77705_USBC_UIC_INT_M + i,
+						int_m[i]);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to write the USBC interrupt masks\n");
+	}
+	/* pending interrupts are cleared on read */
+	i2c_smbus_read_i2c_block_data(client, MAX77705_USBC_UIC_INT,
+				      sizeof(ints), ints);
+
+	ret = i2c_smbus_write_byte_data(mx->pmic_client, MAX77705_PMIC_INTSRC_MASK,
+					(mx->saved_intsrc_mask | INTSRC_CHG_TOP_FG) &
+					~INTSRC_USBC);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to write INTSRC_MASK\n");
+
+	ret = devm_request_threaded_irq(dev, mx->irq, NULL, max77705_usbc_irq,
+					IRQF_ONESHOT, "max77705-usbc", mx);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request the interrupt\n");
+
+	ret = devm_add_action_or_reset(dev, max77705_usbc_irq_restore, mx);
+	if (ret)
+		return ret;
+
+	/* "wakeup-source" in the device tree makes the I2C core arm it */
+	dev_info(dev, "interrupt %d: INTSRC_MASK %#04x, USBC masks %*ph (were %*ph), wake %s\n",
+		 mx->irq, (mx->saved_intsrc_mask | INTSRC_CHG_TOP_FG) & ~INTSRC_USBC,
+		 MAX77705_USBC_NR_INT, int_m, MAX77705_USBC_NR_INT,
+		 mx->saved_int_m, device_may_wakeup(dev) ? "on" : "off");
+	return 0;
 }
 
 static int max77705_usbc_setup_vbus(struct max77705_usbc *mx,
@@ -850,6 +1003,10 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	}
 
 	ret = max77705_usbc_setup_vbus(mx, client);
+	if (ret)
+		goto err_put_sw;
+
+	ret = max77705_usbc_setup_irq(mx, client);
 	if (ret)
 		goto err_put_sw;
 

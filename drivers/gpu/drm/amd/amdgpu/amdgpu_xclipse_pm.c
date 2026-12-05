@@ -65,6 +65,7 @@
  */
 #include <linux/clk.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/devfreq.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
@@ -149,6 +150,10 @@ struct xclipse_pm {
 	ktime_t t_start, t_mark[XCLIPSE_PM_T_COUNT];
 	s64 last_step_us[XCLIPSE_PM_T_COUNT];
 	int last_error;
+
+	/* system sleep (xclipse_pm_system_suspend()) */
+	bool sys_parked;		/* clock parked by a system suspend */
+	unsigned int sys_suspends, sys_refusals;
 };
 
 static struct xclipse_pm *xclipse_pm_of(struct device *dev)
@@ -736,6 +741,101 @@ int xclipse_pm_runtime_resume(struct amdgpu_device *adev)
 	return 0;
 }
 
+/* ---- system sleep ---------------------------------------------------------- */
+
+/* How long a system suspend waits for the rings to drain */
+#define XCLIPSE_PM_SYS_IDLE_MS	1000
+
+/**
+ * xclipse_pm_system_suspend - quiesce the GPU for suspend-to-idle
+ * @adev: amdgpu device; not runtime suspended
+ *
+ * Exynos 2200 has suspend-to-idle only, and the power domain driver keeps
+ * pd_g3dcore on through it (exynos-pm-domains.c, sleep_off_allowed), so
+ * the GPU keeps its state: no IP block is suspended and nothing is
+ * re-initialised at resume. This only makes sure no job is on a ring when
+ * the device interrupts are switched off for the sleep (a fence that
+ * signals then is seen only at resume, and a sleep longer than the job
+ * timeout would wedge the GPU), stops devfreq and parks the G3D clock at
+ * its lowest rate. Userspace is frozen by now, so no new work comes in.
+ *
+ * Returns -EBUSY, which aborts the sleep, if the rings don't drain within
+ * a second.
+ */
+int xclipse_pm_system_suspend(struct amdgpu_device *adev)
+{
+	struct xclipse_pm *pm = adev->xclipse_pm;
+	unsigned long deadline;
+	unsigned int pending;
+	int i;
+
+	if (!pm)
+		return 0;
+
+	/* a wedged GPU (xclipse_job_timedout()) runs nothing: leave it */
+	if (adev->accel_working) {
+		deadline = jiffies + msecs_to_jiffies(XCLIPSE_PM_SYS_IDLE_MS);
+		for (;;) {
+			pending = 0;
+			for (i = 0; i < AMDGPU_MAX_RINGS; i++) {
+				struct amdgpu_ring *ring = adev->rings[i];
+
+				if (ring && ring->sched.ready)
+					pending += amdgpu_fence_count_emitted(ring);
+			}
+			if (!pending)
+				break;
+			if (time_after(jiffies, deadline)) {
+				pm->sys_refusals++;
+				dev_warn(adev->dev,
+					 "xclipse pm: %u fences still pending, refusing the system sleep\n",
+					 pending);
+				return -EBUSY;
+			}
+			msleep(5);
+		}
+	}
+
+	if (pm->df)
+		devfreq_suspend_device(pm->df);
+
+	mutex_lock(&pm->clk_lock);
+	pm->off_freq = pm->cur_freq;
+	if (pm->nr_freqs)
+		xclipse_pm_set_rate(pm, pm->freqs[0]);
+	pm->clk_off = true;
+	pm->sys_parked = true;
+	mutex_unlock(&pm->clk_lock);
+
+	pm->sys_suspends++;
+	dev_dbg(adev->dev, "xclipse pm: system suspend, clock parked at %lu kHz\n",
+		pm->cur_freq / 1000);
+	return 0;
+}
+
+/**
+ * xclipse_pm_system_resume - undo xclipse_pm_system_suspend()
+ * @adev: amdgpu device
+ */
+int xclipse_pm_system_resume(struct amdgpu_device *adev)
+{
+	struct xclipse_pm *pm = adev->xclipse_pm;
+
+	if (!pm || !pm->sys_parked)
+		return 0;
+
+	mutex_lock(&pm->clk_lock);
+	pm->sys_parked = false;
+	pm->clk_off = false;
+	if (pm->off_freq)
+		xclipse_pm_set_rate(pm, pm->off_freq);
+	mutex_unlock(&pm->clk_lock);
+
+	if (pm->df)
+		devfreq_resume_device(pm->df);
+	return 0;
+}
+
 /* ---- setup and debugfs ---------------------------------------------------- */
 
 /**
@@ -810,6 +910,8 @@ static int xclipse_pm_show(struct seq_file *m, void *unused)
 			   pm->last_step_us[i]);
 	seq_printf(m, "\nusage count %d\n",
 		   atomic_read(&adev->dev->power.usage_count));
+	seq_printf(m, "system sleeps %u, refused (rings busy) %u\n",
+		   pm->sys_suspends, pm->sys_refusals);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(xclipse_pm);

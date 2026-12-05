@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): wake sources for suspend-to-idle.
+ *
+ * The keys and the RTC of the main PMIC (S2MPS25) and the MAX77705's USB-C
+ * block were polled, and polls stop in a sleep. This gives them their
+ * interrupts:
+ *
+ *  - The S2MPS25 interrupt: the PMIC raises it in-band on the bus ACPM
+ *    drives, and the SoC's virtual-GPIO block turns it into GIC SPI 37,
+ *    level high (stock s2mps25mfd@1f: interrupts = <0 0x25 4>). The
+ *    s2mps25-keys driver takes it, wakes on the power key and passes the
+ *    RTC's alarm 0 on (INT2 bit 2: 8 * 1 + 2 = 10).
+ *  - The MAX77705 line, gpa0-0, level low (stock max77705,irq-gpio): the
+ *    max77705-usbc driver takes it for VBUS and CC changes, so a plug wakes
+ *    the phone. It sets the PMIC's interrupt mask at 0x66 itself, so the
+ *    pmic@66 node (whose mainline driver refuses this chip revision
+ *    anyway) is disabled to free the address.
+ *
+ * Volume Up (gpio-keys) and the hall sensors already wake the phone.
+ */
+
+&acpm_ipc {
+	s2mps25_keys: keys {
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH 0>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+	};
+
+	rtc {
+		interrupts-extended = <&s2mps25_keys 10>;
+	};
+};
+
+&max77705 {
+	status = "disabled";
+};
+
+&max77705_usbc {
+	reg = <0x25>, <0x69>, <0x66>;
+	reg-names = "usbc", "charger", "pmic";
+	interrupts-extended = <&gpa0 0 IRQ_TYPE_LEVEL_LOW>;
+	pinctrl-0 = <&if_pmic_irq>;
+	pinctrl-names = "default";
+	wakeup-source;
+};

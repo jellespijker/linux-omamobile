@@ -274,7 +274,43 @@ static int amdgpu_platform_runtime_resume(struct device *dev)
 	return xclipse_pm_runtime_resume(plat->adev);
 }
 
+/*
+ * System sleep: suspend-to-idle with the GPU's domain kept on (Xclipse 920,
+ * xclipse_pm_system_suspend()). The GPU is quiesced, not suspended. A GPU
+ * runtime PM has already suspended stays so; its next job resumes it.
+ */
+static struct amdgpu_device *amdgpu_platform_sleep_adev(struct device *dev)
+{
+	struct drm_device *ddev = dev_get_drvdata(dev);
+	struct amdgpu_device *adev;
+
+	if (!ddev || pm_runtime_status_suspended(dev))
+		return NULL;
+	adev = drm_to_adev(ddev);
+	return amdgpu_is_xclipse(adev) ? adev : NULL;
+}
+
+static int amdgpu_platform_suspend(struct device *dev)
+{
+	struct amdgpu_device *adev = amdgpu_platform_sleep_adev(dev);
+
+	return adev ? xclipse_pm_system_suspend(adev) : 0;
+}
+
+static int amdgpu_platform_resume(struct device *dev)
+{
+	struct drm_device *ddev = dev_get_drvdata(dev);
+	struct amdgpu_device *adev;
+
+	if (!ddev)
+		return 0;
+	adev = drm_to_adev(ddev);
+	/* a no-op unless the suspend above parked the clock */
+	return amdgpu_is_xclipse(adev) ? xclipse_pm_system_resume(adev) : 0;
+}
+
 static const struct dev_pm_ops amdgpu_platform_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(amdgpu_platform_suspend, amdgpu_platform_resume)
 	RUNTIME_PM_OPS(amdgpu_platform_runtime_suspend,
 		       amdgpu_platform_runtime_resume, NULL)
 };
@@ -313,7 +349,6 @@ static struct platform_driver amdgpu_platform_driver = {
 	.driver = {
 		.name = "amdgpu-platform",
 		.of_match_table = amdgpu_platform_of_match,
-		/* TODO: system sleep (s2idle) callbacks */
 		.pm = pm_ptr(&amdgpu_platform_pm_ops),
 	},
 };

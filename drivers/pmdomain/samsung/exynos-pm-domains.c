@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/io.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -150,6 +151,50 @@ MODULE_PARM_DESC(g3d_off_allowed,
 		 "Exynos 2200: let the G3D (GPU) domain be switched off (bring-up)");
 
 /*
+ * System sleep on Exynos 2200 is suspend-to-idle only: Linux has no SoC
+ * sleep sequence, so no rail goes down and nothing needs a domain off. But
+ * genpd switches a domain off in the noirq phase of a system suspend as soon
+ * as every device in it has been suspended, whether or not the device was
+ * in use (genpd_finish_suspend() -> genpd_sync_power_off()), and on again
+ * at resume. Most drivers of these blocks have no system sleep callbacks
+ * (the PCIe host of HSI1, amdgpu on G3D, the CSIS), so their state would be
+ * lost while they think it is kept: the PCIe link would be dead at resume.
+ * So from PM_SUSPEND_PREPARE to PM_POST_SUSPEND every Exynos 2200 domain
+ * refuses a power-off; genpd counts it as rejected and carries on. A
+ * domain that runtime PM had switched off before the sleep stays as genpd
+ * leaves it.
+ */
+static bool sleep_off_allowed;
+module_param(sleep_off_allowed, bool, 0644);
+MODULE_PARM_DESC(sleep_off_allowed,
+		 "Exynos 2200: let a system sleep switch power domains off (default: keep them as they are)");
+
+static bool exynos_pd_in_sleep;
+
+static int exynos_pd_pm_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		WRITE_ONCE(exynos_pd_in_sleep, true);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		WRITE_ONCE(exynos_pd_in_sleep, false);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block exynos_pd_pm_nb = {
+	.notifier_call = exynos_pd_pm_notify,
+};
+
+/*
  * Bring-up: with this set, each step of a domain run by exynos_pd_run_ops()
  * and each firmware call of the G3D domain is logged and then delayed this
  * many milliseconds before it is made, so that the last line that leaves the
@@ -263,6 +308,8 @@ struct exynos_pm_domain_config {
 	unsigned int status_timeout_us;
 	/* No test call into the firmware at probe: the domain may be off */
 	bool no_smc_at_probe;
+	/* Never switched off by a system sleep (see sleep_off_allowed) */
+	bool on_in_sleep;
 	/*
 	 * Register the domain with genpd as off whatever the PMU says, so
 	 * that the first consumer runs the whole power-on sequence (CHUB)
@@ -689,6 +736,12 @@ static int exynos_pd_power_off(struct generic_pm_domain *domain)
 	struct exynos_pm_domain *pd = to_exynos_pd(domain);
 	int ret;
 
+	if (pd->cfg->on_in_sleep && READ_ONCE(exynos_pd_in_sleep) &&
+	    !sleep_off_allowed) {
+		dev_dbg(pd->dev, "power-off refused: system sleep\n");
+		return -EBUSY;
+	}
+
 	ret = exynos_pd_power(domain, false);
 	if (ret)
 		return ret;
@@ -754,6 +807,7 @@ static const struct exynos_pm_domain_config exynos2200_hsi1_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
 	.on_seq			= exynos2200_hsi1_on_seq,
@@ -1296,6 +1350,7 @@ static const struct exynos_pm_domain_config exynos2200_g3d_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
 	.power			= exynos2200_g3d_power,
@@ -1925,6 +1980,7 @@ static const struct exynos_pm_domain_config exynos2200_aud_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
 	.off_allowed		= &audio_off_allowed,
@@ -1939,6 +1995,7 @@ static const struct exynos_pm_domain_config exynos2200_vts_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
 	.off_allowed		= &audio_off_allowed,
@@ -2247,6 +2304,7 @@ static const struct exynos_pm_domain_config exynos2200_nocl1c_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.off_allowed		= &camera_off_allowed,
 	.pmucal			= &exynos2200_nocl1c_pmucal,
 	.power			= exynos2200_pmucal_power,
@@ -2258,6 +2316,7 @@ static const struct exynos_pm_domain_config exynos2200_csis_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.off_allowed		= &camera_off_allowed,
 	.pmucal			= &exynos2200_csis_pmucal,
 	.power			= exynos2200_csis_power,
@@ -2270,6 +2329,7 @@ static const struct exynos_pm_domain_config exynos2200_allcsis_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.s2mpu			= true,
 	.s2mpu_instances	= 50,
 	.off_allowed		= &camera_off_allowed,
@@ -2560,6 +2620,7 @@ static const struct exynos_pm_domain_config exynos2200_chub_cfg = {
 	.use_parent_regmap	= true,
 	.status_timeout_us	= 200000,
 	.no_smc_at_probe	= true,
+	.on_in_sleep		= true,
 	.init_off		= true,
 	.pmucal			= &exynos2200_chub_pmucal,
 	.power			= exynos2200_chub_power,
@@ -2836,6 +2897,11 @@ static struct platform_driver exynos_pd_driver = {
 
 static __init int exynos4_pm_init_power_domain(void)
 {
-	return platform_driver_register(&exynos_pd_driver);
+	int ret;
+
+	ret = platform_driver_register(&exynos_pd_driver);
+	if (!ret)
+		register_pm_notifier(&exynos_pd_pm_nb);
+	return ret;
 }
 core_initcall(exynos4_pm_init_power_domain);
