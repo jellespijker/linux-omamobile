@@ -3365,12 +3365,34 @@ static const struct of_device_id gs201_csis_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, gs201_csis_of_match);
 
+/*
+ * System sleep. The CSIS has no state to save and its domains stay on
+ * through suspend-to-idle (exynos-pm-domains.c), but a running stream can't
+ * survive one: the sensors are powered off by their own sleep callbacks,
+ * the WDMA would keep writing with its interrupt off, and userspace is
+ * frozen. Refuse the sleep while a stream runs; the camera user has to stop
+ * first.
+ */
+static int gs201_csis_suspend(struct device *dev)
+{
+	struct gs201_csis *csis = dev_get_drvdata(dev);
+
+	if (csis && vb2_is_streaming(&csis->queue)) {
+		dev_warn(dev, "streaming: refusing the system sleep\n");
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(gs201_csis_pm_ops, gs201_csis_suspend, NULL);
+
 static struct platform_driver gs201_csis_driver = {
 	.probe = gs201_csis_probe,
 	.remove = gs201_csis_remove,
 	.driver = {
 		.name = CSIS_DRIVER_NAME,
 		.of_match_table = gs201_csis_of_match,
+		.pm = pm_sleep_ptr(&gs201_csis_pm_ops),
 	},
 };
 module_platform_driver(gs201_csis_driver);
