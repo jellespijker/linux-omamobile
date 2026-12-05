@@ -121,5 +121,7 @@ bool xclipse_pm_runtime_wanted(struct amdgpu_device *adev);
 unsigned int xclipse_pm_runtime_delay_ms(void);
 int xclipse_pm_runtime_suspend(struct amdgpu_device *adev);
 int xclipse_pm_runtime_resume(struct amdgpu_device *adev);
+int xclipse_pm_system_suspend(struct amdgpu_device *adev);
+int xclipse_pm_system_resume(struct amdgpu_device *adev);
 
 #endif /* __XCLIPSE_H__ */
