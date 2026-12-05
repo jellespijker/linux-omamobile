@@ -486,6 +486,30 @@ static unsigned int qca_r0s_baud_of(int code)
 	return rates[code];
 }
 
+/*
+ * Bring-up, runs 5A-6A: after the NVM the controller answers a version
+ * read (EDL 0x19), answers the next vendor command with
+ * "0e 07 01 00 fc 10 ff 13 01" (GetBuildInfoReq) or nothing (0xfc17), and
+ * then nothing at all.
+ *
+ * post_nvm_reset: right after the NVM (and the probe), send HCI_Reset
+ * before any vendor command, log what comes back, and go on.
+ * stock_order: follow the stock SocInit more closely around the downloads:
+ * no extra version read after the patch (use reread_version=0 or 1) but
+ * the stock GetBoardIdReq (EDL 0x23) there, as DownloadTlvFile does; and
+ * no 0xfc17 after the NVM: stock sends EnableControllerLog only for its
+ * SoC type 2 and otherwise EnableEnhControllerLog, which is off on most
+ * products.
+ */
+static bool qca_post_nvm_reset;
+module_param_named(post_nvm_reset, qca_post_nvm_reset, bool, 0644);
+MODULE_PARM_DESC(post_nvm_reset, "send HCI_Reset first after the NVM (bring-up)");
+
+static bool qca_stock_order;
+module_param_named(stock_order, qca_stock_order, bool, 0644);
+MODULE_PARM_DESC(stock_order,
+		 "with tlv_reply_lenient: board ID read after the patch, no 0xfc17 after the NVM (bring-up)");
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -1399,6 +1423,18 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	if (qca_reread_version >= 2)
 		qca_r0s_log_version(hdev, soc_type, ver, "after the patch download");
 
+	if (qca_stock_order && qca_tlv_reply_lenient &&
+	    soc_type == QCA_WCN6855) {
+		u16 bid = 0;
+		int e;
+
+		WRITE_ONCE(qca_r0s_watch_events, true);
+		e = qca_read_fw_board_id(hdev, &bid);
+		WRITE_ONCE(qca_r0s_watch_events, false);
+		bt_dev_info(hdev, "QCA r0s: stock GetBoardIdReq after the patch: %d, board ID 0x%04x",
+			    e, bid);
+	}
+
 	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850)
 		qca_read_fw_board_id(hdev, &boardid);
 
@@ -1482,6 +1518,17 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	if (qca_post_nvm_probe)
 		qca_r0s_post_nvm_probe(hdev, soc_type, ver, baudrate);
 
+	if (qca_post_nvm_reset) {
+		int e;
+
+		bt_dev_info(hdev, "QCA r0s: HCI_Reset first after the NVM");
+		WRITE_ONCE(qca_r0s_watch_events, true);
+		e = __hci_reset_sync(hdev);
+		WRITE_ONCE(qca_r0s_watch_events, false);
+		bt_dev_info(hdev, "QCA r0s: HCI_Reset after the NVM: %d%s", e,
+			    e ? "" : " (the controller answers)");
+	}
+
 	switch (soc_type) {
 	case QCA_QCA2066:
 	case QCA_QCA6390:
@@ -1492,7 +1539,10 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		if (soc_type == QCA_WCN6855 && qca_tlv_reply_lenient) {
 			if (qca_stock_post_nvm)
 				qca_r0s_stock_post_nvm(hdev);
-			qca_r0s_stock_controller_log(hdev);
+			if (qca_stock_order)
+				bt_dev_info(hdev, "QCA r0s: no 0xfc17 (stock_order)");
+			else
+				qca_r0s_stock_controller_log(hdev);
 			break;
 		}
 		err = qca_disable_soc_logging(hdev);
