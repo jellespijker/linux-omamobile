@@ -157,6 +157,28 @@ config EXYNOS2200_GNSS
 	  To compile this driver as a module, choose M here: the module
 	  will be called exynos2200-gnss.
 
+config EXYNOS2200_CP
+	tristate "Exynos 2200 Shannon 5133AP modem processor boot (bring-up)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF && MFD_SYSCON && OF_RESERVED_MEM && HAVE_ARM_SMCCC
+	select CRC32
+	default m if ARCH_EXYNOS
+	help
+	  The modem processor (CP) inside the Exynos 2200 (Galaxy S22),
+	  a Samsung Shannon 5133AP. The driver powers the CP on through the
+	  PMU, copies the stock radio image and a RAM copy of the NV data
+	  into the CP carve-out, has the secure monitor check their
+	  signatures, releases the CP and takes it to ONLINE through the
+	  mailbox and shared memory. It offers no IPC, RFS or data channel:
+	  the CP is booted with its radio off, so that the GNSS core can use
+	  the RF chip the CP owns.
+
+	  It has no device table and is never loaded by itself; nothing is
+	  powered until the sysfs "stage" file asks.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-cp.
+
 config EXYNOS2200_CPUPM
 	tristate "Exynos 2200 CPU power-down handshake with the firmware"
 	depends on (ARCH_EXYNOS && ARM64) || COMPILE_TEST
