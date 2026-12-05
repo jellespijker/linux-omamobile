@@ -510,6 +510,24 @@ module_param_named(stock_order, qca_stock_order, bool, 0644);
 MODULE_PARM_DESC(stock_order,
 		 "with tlv_reply_lenient: board ID read after the patch, no 0xfc17 after the NVM (bring-up)");
 
+/*
+ * Bring-up, run 7A: after the NVM exactly one command is answered (the
+ * version read), then the controller sends nothing at all (rx counter
+ * flat, no framing errors) while our bytes go out. One explanation: it
+ * restarts into the patched firmware after that and comes up at another
+ * speed. post_nvm_scan="115200,3000000,..." waits post_nvm_scan_pause_ms
+ * after the probe, then for each speed switches the host UART and reads
+ * the version; it stays at the first speed that answers, else goes back.
+ */
+static char *qca_post_nvm_scan;
+module_param_named(post_nvm_scan, qca_post_nvm_scan, charp, 0444);
+MODULE_PARM_DESC(post_nvm_scan,
+		 "after the NVM, read the version at each of these host speeds (comma separated) (bring-up)");
+
+static unsigned int qca_post_nvm_scan_pause_ms = 300;
+module_param_named(post_nvm_scan_pause_ms, qca_post_nvm_scan_pause_ms, uint, 0644);
+MODULE_PARM_DESC(post_nvm_scan_pause_ms, "pause before the speed scan, in ms (bring-up)");
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -1293,6 +1311,46 @@ static void qca_r0s_post_nvm_probe(struct hci_dev *hdev,
 	bt_dev_info(hdev, "QCA r0s: host UART back to %u: got %u", now, got);
 }
 
+static void qca_r0s_post_nvm_scan(struct hci_dev *hdev,
+				  enum qca_btsoc_type soc_type, u8 baudrate)
+{
+	unsigned int now = qca_r0s_baud_of(baudrate);
+	char *list, *p, *tok;
+	char where[48];
+
+	if (!qca_r0s_host_baud) {
+		bt_dev_err(hdev, "QCA r0s: speed scan: no host baud hook");
+		return;
+	}
+	list = kstrdup(qca_post_nvm_scan, GFP_KERNEL);
+	if (!list)
+		return;
+
+	bt_dev_info(hdev, "QCA r0s: speed scan after %u ms: %s",
+		    qca_post_nvm_scan_pause_ms, qca_post_nvm_scan);
+	msleep(qca_post_nvm_scan_pause_ms);
+
+	p = list;
+	while ((tok = strsep(&p, ","))) {
+		unsigned int speed, got;
+
+		if (kstrtouint(strim(tok), 0, &speed) || !speed)
+			continue;
+		got = qca_r0s_host_baud(hdev, speed);
+		snprintf(where, sizeof(where), "at %u (host got %u)", speed, got);
+		if (got && qca_r0s_probe_at(hdev, soc_type, where)) {
+			bt_dev_info(hdev, "QCA r0s: speed scan: the controller answers at %u; staying there",
+				    got);
+			kfree(list);
+			return;
+		}
+	}
+
+	bt_dev_info(hdev, "QCA r0s: speed scan: no answer at any speed; host back to %u: got %u",
+		    now, qca_r0s_host_baud(hdev, now));
+	kfree(list);
+}
+
 int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		   enum qca_btsoc_type soc_type, struct qca_btsoc_version ver,
 		   const char *firmware_name, const char *rampatch_name)
@@ -1517,6 +1575,9 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 
 	if (qca_post_nvm_probe)
 		qca_r0s_post_nvm_probe(hdev, soc_type, ver, baudrate);
+
+	if (qca_post_nvm_scan && *qca_post_nvm_scan)
+		qca_r0s_post_nvm_scan(hdev, soc_type, baudrate);
 
 	if (qca_post_nvm_reset) {
 		int e;
