@@ -15,12 +15,16 @@ description:
   memory. One node describes one link and the WDMA context it feeds.
   zumapro (Tensor G4) has the same receiver link in its ISP front end, with
   twelve link contexts; its DMA path is different and not described here.
+  Samsung's Exynos 2200 has the same link (CSIS v8.0) and WDMA contexts
+  ("camif-wdma"), with seven links and five contexts; its WDMA input is a
+  mux word in the camera block's system registers.
 
 properties:
   compatible:
     enum:
       - google,gs201-csis
       - google,zumapro-csis
+      - samsung,exynos2200-csis
 
   reg:
     minItems: 1
@@ -133,7 +137,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: google,gs201-csis
+          enum:
+            - google,gs201-csis
+            - samsung,exynos2200-csis
     then:
       properties:
         reg:
