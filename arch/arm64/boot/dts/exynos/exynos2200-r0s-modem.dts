@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): the daily board,
+ * exynos2200-r0s-s2idle.dts, with the modem processor's node
+ * (exynos2200-r0s-modem.dtsi) for the exynos2200-cp bring-up module.
+ * Nothing else differs; the module is never loaded by itself.
+ */
+
+#include "exynos2200-r0s-s2idle.dts"
+#include "exynos2200-r0s-modem.dtsi"
