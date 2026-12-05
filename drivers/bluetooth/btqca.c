@@ -6,6 +6,8 @@
  */
 #include <linux/module.h>
 #include <linux/crc32.h>
+#include <linux/ctype.h>
+#include <linux/hex.h>
 #include <linux/firmware.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -660,6 +662,52 @@ static void qca_r0s_nvm_load_patch_file(struct hci_dev *hdev)
 	release_firmware(fw);
 }
 
+/*
+ * Bring-up: the stock HAL writes the phone's Bluetooth address into NVM
+ * tag 2 (PatchDLManager::ReadTlvInfo, from BluetoothAddress::
+ * GetLocalAddress, i.e. /mnt/vendor/efs/bluetooth/bt_addr), least
+ * significant byte first. nvm_bdaddr_file=<name under qca/> holds it as
+ * text, "AA:BB:CC:DD:EE:FF" or 12 hex digits, most significant first. The
+ * address is identifying: it is never logged, only that it was written.
+ */
+static char *qca_nvm_bdaddr_file;
+module_param_named(nvm_bdaddr_file, qca_nvm_bdaddr_file, charp, 0444);
+MODULE_PARM_DESC(nvm_bdaddr_file, "file under qca/ with the address for NVM tag 2 (bring-up)");
+
+static u8 qca_r0s_bdaddr[6];
+static bool qca_r0s_bdaddr_valid;
+
+static void qca_r0s_load_bdaddr(struct hci_dev *hdev)
+{
+	const struct firmware *fw;
+	char name[64], hex[13];
+	unsigned int i, n = 0;
+
+	qca_r0s_bdaddr_valid = false;
+	if (!qca_nvm_bdaddr_file || !*qca_nvm_bdaddr_file)
+		return;
+	snprintf(name, sizeof(name), "qca/%s", qca_nvm_bdaddr_file);
+	if (request_firmware(&fw, name, &hdev->dev)) {
+		bt_dev_err(hdev, "QCA r0s: no address file %s", name);
+		return;
+	}
+	for (i = 0; i < fw->size && n < 12; i++)
+		if (isxdigit(fw->data[i]))
+			hex[n++] = fw->data[i];
+	hex[n] = 0;
+	release_firmware(fw);
+
+	/* hex is most significant first; tag 2 wants least significant first */
+	if (n != 12 || hex2bin(qca_r0s_bdaddr, hex, 6)) {
+		bt_dev_err(hdev, "QCA r0s: address file %s not understood", name);
+		return;
+	}
+	for (i = 0; i < 3; i++)
+		swap(qca_r0s_bdaddr[i], qca_r0s_bdaddr[5 - i]);
+	qca_r0s_bdaddr_valid = true;
+	memzero_explicit(hex, sizeof(hex));
+}
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -878,6 +926,11 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 			case EDL_TAG_ID_BD_ADDR:
 				if (tag_len != sizeof(bdaddr_t))
 					return -EINVAL;
+
+				if (qca_r0s_bdaddr_valid) {
+					memcpy(tlv_nvm->data, qca_r0s_bdaddr, 6);
+					bt_dev_info(hdev, "QCA r0s: NVM tag 2 written: 6 bytes");
+				}
 
 				memcpy(&config->bdaddr, tlv_nvm->data, sizeof(bdaddr_t));
 
@@ -1148,16 +1201,23 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	memcpy(data, fw->data, size);
 	release_firmware(fw);
 
-	if (config->type == TLV_TYPE_NVM)
+	if (config->type == TLV_TYPE_NVM) {
 		qca_r0s_nvm_load_patch_file(hdev);
+		qca_r0s_load_bdaddr(hdev);
+	}
 	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
 	kfree(qca_r0s_nvm_patch_text);
 	qca_r0s_nvm_patch_text = NULL;
 	if (ret)
 		goto out;
 
-	if (config->type == TLV_TYPE_NVM &&
+	if (config->type == TLV_TYPE_NVM && qca_r0s_bdaddr_valid &&
 	    (qca_nvm_dump || qca_nvm_patch_file || qca_nvm_patch)) {
+		/* The CRC with the known rest would give the address away */
+		bt_dev_info(hdev, "QCA r0s: NVM as sent: %d bytes; no CRC or dump with an address in tag 2",
+			    size);
+	} else if (config->type == TLV_TYPE_NVM &&
+		   (qca_nvm_dump || qca_nvm_patch_file || qca_nvm_patch)) {
 		bt_dev_info(hdev, "QCA r0s: NVM as sent: %d bytes, crc32 %08x",
 			    size, crc32_le(~0, data, size) ^ ~0);
 		if (qca_nvm_dump) {
