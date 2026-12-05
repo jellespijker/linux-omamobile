@@ -283,6 +283,12 @@
  * at 0x3004, CLOCK_REQ bit 1, vendor cmucal-sfr.c)
  */
 #define CLK_GOUT_CMU_CIS_CLK0_QCH		255
+/*
+ * CMU_TOP gate of the CSIS DC-PHY clock (CLK_CON_GAT_GATE_CLKCMU_CSIS_DCPHY
+ * at 0x2084, CLK_DIV(CLKCMU_CSIS_DCPHY, GATE_CLKCMU_CSIS_DCPHY) in the
+ * vendor cmucal-node.c)
+ */
+#define CLK_GOUT_CMU_CSIS_DCPHY			256
 
 /* CMU_ALIVE */
 #define CLK_MOUT_ALIVE_NOC_USER			1

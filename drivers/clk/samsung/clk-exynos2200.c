@@ -17,7 +17,7 @@
 #include "clk-exynos-arm64.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK0_QCH + 1)
+#define CLKS_NR_TOP			(CLK_GOUT_CMU_CSIS_DCPHY + 1)
 #define CLKS_NR_ALIVE			(CLK_DOUT_ALIVE_DSP_NOC + 1)
 #define CLKS_NR_PERIS			(CLK_DOUT_PERIS_DDD_CTRL + 1)
 #define CLKS_NR_CMGP			(CLK_DOUT_CMGP_USI6 + 1)
@@ -1634,8 +1634,9 @@ static const struct samsung_div_clock top_div_clks[] __initconst = {
 	    0, 3),
 	DIV(CLK_DOUT_CMU_CPUCL0_NOCP, "dout_cmu_cpucl0_nocp",
 	    "mout_cmu_mux_cpucl0_nocp", CLK_CON_DIV_CLKCMU_CPUCL0_NOCP, 0, 4),
+	/* Behind its gate, as CLK_DIV(CLKCMU_CSIS_DCPHY, GATE_CLKCMU_CSIS_DCPHY) */
 	DIV(CLK_DOUT_CMU_CSIS_DCPHY, "dout_cmu_csis_dcphy",
-	    "mout_cmu_mux_csis_dcphy", CLK_CON_DIV_CLKCMU_CSIS_DCPHY, 0, 4),
+	    "gout_cmu_csis_dcphy", CLK_CON_DIV_CLKCMU_CSIS_DCPHY, 0, 4),
 	DIV(CLK_DOUT_CMU_CSIS_NOC, "dout_cmu_csis_noc",
 	    "mout_cmu_mux_csis_noc", CLK_CON_DIV_CLKCMU_CSIS_NOC, 0, 4),
 	DIV(CLK_DOUT_CMU_CSIS_OIS_MCU, "dout_cmu_csis_ois_mcu",
@@ -1967,6 +1968,17 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	 * reads 0 as the bootloader leaves it (C1: 0x2), so only CLOCK_REQ
 	 * is switched here. Not in top_clk_regs: no manual-mode setup.
 	 */
+	/*
+	 * The CSIS DC-PHY clock (CLK_CON_GAT_GATE_CLKCMU_CSIS_DCPHY, CG_VAL
+	 * bit 21, vendor cmucal-sfr.c; MUX -> GATE -> DIV per cmucal-node.c).
+	 * The vendor leaves CMU_TOP's gates to automatic clock gating;
+	 * exynos_arm64_init_clocks() puts them in manual mode with the value
+	 * the bootloader left, which for the camera may be closed. The PHY
+	 * driver enables it.
+	 */
+	GATE(CLK_GOUT_CMU_CSIS_DCPHY, "gout_cmu_csis_dcphy",
+	     "mout_cmu_mux_csis_dcphy", CLK_CON_GAT_GATE_CLKCMU_CSIS_DCPHY, 21,
+	     0, 0),
 	GATE(CLK_GOUT_CMU_CIS_CLK0_QCH, "gout_cmu_cis_clk0_qch",
 	     "dout_cmu_div_cis_clk0", CMU_TOP_DMYQCH_CIS_CLK0, 1,
 	     CLK_SET_RATE_PARENT, 0),
