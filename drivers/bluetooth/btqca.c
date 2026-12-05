@@ -5,6 +5,7 @@
  *  Copyright (c) 2015 The Linux Foundation. All rights reserved.
  */
 #include <linux/module.h>
+#include <linux/crc32.h>
 #include <linux/firmware.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -568,23 +569,47 @@ static char *qca_nvm_patch;
 module_param_named(nvm_patch, qca_nvm_patch, charp, 0444);
 MODULE_PARM_DESC(nvm_patch, "NVM byte overrides, tag:offset=value[,...] (bring-up)");
 
-static void qca_r0s_nvm_patch_tag(struct hci_dev *hdev, u16 tag_id,
-				  u16 tag_len, u8 *data)
+/*
+ * nvm_patch_file: the same overrides from a file under qca/ (one or more
+ * "tag:offset=value" per line or comma separated; '#' starts a comment
+ * line), e.g. converted from the board's bt_nvm_loading.xml. Loaded for
+ * every NVM download. nvm_dump: log the NVM as sent, 32 bytes a line.
+ * The CRC32 (zlib's) of the NVM as sent is logged whenever either is set.
+ */
+static char *qca_nvm_patch_file;
+module_param_named(nvm_patch_file, qca_nvm_patch_file, charp, 0444);
+MODULE_PARM_DESC(nvm_patch_file, "file under qca/ with NVM byte overrides (bring-up)");
+
+static bool qca_nvm_dump;
+module_param_named(nvm_dump, qca_nvm_dump, bool, 0644);
+MODULE_PARM_DESC(nvm_dump, "log the NVM as sent (bring-up)");
+
+/* Contents of nvm_patch_file during an NVM download */
+static char *qca_r0s_nvm_patch_text;
+
+static void qca_r0s_nvm_patch_list(struct hci_dev *hdev, const char *src,
+				   u16 tag_id, u16 tag_len, u8 *data)
 {
+	unsigned int changed = 0, same = 0;
 	char *list, *p, *tok;
 
-	if (!qca_nvm_patch || !*qca_nvm_patch)
+	if (!src || !*src)
 		return;
-	list = kstrdup(qca_nvm_patch, GFP_KERNEL);
+	list = kstrdup(src, GFP_KERNEL);
 	if (!list)
 		return;
 
 	p = list;
-	while ((tok = strsep(&p, ","))) {
+	while ((tok = strsep(&p, ",\n"))) {
 		unsigned int tag, off, val;
 
-		if (sscanf(strim(tok), "%i:%i=%i", &tag, &off, &val) != 3)
+		tok = strim(tok);
+		if (!*tok || *tok == '#')
 			continue;
+		if (sscanf(tok, "%i:%i=%i", &tag, &off, &val) != 3) {
+			bt_dev_err(hdev, "QCA r0s: NVM override \"%s\" not understood", tok);
+			continue;
+		}
 		if (tag != tag_id)
 			continue;
 		if (off >= tag_len || val > 0xff) {
@@ -592,11 +617,47 @@ static void qca_r0s_nvm_patch_tag(struct hci_dev *hdev, u16 tag_id,
 				   tag, off, tag_len);
 			continue;
 		}
-		bt_dev_info(hdev, "QCA r0s: NVM tag %u byte %u: 0x%02x -> 0x%02x",
-			    tag, off, data[off], val);
+		if (data[off] == val) {
+			same++;
+			continue;
+		}
+		if (changed < 16)
+			bt_dev_info(hdev, "QCA r0s: NVM tag %u byte %u: 0x%02x -> 0x%02x",
+				    tag, off, data[off], val);
 		data[off] = val;
+		changed++;
 	}
 	kfree(list);
+
+	if (changed || same)
+		bt_dev_info(hdev, "QCA r0s: NVM tag %u: %u bytes changed, %u already as asked",
+			    tag_id, changed, same);
+}
+
+static void qca_r0s_nvm_patch_tag(struct hci_dev *hdev, u16 tag_id,
+				  u16 tag_len, u8 *data)
+{
+	qca_r0s_nvm_patch_list(hdev, qca_nvm_patch, tag_id, tag_len, data);
+	qca_r0s_nvm_patch_list(hdev, qca_r0s_nvm_patch_text, tag_id, tag_len,
+			       data);
+}
+
+static void qca_r0s_nvm_load_patch_file(struct hci_dev *hdev)
+{
+	const struct firmware *fw;
+	char name[64];
+
+	if (!qca_nvm_patch_file || !*qca_nvm_patch_file)
+		return;
+	snprintf(name, sizeof(name), "qca/%s", qca_nvm_patch_file);
+	if (request_firmware(&fw, name, &hdev->dev)) {
+		bt_dev_err(hdev, "QCA r0s: no NVM patch file %s", name);
+		return;
+	}
+	qca_r0s_nvm_patch_text = kmemdup_nul(fw->data, fw->size, GFP_KERNEL);
+	bt_dev_info(hdev, "QCA r0s: NVM patch file %s, %zu bytes", name,
+		    fw->size);
+	release_firmware(fw);
 }
 
 static unsigned int qca_reread_version;
@@ -1087,9 +1148,26 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	memcpy(data, fw->data, size);
 	release_firmware(fw);
 
+	if (config->type == TLV_TYPE_NVM)
+		qca_r0s_nvm_load_patch_file(hdev);
 	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
+	kfree(qca_r0s_nvm_patch_text);
+	qca_r0s_nvm_patch_text = NULL;
 	if (ret)
 		goto out;
+
+	if (config->type == TLV_TYPE_NVM &&
+	    (qca_nvm_dump || qca_nvm_patch_file || qca_nvm_patch)) {
+		bt_dev_info(hdev, "QCA r0s: NVM as sent: %d bytes, crc32 %08x",
+			    size, crc32_le(~0, data, size) ^ ~0);
+		if (qca_nvm_dump) {
+			int off;
+
+			for (off = 0; off < size; off += 32)
+				bt_dev_info(hdev, "QCA r0s: NVM %04x: %*ph", off,
+					    min(32, size - off), data + off);
+		}
+	}
 
 	/*
 	 * tlv_reply_lenient: this controller answers every segment, whatever
