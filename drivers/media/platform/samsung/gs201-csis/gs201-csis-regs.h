@@ -189,6 +189,12 @@
  * after the soft reset on the Exynos 2200), never written by the vendor
  */
 #define CSIS_V8_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 12)
+
+/* v8 per-VC error sources (csi_regs[] of is-hw-csi-v8_0.h); MSK at -4 */
+#define CSIS_V8_ERR_LOST_FS		0x614
+#define CSIS_V8_ERR_LOST_FE		0x61c
+#define CSIS_V8_ERR_VRESOL		0x624
+#define CSIS_V8_ERR_HRESOL		0x62c
 #define CSIS_V8_INTERLEAVE_VC_ONLY	2	/* exynos_is_dt.h CSI_MODE_VC_ONLY */
 #define CSIS_V8_UPD_SDW_ALL		U32_MAX	/* csi_hw_enable() */
 #define CSIS_V8_PHY_CMN_ENABLE_CLK	BIT(0)
