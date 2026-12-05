@@ -556,6 +556,49 @@ module_param_named(pre_patch_probe, qca_pre_patch_probe, bool, 0644);
 MODULE_PARM_DESC(pre_patch_probe,
 		 "before the patch download, send board ID, build info and HCI_Read_Local_Version (bring-up)");
 
+/*
+ * Bring-up: byte overrides for NVM tags, "tag:offset=value[,...]" (decimal
+ * or 0x), applied to the tag's data after the driver's own changes. The
+ * stock HAL applies the board's /vendor/firmware/bt_nvm_loading.xml to the
+ * NVM the same way (PatchDLManager::ReadTlvInfo, UpdateNvmFromXML) before
+ * it sends it; on r0s that changes tag 36, "External Power Configuration",
+ * among RF settings.
+ */
+static char *qca_nvm_patch;
+module_param_named(nvm_patch, qca_nvm_patch, charp, 0444);
+MODULE_PARM_DESC(nvm_patch, "NVM byte overrides, tag:offset=value[,...] (bring-up)");
+
+static void qca_r0s_nvm_patch_tag(struct hci_dev *hdev, u16 tag_id,
+				  u16 tag_len, u8 *data)
+{
+	char *list, *p, *tok;
+
+	if (!qca_nvm_patch || !*qca_nvm_patch)
+		return;
+	list = kstrdup(qca_nvm_patch, GFP_KERNEL);
+	if (!list)
+		return;
+
+	p = list;
+	while ((tok = strsep(&p, ","))) {
+		unsigned int tag, off, val;
+
+		if (sscanf(strim(tok), "%i:%i=%i", &tag, &off, &val) != 3)
+			continue;
+		if (tag != tag_id)
+			continue;
+		if (off >= tag_len || val > 0xff) {
+			bt_dev_err(hdev, "QCA r0s: NVM tag %u offset %u out of range (length %u)",
+				   tag, off, tag_len);
+			continue;
+		}
+		bt_dev_info(hdev, "QCA r0s: NVM tag %u byte %u: 0x%02x -> 0x%02x",
+			    tag, off, data[off], val);
+		data[off] = val;
+	}
+	kfree(list);
+}
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -832,6 +875,8 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				break;
 			}
 
+			qca_r0s_nvm_patch_tag(hdev, tag_id, tag_len,
+					      tlv_nvm->data);
 			idx += sizeof(struct tlv_type_nvm) + tag_len;
 		}
 		break;
