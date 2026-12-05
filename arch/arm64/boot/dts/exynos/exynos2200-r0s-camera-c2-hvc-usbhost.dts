@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): exynos2200-r0s-camera-c2-hvc.dts with
+ * USB host mode on the USB-C port.
+ *
+ * The MAX77705 USB-C driver (max77705-usbc) follows the port's CC state:
+ * when the firmware reports the phone as the source with data role DFP
+ * (an OTG adapter, a USB-C stick, a DAC or a keyboard: Rd on CC), it turns
+ * on the charger's OTG boost (VBUS out, 900 mA limit) and switches dwc3 to
+ * host; on detach, or when a host (laptop) or charger is the source, VBUS
+ * goes off first and dwc3 goes back to device mode, so the USB network
+ * gadget comes back. The boost is never turned on while the charger or the
+ * CC block sees a VBUS it does not drive.
+ *
+ * Nothing else differs. The module parameters role_switch=0 / vbus=0 of
+ * max77705-usbc still turn either off at runtime.
+ */
+
+#include "exynos2200-r0s-camera-c2-hvc.dts"
+
+&max77705_usbc {
+	maxim,enable-host-role;
+	maxim,enable-otg-vbus;
+};

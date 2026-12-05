@@ -735,11 +735,13 @@
 	 * in the vendor drivers/mfd/max77705/max77705.c), and the charger at
 	 * 0x69 (I2C_ADDR_CHG) whose OTG boost gives VBUS when the phone is the
 	 * source. The driver (max77705-usbc, a module) only reads the CC
-	 * status unless its role_switch and vbus parameters are set. It does
+	 * status unless maxim,enable-host-role and maxim,enable-otg-vbus
+	 * (exynos2200-r0s-camera-c2-hvc-usbhost.dts) or its role_switch and
+	 * vbus parameters turn following the port on. It does
 	 * not use the PMIC interrupt (gpa0-0, shared with the charger and the
 	 * fuel gauge) but polls.
 	 */
-	usb-typec@25 {
+	max77705_usbc: usb-typec@25 {
 		compatible = "maxim,max77705-usbc";
 		reg = <0x25>, <0x69>;
 		reg-names = "usbc", "charger";
