@@ -331,6 +331,7 @@ struct gs201_csis {
 	unsigned int wdma_arm;		/* link frame ends left before the WDMA starts */
 	bool cphy;			/* the link's endpoint is C-PHY */
 	bool lrte_epd;			/* the sensor sends LRTE packet delimiters */
+	bool descramble;		/* v8: the sensor scrambles its C-PHY data */
 	struct regmap *sysreg;
 
 	struct v4l2_device v4l2_dev;
@@ -584,6 +585,15 @@ MODULE_PARM_DESC(qurgent, "Write the DMA common QURGENT enable at start (bring-u
  * soft reset leaves (5 on this SoC, the first C2 runs); -1 keeps that,
  * 0..15 sets it (diagnosis).
  */
+/*
+ * Exynos 2200, diagnosis: the link's DESCRAMBLE_EN (CMN_CTRL bit 3, set by
+ * the vendor from the is_sensor node's "scramble"); -1 from the device tree
+ * (samsung,descramble), 0 off, 1 on. C-PHY links only.
+ */
+static int descramble = -1;
+module_param(descramble, int, 0644);
+MODULE_PARM_DESC(descramble, "Exynos 2200 C-PHY descrambling: -1 device tree, 0 off, 1 on");
+
 static int deskew_level = -1;
 module_param(deskew_level, int, 0644);
 MODULE_PARM_DESC(deskew_level, "Exynos 2200: link DESKEW_LEVEL, -1 keep the reset value (vendor), 0..15 set");
@@ -851,7 +861,8 @@ static void gs201_csis_link_start(struct gs201_csis *csis,
 		cmn_keep = link_read(csis, CSIS_CMN_CTRL) &
 			   ~(CSIS_CMN_CTRL_CSI_EN | CSIS_CMN_CTRL_SW_RESET |
 			     CSIS_CMN_CTRL_LANE_NUMBER | CSIS_CMN_CTRL_INTERLEAVE |
-			     CSIS_CMN_CTRL_F13 | CSIS_CMN_CTRL_CPHY);
+			     CSIS_CMN_CTRL_F13 | CSIS_CMN_CTRL_CPHY |
+			     (csis->soc->v8 ? CSIS_V8_CMN_CTRL_DESCRAMBLE : 0));
 		for (ch = 0; ch < 4; ch++)
 			cfg_keep[ch] = link_read(csis, CSIS_ISP_CONFIG_CH(ch)) &
 				       ~(CSIS_ISPCFG_DATAFORMAT | CSIS_ISPCFG_PIXEL_MODE |
@@ -940,6 +951,9 @@ static void gs201_csis_link_start(struct gs201_csis *csis,
 		   FIELD_PREP(CSIS_CMN_CTRL_INTERLEAVE,
 			      csis->soc->v8 ? CSIS_V8_INTERLEAVE_VC_ONLY : 3) |
 		   (csis->soc->v8 ? 0 : FIELD_PREP(CSIS_CMN_CTRL_F13, 2)) |
+		   (csis->soc->v8 && csis->cphy &&
+		    (descramble >= 0 ? descramble : csis->descramble) ?
+		    CSIS_V8_CMN_CTRL_DESCRAMBLE : 0) |
 		   (cmn_ctrl_extra >= 0 ? cmn_ctrl_extra : csis->soc->cmn_ctrl_extra) |
 		   (csis->cphy ? CSIS_CMN_CTRL_CPHY : 0));
 }
@@ -3183,6 +3197,10 @@ no_wdma:
 	csis->wdma_ch = wdma_channel;
 	csis->lrte_epd = device_property_read_bool(dev,
 						   "google,lrte-packet-delimiters");
+	csis->descramble = device_property_read_bool(dev, "samsung,descramble");
+	if (csis->descramble && (!csis->soc->v8 || !csis->cphy))
+		return dev_err_probe(dev, -EINVAL,
+				     "samsung,descramble needs an Exynos 2200 C-PHY link\n");
 
 	if (csis->soc->wdma) {
 		csis->sysreg = syscon_regmap_lookup_by_phandle(dev->of_node,
@@ -3273,10 +3291,11 @@ no_wdma:
 		dev_info(dev, "link %u version 0x%08x\n", csis->link_id,
 			 link_read(csis, CSIS_VERSION));
 
-	dev_info(dev, "link %u -> WDMA context %u, %u %s%s\n",
+	dev_info(dev, "link %u -> WDMA context %u, %u %s%s%s\n",
 		 csis->link_id, csis->ctx_id, csis->bus.num_data_lanes,
 		 csis->cphy ? "C-PHY trios" : "D-PHY data lanes",
-		 csis->lrte_epd ? ", LRTE packet delimiters" : "");
+		 csis->lrte_epd ? ", LRTE packet delimiters" : "",
+		 csis->descramble ? ", descrambled" : "");
 
 	return 0;
 

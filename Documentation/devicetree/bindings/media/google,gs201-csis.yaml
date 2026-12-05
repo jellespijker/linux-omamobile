@@ -88,6 +88,12 @@ properties:
       which the link must be told to expect; without it, such a link
       decodes frame starts and nothing else.
 
+  samsung,descramble:
+    type: boolean
+    description:
+      Exynos 2200 C-PHY links only. The sensor scrambles its C-PHY data
+      (the stock is_sensor node's "scramble"), so the link descrambles it.
+
   memory-region:
     maxItems: 1
     description: Pool for capture buffers the WDMA can address.

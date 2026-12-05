@@ -189,6 +189,7 @@
  * after the soft reset on the Exynos 2200), never written by the vendor
  */
 #define CSIS_V8_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 12)
+#define CSIS_V8_CMN_CTRL_DESCRAMBLE	BIT(3)		/* csi_fields[] DESCRAMBLE_EN */
 
 /* v8 per-VC error sources (csi_regs[] of is-hw-csi-v8_0.h); MSK at -4 */
 #define CSIS_V8_ERR_LOST_FS		0x614
