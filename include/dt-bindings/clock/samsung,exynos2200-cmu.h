@@ -289,6 +289,14 @@
  * vendor cmucal-node.c)
  */
 #define CLK_GOUT_CMU_CSIS_DCPHY			256
+/*
+ * The tele camera's master clock: the CMU_TOP gate in front of its divider
+ * (CLK_CON_GAT_GATE_CLKCMU_CIS_CLK3 at 0x203c) and the divider's clock
+ * request on the way to the pad (DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLK3 at
+ * 0x3010, CLOCK_REQ bit 1), as for CIS_CLK0 (vendor cmucal-sfr.c)
+ */
+#define CLK_GOUT_CMU_CIS_CLK3			257
+#define CLK_GOUT_CMU_CIS_CLK3_QCH		258
 
 /* CMU_ALIVE */
 #define CLK_MOUT_ALIVE_NOC_USER			1

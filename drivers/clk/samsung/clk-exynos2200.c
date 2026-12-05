@@ -17,7 +17,7 @@
 #include "clk-exynos-arm64.h"
 
 /* NOTE: Must be equal to the last clock ID increased by one */
-#define CLKS_NR_TOP			(CLK_GOUT_CMU_CSIS_DCPHY + 1)
+#define CLKS_NR_TOP			(CLK_GOUT_CMU_CIS_CLK3_QCH + 1)
 #define CLKS_NR_ALIVE			(CLK_DOUT_ALIVE_DSP_NOC + 1)
 #define CLKS_NR_PERIS			(CLK_DOUT_PERIS_DDD_CTRL + 1)
 #define CLKS_NR_CMGP			(CLK_DOUT_CMGP_USI6 + 1)
@@ -289,6 +289,7 @@
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK1		0x2034
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK2		0x2038
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK3		0x203c
+#define CMU_TOP_DMYQCH_CIS_CLK3			0x3010
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK4		0x2040
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK5		0x2044
 #define CLK_CON_GAT_GATE_CLKCMU_CIS_CLK6		0x2048
@@ -1736,8 +1737,9 @@ static const struct samsung_div_clock top_div_clks[] __initconst = {
 	    "mout_cmu_mux_cis_clk1", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK1, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK2, "dout_cmu_div_cis_clk2",
 	    "mout_cmu_mux_cis_clk2", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK2, 0, 5),
+	/* CIS_CLK3 (the tele camera) too */
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK3, "dout_cmu_div_cis_clk3",
-	    "mout_cmu_mux_cis_clk3", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK3, 0, 5),
+	    "gout_cmu_cis_clk3", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK3, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK4, "dout_cmu_div_cis_clk4",
 	    "mout_cmu_mux_cis_clk4", CLK_CON_DIV_DIV_CLKCMU_CIS_CLK4, 0, 5),
 	DIV(CLK_DOUT_CMU_DIV_CIS_CLK5, "dout_cmu_div_cis_clk5",
@@ -1981,6 +1983,12 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
 	     0, 0),
 	GATE(CLK_GOUT_CMU_CIS_CLK0_QCH, "gout_cmu_cis_clk0_qch",
 	     "dout_cmu_div_cis_clk0", CMU_TOP_DMYQCH_CIS_CLK0, 1,
+	     CLK_SET_RATE_PARENT, 0),
+	/* The tele camera's (CIS_CLK3), switched the same way */
+	GATE(CLK_GOUT_CMU_CIS_CLK3, "gout_cmu_cis_clk3", "mout_cmu_mux_cis_clk3",
+	     CLK_CON_GAT_GATE_CLKCMU_CIS_CLK3, 21, 0, 0),
+	GATE(CLK_GOUT_CMU_CIS_CLK3_QCH, "gout_cmu_cis_clk3_qch",
+	     "dout_cmu_div_cis_clk3", CMU_TOP_DMYQCH_CIS_CLK3, 1,
 	     CLK_SET_RATE_PARENT, 0),
 };
 
