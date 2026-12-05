@@ -1271,7 +1271,12 @@ static void exynos2200_csis_wdma_start(struct gs201_csis *csis)
 	if (wdma_fmt)
 		fmt = wdma_fmt;
 	else if (csis->fmt->bpp == 10)
-		fmt = CSIS_V8_WDMA_FMT_U10BIT_PACK;
+		/*
+		 * The buffer is V4L2 SGRBG10P, so the MIPI byte layout
+		 * (csi_hw_s_config_dma(): HW_FORMAT_AND10 packed), not
+		 * U10BIT_PACK's bit stream, which the first frames had
+		 */
+		fmt = CSIS_V8_WDMA_FMT_ANDROID10;
 	else
 		fmt = CSIS_V8_WDMA_FMT_DIM_1D | CSIS_V8_WDMA_FMT_U8BIT_PACK;
 	wdma_ch_write(csis, CSIS_WDMA_FMT, fmt);

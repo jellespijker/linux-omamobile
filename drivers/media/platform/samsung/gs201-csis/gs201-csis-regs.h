@@ -223,6 +223,12 @@
 #define CSIS_V8_WDMA_FMT_DIM_1D		BIT(6)
 #define CSIS_V8_WDMA_FMT_U8BIT_PACK	0x0	/* CSIS_DMA_FMT_U8BIT_PACK */
 #define CSIS_V8_WDMA_FMT_U10BIT_PACK	0x4	/* CSIS_DMA_FMT_U10BIT_PACK */
+/*
+ * CSIS_DMA_FMT_ANDROID10: the MIPI RAW10 byte layout (four high bytes, then
+ * one byte of the four pixels' low bits), V4L2's Sxxxx10P. U10BIT_PACK is a
+ * plain little-endian bit stream instead (pixel n at bits 10n..10n+9).
+ */
+#define CSIS_V8_WDMA_FMT_ANDROID10	0x7
 #define CSIS_V8_WDMA_RESOL_V		GENMASK(31, 16)
 #define CSIS_V8_WDMA_RESOL_H		GENMASK(15, 0)
 #define CSIS_V8_WDMA_FRO_FRM		0x0b8
