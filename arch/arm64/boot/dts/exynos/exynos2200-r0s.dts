@@ -226,6 +226,20 @@
 			no-map;
 		};
 
+		/*
+		 * UFS DMA cannot reach [0xb6c00000, 0xbff80000): every read into a
+		 * buffer there ends in a host System Bus Fatal Error (UFSHCI IS bit 17)
+		 * and a reset, while the CPU can use the memory and everything below
+		 * 0xb6c00000 reads cleanly (ufs-dmatest split sweep, 2026-12-05:
+		 * 1180 of 1180 chunks failed in this range, 0 below). The owner (secure
+		 * world or hypervisor carve-out below el3mon) is not known yet; keep
+		 * Linux off it so no page cache or DMA buffer lands there.
+		 */
+		ufs-unreachable@b6c00000 {
+			reg = <0x0 0xb6c00000 0x0 0x09380000>;
+			no-map;
+		};
+
 		el3mon@bff80000 {
 			reg = <0x0 0xbff80000 0x0 0x00080000>;
 			no-map;
