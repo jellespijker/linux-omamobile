@@ -92,9 +92,11 @@
  * S2MPB02 LDO18, stock "VDD_PROXY_LED_3P3" (3.3 V, dtbo7.dts _ldo18_reg,
  * no consumer in the stock tree): the likely supply of the front
  * proximity sensor's IR LED (STK33915, exynos2200-r0s-sensors.dtsi), whose
- * proximity reading stays 0 without it. stk3310 has no supply property,
- * so it is kept on. It comes on when s2mpb02-regulator loads (the camera
- * test's pmic stage).
+ * proximity reading stayed 0 with only it on: the hub firmware also
+ * raises gph3-1 (prox_led, exynos2200-r0s-sensors.dtsi) for the LED. Kept
+ * on, but not made prox_led's input: s2mpb02-regulator only loads in the
+ * camera test's pmic stage, and stk3310 would wait for it. It comes on
+ * when s2mpb02-regulator loads.
  */
 &s2mpb02 {
 	regulators {
