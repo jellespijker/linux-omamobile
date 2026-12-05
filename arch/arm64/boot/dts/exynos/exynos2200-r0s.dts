@@ -2023,6 +2023,61 @@
 
 /* ---- END feat/sensors: rear ambient light sensor ---- */
 
+/* ---- BEGIN phone/next: NFC (disabled) ---- */
+
+/*
+ * NXP SN220 NFC controller, stock dtbo7.dts fragment@35-37 (lines
+ * 3964-4016): pn547@28 on hsi2c_28, next to the TSL2510 at 0x29.
+ *
+ *  - pn547,irq-gpio = <&gpa2 3 0>: the controller's IRQ, active high
+ *    (stock GIC 499 "pn547", level). Stock gives it no pin state; here
+ *    it is an EINT with a pull-down, so it cannot float while the
+ *    controller is unpowered (VEN low).
+ *  - pn547,ven-gpio = <&s2mps26_gpio 10 0>: VEN on the sub-PMIC's
+ *    gpio_s10 (stock nfc_en: function 1 = output, no pull).
+ *  - pn547,clk_req-gpio = <&gpa4 0 0>, stock nfc_clk_req: function 2, the
+ *    pad's hardware clock-request function, pull-down. Only the pin state
+ *    is needed; no driver touches it.
+ *  - No firmware-download GPIO in stock: the SN2xx family downloads over
+ *    NCI, with VEN alone.
+ *  - nfc_pvdd-supply = <&l23_reg> with pn547,late_pvdd_en: PVDD is LDO23M
+ *    (1.8 V), already ldo23m_reg for the TSL2510's vddio. The nxp-nci
+ *    binding has no supply, so the variant that enables this node keeps
+ *    ldo23m_reg always on (exynos2200-r0s-audio.dts).
+ *
+ * The bus runs at 400 kHz as in stock. Disabled here; enabled by
+ * exynos2200-r0s-audio.dts (with s2mps26_gpio, enabled from the -bt
+ * board on).
+ */
+&hsi2c_28 {
+	nfc: nfc@28 {
+		compatible = "nxp,pn547", "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+		interrupts-extended = <&gpa2 3 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&s2mps26_gpio 10 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&nfc_int>, <&nfc_clk_req>;
+		pinctrl-names = "default";
+		status = "disabled";
+	};
+};
+
+&pinctrl_alive {
+	nfc_int: nfc-int-pins {
+		samsung,pins = "gpa2-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+
+	/* Stock nfc_clk_req (dtbo7.dts fragment@36) */
+	nfc_clk_req: nfc-clk-req-pins {
+		samsung,pins = "gpa4-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+	};
+};
+
+/* ---- END phone/next: NFC (disabled) ---- */
+
 /* ---- BEGIN audio/ws0-contracts: ABOX, Serial LIF, power, clocks (disabled) ---- */
 
 /*
