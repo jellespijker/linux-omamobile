@@ -146,6 +146,17 @@ static bool log_host_wake;
 module_param(log_host_wake, bool, 0644);
 MODULE_PARM_DESC(log_host_wake, "Log HOST_WAKE edges (bring-up)");
 
+/*
+ * Bring-up: after the operating speed change, do what the stock HAL's
+ * SetBaudRateReq does next: wait 20 ms with flow control back on, then
+ * wait for the controller's vendor event at the new speed (the HAL reads
+ * one; for this SoC it skips the Command Complete, persist.vendor.bt_uart.
+ * skipcc defaults to 1). Logs what arrives.
+ */
+static bool stock_baud_switch;
+module_param(stock_baud_switch, bool, 0644);
+MODULE_PARM_DESC(stock_baud_switch, "After the speed change, wait for the controller's vendor event as stock does (bring-up)");
+
 /* Bring-up: log every in-band sleep byte received from the controller */
 static bool log_ibs;
 module_param(log_ibs, bool, 0644);
@@ -1763,6 +1774,25 @@ error:
 			bt_dev_info(hu->hdev, "waiting %u ms after the baud rate change",
 				    baud_change_delay_ms);
 			msleep(baud_change_delay_ms);
+		}
+
+		if (stock_baud_switch) {
+			unsigned long end;
+
+			bt_dev_info(hu->hdev, "r0s: speed %u (code 0x%02x) sent, host switched; waiting for the vendor event",
+				    speed, qca_baudrate);
+			WRITE_ONCE(qca_r0s_vse_seen, false);
+			WRITE_ONCE(qca_r0s_watch_events, true);
+			msleep(20);
+			end = jiffies + msecs_to_jiffies(500);
+			while (time_before(jiffies, end) &&
+			       !READ_ONCE(qca_r0s_vse_seen))
+				msleep(10);
+			WRITE_ONCE(qca_r0s_watch_events, false);
+			bt_dev_info(hu->hdev, "r0s: speed change: %s",
+				    READ_ONCE(qca_r0s_vse_seen) ?
+				    "vendor event seen at the new speed" :
+				    "no vendor event within 520 ms");
 		}
 
 		switch (soc_type) {
