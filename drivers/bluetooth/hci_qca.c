@@ -107,6 +107,21 @@ module_param(cold_cycle_retries, bool, 0644);
 MODULE_PARM_DESC(cold_cycle_retries,
 		 "Also run the cold cycle before each setup retry (bring-up)");
 
+/*
+ * Bring-up: keep in-band sleep off on the host after setup (stock r0s
+ * uses the BT_WAKE/HOST_WAKE GPIOs instead; pair with btqca nvm_ibs=0 so
+ * the controller does not expect it either). Suspend then waits for the
+ * flag and fails: bring-up only.
+ */
+static bool ibs_off;
+module_param(ibs_off, bool, 0644);
+MODULE_PARM_DESC(ibs_off, "Do not enable in-band sleep after setup (bring-up)");
+
+/* Bring-up: log every in-band sleep byte received from the controller */
+static bool log_ibs;
+module_param(log_ibs, bool, 0644);
+MODULE_PARM_DESC(log_ibs, "Log in-band sleep bytes from the controller (bring-up)");
+
 /* Controller dump header */
 #define QCA_SSR_DUMP_HANDLE		0x0108
 #define QCA_DUMP_PACKET_SIZE		255
@@ -1009,6 +1024,8 @@ static int qca_ibs_sleep_ind(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_SLEEP_IND);
+	if (log_ibs || READ_ONCE(qca_r0s_watch_events))
+		bt_dev_info(hdev, "r0s: controller sent in-band SLEEP_IND (0xfe)");
 
 	device_want_to_sleep(hu);
 
@@ -1021,6 +1038,8 @@ static int qca_ibs_wake_ind(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_WAKE_IND);
+	if (log_ibs || READ_ONCE(qca_r0s_watch_events))
+		bt_dev_info(hdev, "r0s: controller sent in-band WAKE_IND (0xfd)");
 
 	device_want_to_wakeup(hu);
 
@@ -1033,6 +1052,8 @@ static int qca_ibs_wake_ack(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_WAKE_ACK);
+	if (log_ibs || READ_ONCE(qca_r0s_watch_events))
+		bt_dev_info(hdev, "r0s: controller sent in-band WAKE_ACK (0xfc)");
 
 	device_woke_up(hu);
 
@@ -2146,7 +2167,10 @@ retry:
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name);
 	if (!ret) {
-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		if (ibs_off)
+			bt_dev_info(hdev, "r0s: in-band sleep stays off (ibs_off)");
+		else
+			clear_bit(QCA_IBS_DISABLED, &qca->flags);
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;

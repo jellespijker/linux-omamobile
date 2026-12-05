@@ -412,6 +412,33 @@ EXPORT_SYMBOL_GPL(qca_r0s_watch_events);
 bool qca_r0s_vse_seen;
 EXPORT_SYMBOL_GPL(qca_r0s_vse_seen);
 
+/*
+ * Bring-up: NVM tag 17 (HCI transport) byte 0. The driver sets bit 7
+ * (software in-band sleep) on every controller; the stock r0s NVM
+ * (hpnv21.bab) has 0x15 there, and stock Android uses the BT_WAKE/HOST_WAKE
+ * GPIOs for sleep (btpower.c, BT_LPM), not in-band sleep. 0 keeps the
+ * file's byte; -1 is the driver's behaviour. Pair with hci_uart ibs_off=1.
+ */
+static int qca_nvm_ibs = -1;
+module_param_named(nvm_ibs, qca_nvm_ibs, int, 0644);
+MODULE_PARM_DESC(nvm_ibs,
+		 "NVM tag 17 in-band sleep bit: -1 set it (default), 0 leave the file's byte (bring-up)");
+
+/*
+ * Bring-up: with tlv_reply_lenient on WCN6855, send the stock HAL's
+ * commands between the NVM and HCI_Reset, in its order (SocInit):
+ * GetBuildInfoReq (0xfc00 20), GetAddOnFeatureList (0xfc1d), GetOTPBytesInfo
+ * (0xfc09 00 0a), each waited for as the HAL does once a download has set
+ * its "read a reply" flag, then EnableControllerLog (0xfc17 00 00, no
+ * wait). DisableInternalLdo (0xfc0c 32) only runs on stock with an
+ * external LDO and EnableEnhControllerLog only on some products with an
+ * unlocked boot state; both are left out. Every event is logged.
+ */
+static bool qca_stock_post_nvm;
+module_param_named(stock_post_nvm, qca_stock_post_nvm, bool, 0644);
+MODULE_PARM_DESC(stock_post_nvm,
+		 "with tlv_reply_lenient on WCN6855: the stock HAL's commands between the NVM and HCI_Reset (bring-up)");
+
 static unsigned int qca_reread_version;
 module_param_named(reread_version, qca_reread_version, uint, 0644);
 MODULE_PARM_DESC(reread_version,
@@ -643,9 +670,15 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				 * enabling software inband sleep
 				 * onto controller side.
 				 */
-				tlv_nvm->data[0] |= 0x80;
+				if (qca_nvm_ibs < 0)
+					tlv_nvm->data[0] |= 0x80;
 
 				/* UART Baud Rate */
+				if (qca_tlv_reply_lenient || qca_nvm_ibs >= 0)
+					bt_dev_info(hdev, "QCA r0s: NVM tag 17 file %*ph, baud byte set to 0x%02x, in-band sleep bit %s",
+						    (int)min_t(int, tag_len, 6),
+						    tlv_nvm->data, nvm_baud_rate,
+						    qca_nvm_ibs < 0 ? "set" : "as in the file");
 				if (soc_type >= QCA_WCN3991)
 					tlv_nvm->data[1] = nvm_baud_rate;
 				else
@@ -996,6 +1029,38 @@ static void qca_r0s_stock_controller_log(struct hci_dev *hdev)
 	WRITE_ONCE(qca_r0s_watch_events, false);
 }
 
+/* One stock HAL command with a waited-for reply, everything logged */
+static void qca_r0s_stock_cmd(struct hci_dev *hdev, const char *name,
+			      u16 opcode, const u8 *param, u8 plen)
+{
+	struct sk_buff *skb;
+
+	bt_dev_info(hdev, "QCA r0s: stock %s: 0x%04x %*ph", name, opcode,
+		    (int)plen, param);
+	WRITE_ONCE(qca_r0s_watch_events, true);
+	skb = __hci_cmd_sync_ev(hdev, opcode, plen, param, 0, HCI_INIT_TIMEOUT);
+	WRITE_ONCE(qca_r0s_watch_events, false);
+	if (IS_ERR(skb)) {
+		bt_dev_err(hdev, "QCA r0s: stock %s: no reply (%ld)", name,
+			   PTR_ERR(skb));
+		return;
+	}
+	bt_dev_info(hdev, "QCA r0s: stock %s reply (%u bytes): %*ph", name,
+		    skb->len, (int)min_t(unsigned int, skb->len, 32), skb->data);
+	kfree_skb(skb);
+}
+
+static void qca_r0s_stock_post_nvm(struct hci_dev *hdev)
+{
+	static const u8 build_info[] = { EDL_GET_BUILD_INFO_CMD };
+	static const u8 otp[] = { 0x00, 0x0a };
+
+	qca_r0s_stock_cmd(hdev, "GetBuildInfoReq", EDL_PATCH_CMD_OPCODE,
+			  build_info, sizeof(build_info));
+	qca_r0s_stock_cmd(hdev, "GetAddOnFeatureList", 0xfc1d, NULL, 0);
+	qca_r0s_stock_cmd(hdev, "GetOTPBytesInfo", 0xfc09, otp, sizeof(otp));
+}
+
 int qca_set_bdaddr_rome(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 {
 	struct sk_buff *skb;
@@ -1330,6 +1395,8 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	case QCA_WCN6855:
 	case QCA_WCN7850:
 		if (soc_type == QCA_WCN6855 && qca_tlv_reply_lenient) {
+			if (qca_stock_post_nvm)
+				qca_r0s_stock_post_nvm(hdev);
 			qca_r0s_stock_controller_log(hdev);
 			break;
 		}
