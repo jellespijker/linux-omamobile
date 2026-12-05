@@ -75,6 +75,116 @@
 #include "gs201-csis-regs.h"
 #include "zumapro-csis-core.h"
 
+/*
+ * Bring-up tracing (C2: the first stream-on reset the phone with nothing
+ * logged). With trace_delay_ms set, every MMIO access of this driver made
+ * in task context, and every SYSREG_CSIS access of the stream-on path, is
+ * announced with its physical address before it is made, then the driver
+ * waits (sleeps, or busy-waits under a lock) so the line leaves the phone
+ * before a possible bus hang. Accesses from the interrupt handler are not
+ * announced. stream_stop_after ends the link's stream-on after a step and
+ * undoes it: 1 SYSREG_CSIS read, 2 PHY mode and configuration (no
+ * register), 3 PHY power-on, 4 link start, 0 (default) all, ending with
+ * the sensor's stream-on.
+ */
+static unsigned int trace_delay_ms;
+module_param(trace_delay_ms, uint, 0644);
+MODULE_PARM_DESC(trace_delay_ms, "Announce each register access and wait this many ms (0: off)");
+
+static unsigned int stream_stop_after;
+module_param(stream_stop_after, uint, 0644);
+MODULE_PARM_DESC(stream_stop_after, "End the link's stream-on after this step (0: all)");
+
+#define CSIS_TRACE_REGIONS	6
+
+static struct {
+	const void __iomem *virt;
+	phys_addr_t phys;
+	resource_size_t size;
+	const char *name;
+} csis_trace_map[CSIS_TRACE_REGIONS];
+
+static struct device *csis_trace_dev;
+
+static void csis_trace_region(const char *name, void __iomem *virt,
+			      const struct resource *res)
+{
+	unsigned int i;
+
+	for (i = 0; i < CSIS_TRACE_REGIONS; i++) {
+		if (csis_trace_map[i].virt && csis_trace_map[i].virt != virt)
+			continue;
+		csis_trace_map[i].virt = virt;
+		csis_trace_map[i].phys = res->start;
+		csis_trace_map[i].size = resource_size(res);
+		csis_trace_map[i].name = name;
+		return;
+	}
+}
+
+static void csis_trace_wait(void)
+{
+	unsigned int ms = READ_ONCE(trace_delay_ms);
+
+	if (preemptible())
+		msleep(ms);
+	else
+		mdelay(ms);
+}
+
+static void csis_trace_mmio(const char *op, const void __iomem *addr,
+			    u32 val)
+{
+	phys_addr_t pa = 0;
+	const char *name = "?";
+	unsigned int i;
+
+	if (!READ_ONCE(trace_delay_ms) || !in_task() || !csis_trace_dev)
+		return;
+
+	for (i = 0; i < CSIS_TRACE_REGIONS; i++) {
+		const u8 __iomem *v = csis_trace_map[i].virt;
+
+		if (v && (const u8 __iomem *)addr >= v &&
+		    (const u8 __iomem *)addr < v + csis_trace_map[i].size) {
+			pa = csis_trace_map[i].phys +
+			     ((const u8 __iomem *)addr - v);
+			name = csis_trace_map[i].name;
+			break;
+		}
+	}
+	if (op[0] == 'w')
+		dev_info(csis_trace_dev, "about to write %s %pa = 0x%08x\n", name, &pa, val);
+	else
+		dev_info(csis_trace_dev, "about to read %s %pa\n", name, &pa);
+	csis_trace_wait();
+}
+
+static void csis_trace_sysreg(const char *op, u32 off, u32 val)
+{
+	if (!READ_ONCE(trace_delay_ms) || !in_task() || !csis_trace_dev)
+		return;
+	dev_info(csis_trace_dev, "about to %s SYSREG_CSIS 0x%x = 0x%08x\n", op, off, val);
+	csis_trace_wait();
+}
+
+static u32 csis_traced_readl(const void __iomem *addr)
+{
+	csis_trace_mmio("read", addr, 0);
+	return readl(addr);
+}
+
+static void csis_traced_writel(u32 val, void __iomem *addr)
+{
+	csis_trace_mmio("write", addr, val);
+	writel(val, addr);
+}
+
+#undef readl
+#undef writel
+#define readl(a)	csis_traced_readl(a)
+#define writel(v, a)	csis_traced_writel(v, a)
+
 #define CSIS_DRIVER_NAME	"gs201-csis"
 
 #define CSIS_PAD_SINK		0
@@ -633,6 +743,27 @@ static const struct gs201_csis_format *gs201_csis_find_fourcc(u32 fourcc)
 	return NULL;
 }
 
+static int csis_sysreg_write(struct regmap *map, unsigned int reg,
+			     unsigned int val)
+{
+	csis_trace_sysreg("write", reg, val);
+	return regmap_write(map, reg, val);
+}
+
+static int csis_sysreg_update(struct regmap *map, unsigned int reg,
+			      unsigned int mask, unsigned int val)
+{
+	csis_trace_sysreg("update", reg, val);
+	return regmap_update_bits(map, reg, mask, val);
+}
+
+static int csis_sysreg_read(struct regmap *map, unsigned int reg,
+			    unsigned int *val)
+{
+	csis_trace_sysreg("read", reg, 0);
+	return regmap_read(map, reg, val);
+}
+
 static inline u32 link_read(struct gs201_csis *csis, u32 reg)
 {
 	return readl(csis->link + reg);
@@ -993,33 +1124,33 @@ static int gs201_csis_route(struct gs201_csis *csis)
 	if (csis->soc->v8) {
 		u32 mux = CSIS_V8_SYSREG_WDMA_MUX(csis->ctx_id);
 
-		ret = regmap_read(csis->sysreg, mux, &csis->mux_saved);
+		ret = csis_sysreg_read(csis->sysreg, mux, &csis->mux_saved);
 		if (ret)
 			return ret;
-		ret = regmap_write(csis->sysreg, mux, csis->link_id);
+		ret = csis_sysreg_write(csis->sysreg, mux, csis->link_id);
 		dev_info(csis->dev, "SYSREG_CSIS 0x%03x (WDMA %u input) was 0x%08x, now link %u\n",
 			 mux, csis->ctx_id, csis->mux_saved, csis->link_id);
 		return ret;
 	}
 
 	for (i = 0; i < CSIS_SYSREG_SC_CON_NUM; i++) {
-		ret = regmap_read(csis->sysreg, CSIS_SYSREG_SC_CON(i),
+		ret = csis_sysreg_read(csis->sysreg, CSIS_SYSREG_SC_CON(i),
 				  &csis->sc_con_saved[i]);
 		if (ret)
 			return ret;
 	}
-	ret = regmap_read(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
+	ret = csis_sysreg_read(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
 			  &csis->ebuf_in_saved);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < CSIS_SYSREG_SC_CON_NUM; i++) {
-		ret = regmap_write(csis->sysreg, CSIS_SYSREG_SC_CON(i),
+		ret = csis_sysreg_write(csis->sysreg, CSIS_SYSREG_SC_CON(i),
 				   sc_con & 7 ?: CSIS_SYSREG_SC_CON_PASS);
 		if (ret)
 			goto err_restore;
 	}
-	ret = regmap_write(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
+	ret = csis_sysreg_write(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
 			   csis->link_id);
 	if (ret)
 		goto err_restore;
@@ -1034,7 +1165,7 @@ static int gs201_csis_route(struct gs201_csis *csis)
 
 err_restore:
 	for (i = 0; i < CSIS_SYSREG_SC_CON_NUM; i++)
-		regmap_write(csis->sysreg, CSIS_SYSREG_SC_CON(i),
+		csis_sysreg_write(csis->sysreg, CSIS_SYSREG_SC_CON(i),
 			     csis->sc_con_saved[i]);
 	return ret;
 }
@@ -1044,17 +1175,17 @@ static void gs201_csis_unroute(struct gs201_csis *csis)
 	unsigned int i;
 
 	if (csis->soc->v8) {
-		regmap_write(csis->sysreg, CSIS_V8_SYSREG_WDMA_MUX(csis->ctx_id),
+		csis_sysreg_write(csis->sysreg, CSIS_V8_SYSREG_WDMA_MUX(csis->ctx_id),
 			     csis->mux_saved);
 		return;
 	}
 
 	if (csis->ebuf_regs)
 		writel(csis->ebuf_ctrl_saved, csis->ebuf_regs + CSIS_EBUF_CTRL);
-	regmap_write(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
+	csis_sysreg_write(csis->sysreg, CSIS_SYSREG_EBUF_IN(csis->ebuf),
 		     csis->ebuf_in_saved);
 	for (i = 0; i < CSIS_SYSREG_SC_CON_NUM; i++)
-		regmap_write(csis->sysreg, CSIS_SYSREG_SC_CON(i),
+		csis_sysreg_write(csis->sysreg, CSIS_SYSREG_SC_CON(i),
 			     csis->sc_con_saved[i]);
 }
 
@@ -1686,6 +1817,11 @@ static int gs201_csis_phy_on(struct gs201_csis *csis, unsigned int lanes,
 	if (ret)
 		return ret;
 
+	if (stream_stop_after == 2) {
+		dev_info(csis->dev, "stream-on: stopped after the PHY configuration as asked\n");
+		return -ECANCELED;
+	}
+
 	return phy_power_on(csis->phy);
 }
 
@@ -1713,20 +1849,26 @@ static int gs201_csis_enable_streams(struct v4l2_subdev *sd,
 	if (lanes < 0)
 		return lanes;
 
+	dev_info(csis->dev, "stream-on: trace_delay_ms %u, stream_stop_after %u\n",
+		 trace_delay_ms, stream_stop_after);
+	csis_trace_dev = csis->dev;
+
 	if (csis->sysreg) {
 		unsigned int sel = 0, rst = 0;
 
-		regmap_read(csis->sysreg, CSIS_SYSREG_LINK_SEL, &sel);
-		regmap_read(csis->sysreg, CSIS_SYSREG_PHY_RESET, &rst);
+		/* 0x488 is gs201's link select; the v8 SYSREG_CSIS is not known there */
+		if (!csis->soc->v8)
+			csis_sysreg_read(csis->sysreg, CSIS_SYSREG_LINK_SEL, &sel);
+		csis_sysreg_read(csis->sysreg, CSIS_SYSREG_PHY_RESET, &rst);
 		dev_info(csis->dev, "sysreg 0x488 = 0x%08x, 0x500 = 0x%08x before start\n",
 			 sel, rst);
 		if (sysreg_link_sel)
-			regmap_update_bits(csis->sysreg, CSIS_SYSREG_LINK_SEL,
+			csis_sysreg_update(csis->sysreg, CSIS_SYSREG_LINK_SEL,
 					   BIT(csis->link_id + 24),
 					   BIT(csis->link_id + 24));
 		csis->link_sel_saved = sel;
 		if (link_sel_bits)
-			regmap_update_bits(csis->sysreg, CSIS_SYSREG_LINK_SEL,
+			csis_sysreg_update(csis->sysreg, CSIS_SYSREG_LINK_SEL,
 					   link_sel_bits, link_sel_bits);
 	}
 
@@ -1734,11 +1876,30 @@ static int gs201_csis_enable_streams(struct v4l2_subdev *sd,
 			     csis->cphy ? cam_khz_cphy : cam_khz,
 			     &csis->cam_rate_old);
 
+	if (stream_stop_after == 1) {
+		dev_info(csis->dev, "stream-on: stopped after the sysreg read as asked\n");
+		ret = -ECANCELED;
+		goto err_dvfs;
+	}
+
 	ret = gs201_csis_phy_on(csis, lanes, f);
 	if (ret)
 		goto err_dvfs;
 
+	if (stream_stop_after == 3) {
+		dev_info(csis->dev, "stream-on: stopped after the PHY power-on as asked\n");
+		phy_power_off(csis->phy);
+		ret = -ECANCELED;
+		goto err_dvfs;
+	}
+
 	gs201_csis_link_start(csis, mf, f, lanes);
+
+	if (stream_stop_after == 4) {
+		dev_info(csis->dev, "stream-on: stopped after the link start as asked\n");
+		ret = -ECANCELED;
+		goto err_link;
+	}
 	if (csis->dma_on && wdma_after_link && !csis->core)
 		gs201_csis_wdma_start(csis);
 
@@ -1751,8 +1912,9 @@ static int gs201_csis_enable_streams(struct v4l2_subdev *sd,
 	if (csis->sysreg) {
 		unsigned int sel = 0, rst = 0;
 
-		regmap_read(csis->sysreg, CSIS_SYSREG_LINK_SEL, &sel);
-		regmap_read(csis->sysreg, CSIS_SYSREG_PHY_RESET, &rst);
+		if (!csis->soc->v8)
+			csis_sysreg_read(csis->sysreg, CSIS_SYSREG_LINK_SEL, &sel);
+		csis_sysreg_read(csis->sysreg, CSIS_SYSREG_PHY_RESET, &rst);
 		dev_info(csis->dev, "sysreg 0x488 = 0x%08x, 0x500 = 0x%08x after start\n",
 			 sel, rst);
 	}
@@ -1792,7 +1954,7 @@ static int gs201_csis_disable_streams(struct v4l2_subdev *sd,
 	v4l2_subdev_disable_streams(csis->source.sd, csis->source.pad->index,
 				    BIT(0));
 	if (link_sel_bits && csis->sysreg)
-		regmap_write(csis->sysreg, CSIS_SYSREG_LINK_SEL, csis->link_sel_saved);
+		csis_sysreg_write(csis->sysreg, CSIS_SYSREG_LINK_SEL, csis->link_sel_saved);
 	gs201_csis_link_stop(csis);
 	phy_power_off(csis->phy);
 	gs201_csis_dvfs_restore(csis->cam_clk, &csis->cam_rate_old);
@@ -2535,7 +2697,7 @@ static int gs201_csis_scan_show(struct seq_file *s, void *unused)
 				   off, link_read(csis, off));
 
 	for (i = 0; csis->sysreg && i < ARRAY_SIZE(sysreg_regs); i++) {
-		if (regmap_read(csis->sysreg, sysreg_regs[i], &val))
+		if (csis_sysreg_read(csis->sysreg, sysreg_regs[i], &val))
 			continue;
 		seq_printf(s, "sysreg+0x%03x = 0x%08x\n", sysreg_regs[i], val);
 	}
@@ -2792,9 +2954,11 @@ static int gs201_csis_probe(struct platform_device *pdev)
 	if (!csis->soc)
 		return -ENODEV;
 
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "link");
 	csis->link = devm_platform_ioremap_resource_byname(pdev, "link");
 	if (IS_ERR(csis->link))
 		return PTR_ERR(csis->link);
+	csis_trace_region("link", csis->link, res);
 
 	if (!csis->soc->wdma) {
 		/* zumapro: the CSIS core page, optional (without it, link only) */
@@ -2820,6 +2984,7 @@ static int gs201_csis_probe(struct platform_device *pdev)
 	csis->dma = devm_ioremap(dev, res->start, resource_size(res));
 	if (!csis->dma)
 		return -ENOMEM;
+	csis_trace_region("dma", csis->dma, res);
 
 	/* So may the WDMA context: map it shared too (one stream at a time). */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "wdma");
@@ -2828,6 +2993,7 @@ static int gs201_csis_probe(struct platform_device *pdev)
 	csis->wdma = devm_ioremap(dev, res->start, resource_size(res));
 	if (!csis->wdma)
 		return -ENOMEM;
+	csis_trace_region("wdma", csis->wdma, res);
 
 	/* The EBUF control is shared by all links too; optional. */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ebuf");
