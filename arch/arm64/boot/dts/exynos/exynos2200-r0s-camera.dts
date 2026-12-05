@@ -212,7 +212,7 @@
 	status = "okay";
 
 	/* Sony IMX374, front camera (stock is-imx374@10) */
-	camera@10 {
+	camtest: camera@10 {
 		compatible = "samsung,exynos2200-camera-c1-test";
 		reg = <0x10>;
 
