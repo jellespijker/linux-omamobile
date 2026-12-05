@@ -11,6 +11,12 @@
  * and the sound card (sound, A3). The audio SysMMU is enabled for WS-I's
  * exynos2200-sysmmu-aud, which is never loaded at boot (no module alias)
  * and only reads the SysMMU unless loaded with mode=1 or 2.
+ *
+ * Also the two board-file nodes that are not audio but belong in the
+ * daily board: the front light/proximity sensor (stk33915, in
+ * exynos2200-r0s-sensors.dtsi) and the NFC controller (nfc, in
+ * exynos2200-r0s.dts). Both drivers are modules; blacklist stk3310 or
+ * nxp_nci_i2c to keep either off.
  */
 
 #include "exynos2200-r0s-gpu.dts"
@@ -112,5 +118,23 @@
 };
 
 &sound {
+	status = "okay";
+};
+
+/* Front light and proximity (STK33915, polled) */
+&stk33915 {
+	status = "okay";
+};
+
+/*
+ * NFC (SN220). Its PVDD is LDO23M, which nxp-nci cannot switch (no supply
+ * in the binding): keep it on from boot. It is also the TSL2510's vddio,
+ * which stock switches on with that sensor.
+ */
+&ldo23m_reg {
+	regulator-always-on;
+};
+
+&nfc {
 	status = "okay";
 };
