@@ -876,6 +876,19 @@ config VIDEO_S5KGN1
 	  To compile this driver as a module, choose M here: the
 	  module will be called s5kgn1.
 
+config VIDEO_S5KGN3
+	tristate "Samsung S5KGN3 sensor support"
+	depends on OF
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Samsung S5KGN3
+	  camera, the 50 MP main (wide) camera of the Samsung Galaxy S22.
+	  One binned RAW10 mode, 2040x1532 at 30 fps, over a scrambled
+	  3-trio MIPI C-PHY link.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5kgn3.
+
 config VIDEO_S5KJN1
 	tristate "Samsung S5KJN1 sensor support"
 	select V4L2_CCI_I2C
