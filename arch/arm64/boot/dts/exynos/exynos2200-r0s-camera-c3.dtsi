@@ -148,7 +148,7 @@
 		 * 7 Pro's main camera, which libcamera and its apps show upright
 		 * at 90.
 		 */
-		rotation = <90>;
+		rotation = <270>;
 
 		port {
 			s5k3k1_out: endpoint {
