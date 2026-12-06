@@ -90,6 +90,53 @@ config EXYNOS_REGULATOR_COUPLER
 	bool "Exynos SoC Regulator Coupler" if COMPILE_TEST
 	depends on ARCH_EXYNOS || COMPILE_TEST
 
+config EXYNOS2200_G3D_TEST
+	tristate "Exynos 2200 GPU power and clock test (bring-up)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on PM && OF && COMMON_CLK
+	help
+	  A bring-up test for the Exynos 2200 (Galaxy S22) GPU without its
+	  driver: it binds to the GPU's device tree node only when loaded
+	  with bind=1, switches the GPU's power domain on through runtime
+	  PM, reads one identification register of the graphics core and
+	  logs it, optionally sets the GPU clock, and switches the domain
+	  off again. It must never be loaded together with the GPU driver.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-g3d-test.
+
+config EXYNOS2200_AUDTEST
+	tristate "Exynos 2200 audio power and clock test (bring-up)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on PM && OF && COMMON_CLK && MFD_SYSCON
+	default m if ARCH_EXYNOS
+	help
+	  A bring-up test for the Exynos 2200 (Galaxy S22) audio block
+	  without any audio driver: it binds to the ABOX node only when
+	  loaded with bind=1, holds the audio power domain on through
+	  runtime PM, enables the ABOX clocks, releases the audio pads from
+	  retention and reads one identification register of ABOX, staged
+	  by its stop_after parameter. It must never be loaded together with
+	  an ABOX driver.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-audtest.
+
+config EXYNOS2200_CAMTEST
+	tristate "Exynos 2200 front camera power-up and chip-ID test (bring-up)"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on I2C && OF && COMMON_CLK && REGULATOR && GPIOLIB && PINCTRL
+	default m if ARCH_EXYNOS
+	help
+	  A bring-up test for the Galaxy S22 front camera (IMX374) without a
+	  sensor driver. Loaded with bind=1 it powers the module up in the
+	  stock order (S2MPB02 rails, I2C pads, reset, master clock), reads
+	  the sensor's identification registers and powers it down again,
+	  staged by its stop_after parameter.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-camtest.
+
 config EXYNOS2200_GNSS
 	tristate "Exynos 2200 Kepler GNSS core (bring-up)"
 	depends on ARCH_EXYNOS || COMPILE_TEST
