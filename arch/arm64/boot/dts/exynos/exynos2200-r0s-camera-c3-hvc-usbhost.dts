@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): exynos2200-r0s-camera-c2-hvc-usbhost.dts
+ * (the C2 board with PSCI through the hypervisor and USB host mode) plus
+ * the rear 3x tele camera, Samsung S5K3K1, on CSIS3
+ * (exynos2200-r0s-camera-c3.dtsi). Nothing else differs.
+ */
+
+#include "exynos2200-r0s-camera-c2-hvc-usbhost.dts"
+#include "exynos2200-r0s-camera-c3.dtsi"

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): exynos2200-r0s-camera-c2.dts (the
+ * -audio board plus the front camera's C2 link) with PSCI through the
+ * hypervisor (exynos2200-r0s-psci-hvc.dtsi), as stock. Nothing else
+ * differs.
+ */
+
+#include "exynos2200-r0s-camera-c2.dts"
+#include "exynos2200-r0s-psci-hvc.dtsi"

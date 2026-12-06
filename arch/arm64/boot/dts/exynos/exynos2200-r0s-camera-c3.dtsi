@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B), camera stage C3: the rear 3x tele
+ * camera (Samsung S5K3K1), included by exynos2200-r0s-camera-c3.dts and
+ * exynos2200-r0s-camera-c3-hvc-usbhost.dts after a camera-c2 board, whose
+ * front camera stays as it is.
+ *
+ * Values from the stock device tree of the phone (dtbo7.dts, the overlay
+ * of this board revision, and base0.dts in ~/android/factory/r0s/ap/dts):
+ *
+ *  - sensor: is-3k1@2D on hsi2c_17 (fragment@96), the module node
+ *    is_sensor_3k1 (position 2, id 2, mclk_ch 3, mclk_freq 0x4b00 kHz,
+ *    sensor_i2c_ch 2), its power_seq scenario_normal_on/off, reset gpp7-3
+ *    ("rst_high"/"rst_low"; stock tele_rst_sleep keeps it low in sleep)
+ *  - S2MPB02 outputs of the sensor's own rails, with the stock voltages
+ *    (the same in dtbo4-7; dtbo0-3 do not differ for these four):
+ *      LDO3  VDDD_1.05V_SUB  1.05 V  (0x100590)
+ *      LDO6  VDDIO_1.8V_SUB  1.80 V  (0x1b7740)
+ *      LDO7  VDDIO_1.8V_CAM  1.80 V  (0x1b7740)
+ *      LDO17 VDDA_2.8V_SUB   2.80 V  (0x2ab980)
+ *    BUCK2 (1.3 V) and the buck-boost are already described by
+ *    exynos2200-r0s-camera.dts. LDO6 and LDO7 are shared by stock with the
+ *    wide camera (and LDO6 with the ultrawide); no other camera is
+ *    described here, so nothing else switches them. The autofocus and OIS
+ *    rails of the module (VDDAF_2.8V_SUB = S2MPS26 LDO18, VDDAF_3.2V_CAM =
+ *    S2MPB02 LDO13, VDDD_3.2V_OIS = LDO11, VDDOIS_2.8V_SUB = S2MPS26 LDO14,
+ *    VDDD_1.8V_OIS = LDO10) are not described: their devices (the AK737x on
+ *    hsi2c_6, the OIS MCU) are not used, and the sensor does not need them.
+ *  - hsi2c_17 (USI08's SPI_I2C channel in PERIC1, stock hsi2c@10930000)
+ *    with the stock pad states: "default"/"off_i2c" = hsi2c17_bus_in
+ *    (inputs, no pull), "on_i2c" = hsi2c17_bus. 400 kHz instead of
+ *    stock's 1 MHz fast-plus, as for the front camera.
+ *  - MCLK3 on gpg1-3: sensor_mclk3_out (output, pulled down) while off,
+ *    sensor_mclk3_fn (function 2, CIS_CLK3) while on (base0.dts
+ *    sensor_mclk3_out/fn), CMU_TOP's CIS_CLK3 at 19.2 MHz (OSCCLK / 4)
+ *    behind its Q-channel request.
+ *  - link: stock is_sensor2 (the 3K1, id 2) uses csi_ch 3, CSIS3
+ *    @0x17060000 (GIC SPI 0x10d), phys mipi_phy_csis3 (slave 3, reset
+ *    bit 3, power gating 0xa94), use_cphy 0 and no phy_setfile of its own,
+ *    so the base dphy_setfile that the front camera's link already uses
+ *    (exynos2200-r0s-csis.dtsi). Mode 5 (1824x1368 at 30 fps) common cell:
+ *    CSI_DATA_LANES_4, mipi rate 0x8ff = 2303 Mbps; the mode table's PLL
+ *    gives 2304 Mbps (19.2 MHz / 3 * 180 * 2), link frequency 1152 MHz.
+ *  - WDMA: context 0, as for the front camera; stock routes every link
+ *    to it while one camera streams (the bug report's kernel log shows
+ *    "[CSI0][D0]" for the front and "[CSI2][D0]" for the wide). Only one
+ *    link streams at a time (gs201-csis owner lock); both share the
+ *    context's interrupt.
+ *
+ * Test: omamobile device/r0s/tests/camera-c3.sh SENSOR=tele (the modules
+ * are kept from autoloading by its setup stage).
+ */
+
+&pinctrl_peric0 {
+	sensor_mclk3_out: sensor-mclk3-out-pins {
+		samsung,pins = "gpg1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_OUTPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+
+	sensor_mclk3_fn: sensor-mclk3-fn-pins {
+		samsung,pins = "gpg1-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+&pinctrl_peric1 {
+	hsi2c17_bus_in: hsi2c17-bus-in-pins {
+		samsung,pins = "gpp8-2", "gpp8-3";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_INPUT>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV1>;
+	};
+};
+
+&s2mpb02 {
+	regulators {
+		s2mpb02_ldo3: ldo3 {
+			regulator-name = "VDDD_1.05V_SUB";
+			regulator-min-microvolt = <1050000>;
+			regulator-max-microvolt = <1050000>;
+		};
+
+		s2mpb02_ldo6: ldo6 {
+			regulator-name = "VDDIO_1.8V_SUB";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		s2mpb02_ldo7: ldo7 {
+			regulator-name = "VDDIO_1.8V_CAM";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		s2mpb02_ldo17: ldo17 {
+			regulator-name = "VDDA_2.8V_SUB";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+		};
+	};
+};
+
+&usi8_i2c {
+	status = "okay";
+};
+
+&hsi2c_17 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default", "on_i2c", "off_i2c";
+	pinctrl-0 = <&hsi2c17_bus_in>;
+	pinctrl-1 = <&hsi2c17_bus>;
+	pinctrl-2 = <&hsi2c17_bus_in>;
+	status = "okay";
+
+	/* Samsung S5K3K1, rear 3x tele camera (stock is-3k1@2D) */
+	s5k3k1: camera@2d {
+		compatible = "samsung,s5k3k1";
+		reg = <0x2d>;
+
+		bb-supply = <&s2mpb02_bb>;
+		buck2-supply = <&s2mpb02_buck2>;
+		vddio-sub-supply = <&s2mpb02_ldo6>;
+		vddio-cam-supply = <&s2mpb02_ldo7>;
+		vdda-supply = <&s2mpb02_ldo17>;
+		vddd-supply = <&s2mpb02_ldo3>;
+
+		reset-gpios = <&gpp7 3 GPIO_ACTIVE_LOW>;
+
+		clocks = <&cmu_top CLK_GOUT_CMU_CIS_CLK3_QCH>;
+		assigned-clocks = <&cmu_top CLK_MOUT_CMU_MUX_CIS_CLK3>,
+				  <&cmu_top CLK_DOUT_CMU_DIV_CIS_CLK3>;
+		assigned-clock-parents = <&xtcxo>;
+		assigned-clock-rates = <0>, <19200000>;
+
+		pinctrl-names = "default", "init", "sleep";
+		pinctrl-0 = <&sensor_mclk3_fn>;
+		pinctrl-1 = <&sensor_mclk3_out>;
+		pinctrl-2 = <&sensor_mclk3_out>;
+
+		orientation = <1>;	/* back */
+		/*
+		 * Stock reports android.sensor.orientation 90 for this camera
+		 * with the readout the driver sets up (stock's): as the Pixel
+		 * 7 Pro's main camera, which libcamera and its apps show upright
+		 * at 90.
+		 */
+		rotation = <270>;
+
+		port {
+			s5k3k1_out: endpoint {
+				remote-endpoint = <&csis3_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <1152000000>;
+			};
+		};
+	};
+};
+
+/ {
+	soc@0 {
+		csis3: csis@17060000 {
+			compatible = "samsung,exynos2200-csis";
+			reg = <0x17060000 0x1000>, <0x17140000 0x300>,
+			      <0x17141000 0x500>;
+			reg-names = "link", "dma", "wdma";
+			interrupts = <GIC_SPI 269 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 273 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "link", "wdma";
+			phys = <&csis_dcphy 3>;
+			google,csis-link = <3>;
+			google,wdma-context = <0>;
+			google,csis-sysreg = <&syscon_csis>;
+			power-domains = <&pd_allcsis>;
+
+			port {
+				csis3_in: endpoint {
+					remote-endpoint = <&s5k3k1_out>;
+					data-lanes = <1 2 3 4>;
+				};
+			};
+		};
+	};
+};
