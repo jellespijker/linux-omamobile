@@ -21,11 +21,20 @@ description:
   clock lane first on each, and one reset bit per slave; the PHY cell is
   the CSIS link.
 
+  Samsung's Exynos 2200 has the same PHY with six four-lane slaves, one PMU
+  power-gating word per slave instead of the isolation control, and the
+  receive settings taken from the phone's own device tree (its dphy_setfile
+  node) as samsung,dphy-setfile-comm and samsung,dphy-setfile-lane. A link
+  that runs C-PHY there (up to three trios, on the five slaves with combo
+  lanes) takes a setfile of its own, the stock cphy_<sensor>_setfile node,
+  in a link@N child node.
+
 properties:
   compatible:
     enum:
       - google,gs201-mipi-dcphy-rx
       - google,zumapro-mipi-dcphy-rx
+      - samsung,exynos2200-mipi-dcphy-rx
 
   reg:
     maxItems: 1
@@ -33,13 +42,52 @@ properties:
   "#phy-cells":
     const: 1
 
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 0
+
   samsung,pmu-syscon:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     items:
-      - items:
+      - minItems: 1
+        items:
           - description: PMU system controller
-          - description: offset of the PHY isolation control
+          - description: offset of the PHY isolation control (not on
+              Exynos 2200, whose per-slave power-gating offsets are fixed)
     description: The PMU register that releases the PHY from isolation.
+
+  samsung,dphy-setfile-comm:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    maxItems: 32
+    items:
+      items:
+        - description: register offset (bias block from the PHY region, else
+            from the slave's clock lane)
+        - description: first bit
+        - description: number of bits
+        - description: value
+        - description: 0 for the clock lane, 5 for the bias block
+        - description: unused here (the highest lane)
+    description:
+      Exynos 2200 only. The common entries of the stock dphy_setfile node.
+
+  samsung,dphy-setfile-lane:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    maxItems: 32
+    items:
+      items:
+        - description: register offset in each data lane
+        - description: first bit
+        - description: number of bits
+        - description: value, when the index is 0
+        - description: 0 the value, 1 the HS settle count, 2 the settle clock
+            select, 3 skew calibration enable, 4 the skew delay select, all
+            computed for the lane rate
+        - description: applies to the data lanes below this number
+    description:
+      Exynos 2200 only. The per-lane entries of the stock dphy_setfile node.
 
   google,reset-sysreg:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -59,15 +107,90 @@ properties:
       public, as a data file loaded when a link first powers on. Without
       it no link powers on.
 
+  clocks:
+    maxItems: 1
+    description: Exynos 2200, the CMU_TOP clock of the PHY block
+      (CLKCMU_CSIS_DCPHY), kept on while the driver is bound.
+
+  clock-names:
+    items:
+      - const: dcphy
+
   power-domains:
     maxItems: 1
+
+patternProperties:
+  "^link@[0-4]$":
+    type: object
+    additionalProperties: false
+    description:
+      Exynos 2200 only. The C-PHY receive settings of one link, the stock
+      device tree's phy_setfile of the sensor on that link (e.g.
+      cphy_2la_setfile for the ultrawide camera on link 1).
+
+    properties:
+      reg:
+        maxItems: 1
+        description: the link (the PHY cell), 0-4
+
+      samsung,cphy-setfile-comm:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        maxItems: 32
+        items:
+          items:
+            - description: register offset (bias block from the PHY region)
+            - description: first bit
+            - description: number of bits
+            - description: value
+            - description: 5 for the bias block (0, the clock lane, is not
+                used in C-PHY mode)
+            - description: unused here (the highest lane)
+        description: The common entries of the C-PHY setfile.
+
+      samsung,cphy-setfile-lane:
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        maxItems: 32
+        items:
+          items:
+            - description: register offset in each trio's lane block
+            - description: first bit
+            - description: number of bits
+            - description: value, when the index is 0
+            - description: 0 the value, 1 the HS settle count, 2 the settle
+                clock select, computed for the symbol rate
+            - description: applies to the trios below this number
+        description: The per-trio entries of the C-PHY setfile.
+
+    required:
+      - reg
+      - samsung,cphy-setfile-comm
+      - samsung,cphy-setfile-lane
 
 required:
   - compatible
   - reg
   - "#phy-cells"
   - samsung,pmu-syscon
-  - firmware-name
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: samsung,exynos2200-mipi-dcphy-rx
+    then:
+      properties:
+        firmware-name: false
+      required:
+        - samsung,dphy-setfile-comm
+        - samsung,dphy-setfile-lane
+    else:
+      properties:
+        samsung,dphy-setfile-comm: false
+        samsung,dphy-setfile-lane: false
+      patternProperties:
+        "^link@": false
+      required:
+        - firmware-name
 
 additionalProperties: false
 
