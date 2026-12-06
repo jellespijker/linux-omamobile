@@ -188,6 +188,36 @@ static const struct samsung_pin_bank_data exynos2200_pin_banks8[] __initconst = 
 	EXYNOS850_PIN_BANK_EINTG(7, 0x0, "gpv0", 0x00),
 };
 
+/*
+ * pin banks of exynos2200 pin-controller - CHUB (GPIO_CHUB, 0x149d0000)
+ *
+ * The sensor hub's own pads. Neither the stock device tree nor the vendor
+ * kernel describe this block; it is from the stock sensor-hub firmware
+ * (vendor sensorhub/shub_pamir_rainbow.bin, read as data): its GPIO table
+ * (RW data at hub address 0x11f92c, unpacked from the image's LZ77 copy
+ * table) lists 25 CHUB pins in six banks at hub address 0x402d0000 + 0x20
+ * * bank, then 39 CMGP pins at 0x40630000 (= pinctrl_cmgp at 0x14e30000).
+ * The hub maps CHUB's SFRs at 0x40100000 + x for AP address 0x14800000 + x
+ * (its clock code writes CMU_CHUB's mux/divider layout at 0x40101000..,
+ * the vendor flexpmu_cal_local_s5e9925.h chub_cmu_init the same registers
+ * at 0x14801000..; it writes SYSREG_CHUB BUS_COMPONENT_DRCG_EN at
+ * 0x402e0104, chub_cmu_init at 0x149e0104), so GPIO_CHUB is at 0x149d0000.
+ * Register layout CON/DAT/PUD/DRV at +0/4/8/c as the hub uses them. The
+ * bank names are ours. No EINT: the bank interrupts go to the hub's CPU.
+ *
+ * Not __initconst, unlike the other banks: this controller is in the CHUB
+ * power domain, so its probe is deferred until that domain may be switched
+ * on (exynos_pm_domains.chub_on_allowed), long after init memory is freed.
+ */
+static const struct samsung_pin_bank_data exynos2200_pin_banks9[] = {
+	EXYNOS850_PIN_BANK_EINTN(4, 0x0, "gph0"),
+	EXYNOS850_PIN_BANK_EINTN(4, 0x20, "gph1"),
+	EXYNOS850_PIN_BANK_EINTN(4, 0x40, "gph2"),
+	EXYNOS850_PIN_BANK_EINTN(4, 0x60, "gph3"),
+	EXYNOS850_PIN_BANK_EINTN(4, 0x80, "gph4"),
+	EXYNOS850_PIN_BANK_EINTN(5, 0xa0, "gph5"),
+};
+
 static const struct samsung_pin_ctrl exynos2200_pin_ctrl[] = {
 	{
 		/* pin-controller instance 0 ALIVE data */
@@ -248,10 +278,18 @@ static const struct samsung_pin_ctrl exynos2200_pin_ctrl[] = {
 		/* pin-controller instance 8 VTS data */
 		.pin_banks	= exynos2200_pin_banks8,
 		.nr_banks	= ARRAY_SIZE(exynos2200_pin_banks8),
+	}, {
+		/*
+		 * pin-controller instance 9 CHUB data: no suspend/resume
+		 * hooks, nothing is read or written unless asked for
+		 */
+		.pin_banks	= exynos2200_pin_banks9,
+		.nr_banks	= ARRAY_SIZE(exynos2200_pin_banks9),
 	},
 };
 
-const struct samsung_pinctrl_of_match_data exynos2200_of_data __initconst = {
+/* Not __initconst: read by the CHUB instance's late (deferred) probe */
+const struct samsung_pinctrl_of_match_data exynos2200_of_data = {
 	.ctrl		= exynos2200_pin_ctrl,
 	.num_ctrl	= ARRAY_SIZE(exynos2200_pin_ctrl),
 };
