@@ -11,13 +11,15 @@ maintainers:
 
 description:
   AK7375 is a voice coil motor (VCM) camera lens actuator that
-  is controlled over I2C.
+  is controlled over I2C. The AK7377 (and AK7374) has the same position
+  and control registers, and a product ID register.
 
 properties:
   compatible:
     enum:
       - asahi-kasei,ak7345
       - asahi-kasei,ak7375
+      - asahi-kasei,ak7377
 
   reg:
     maxItems: 1
@@ -27,6 +29,12 @@ properties:
 
   vio-supply:
     description: I/O pull-up supply
+
+  vdd2-supply:
+    description:
+      Second supply of the actuator circuit, where the module has one (the
+      Samsung Galaxy S22's camera modules switch a 2.8 V and a 3.2 V AF
+      supply together).
 
 required:
   - compatible
