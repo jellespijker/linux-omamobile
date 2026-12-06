@@ -1674,6 +1674,21 @@ config GPIO_S2MPG13
 	  This driver can also be built as a module. If so, the module will
 	  be called gpio-s2mpg13.
 
+config GPIO_S2MPS26_ACPM
+	tristate "Samsung S2MPS26 PMIC GPIOs through ACPM"
+	depends on EXYNOS_ACPM_PROTOCOL
+	depends on OF
+	select MFD_SYSCON
+	help
+	  Support for the 26 GPIOs of the Samsung S2MPS26 sub-PMIC of
+	  Exynos 2200 boards. The PMIC is reached through the ACPM firmware;
+	  the output levels are forwarded to it by the SoC from a system
+	  register. On the Galaxy S22 two of the pins enable the Wi-Fi and
+	  Bluetooth chip.
+
+	  This driver can also be built as a module. If so, the module will
+	  be called gpio-s2mps26-acpm.
+
 config GPIO_SL28CPLD
 	tristate "Kontron sl28cpld GPIO support"
 	depends on MFD_SL28CPLD || COMPILE_TEST
