@@ -210,6 +210,21 @@ struct ufs_phy_time_cfg {
 	u32 rx_stall_cnt;
 };
 
+/*
+ * The physical range one transfer request's PRDT covered when it was issued,
+ * recorded per tag for the system bus fatal error dump.
+ */
+struct exynos_ufs_dma_trk {
+	u64 lo;			/* lowest data buffer address */
+	u64 hi;			/* end of the highest data buffer */
+	u64 issued_ns;		/* local_clock() at the doorbell */
+	u16 nents;		/* PRDT entries */
+	u16 above_4g;		/* entries at or above 4 GiB */
+	u8 scsi;		/* SCSI command, not a device-management one */
+};
+
+#define EXYNOS_UFS_DMA_TRK_TAGS	32
+
 struct exynos_ufs {
 	struct ufs_hba *hba;
 	struct phy *phy;
@@ -235,6 +250,13 @@ struct exynos_ufs {
 	u32 iocc_offset;
 	u32 iocc_mask;
 	u32 iocc_val;
+
+	/* DMA mask width in bits, 0 for what the controller advertises */
+	unsigned int dma_bits;
+	/* Record each request's PRDT range; dump it on a bus fatal error */
+	bool dma_track;
+	unsigned int sbfes_seen;
+	struct exynos_ufs_dma_trk dma_trk[EXYNOS_UFS_DMA_TRK_TAGS];
 
 	u32 opts;
 #define EXYNOS_UFS_OPT_HAS_APB_CLK_CTRL		BIT(0)
