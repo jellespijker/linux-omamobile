@@ -56,6 +56,7 @@ properties:
           - google,gs101-pcie
           - google,gs201-pcie
           - google,zuma-pcie
+          - samsung,exynos2200-pcie
       - items:
           - const: google,zumapro-pcie
           - const: google,zuma-pcie
@@ -99,6 +100,13 @@ properties:
       turns the CMU's global automatic clock gating off before using the
       controller; the driver can do the same, and reads the PCIe gate and
       Q-channel state from it for diagnostics.
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The PMU, for samsung,exynos2200-pcie. The driver reads the status of
+      the controller's power domain from it, and switches the PHY's power
+      gating bit before link training.
 
   samsung,sysreg:
     $ref: /schemas/types.yaml#/definitions/phandle-array
