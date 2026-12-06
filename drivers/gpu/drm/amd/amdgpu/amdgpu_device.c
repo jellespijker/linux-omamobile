@@ -49,6 +49,7 @@
 #include <linux/efi.h>
 #include "amdgpu.h"
 #include "amdgpu_bus.h"
+#include "xclipse.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_i2c.h"
 #include "atom.h"
@@ -152,6 +153,7 @@ const char *amdgpu_asic_name[] = {
 	"BEIGE_GOBY",
 	"YELLOW_CARP",
 	"IP DISCOVERY",
+	"XCLIPSE920",
 	"LAST",
 };
 
@@ -2077,6 +2079,14 @@ static int amdgpu_device_ip_early_init(struct amdgpu_device *adev)
 		if (r)
 			return r;
 		break;
+	case CHIP_XCLIPSE920:
+		/* no IP discovery table: hard-coded IP list (xclipse.c) */
+		r = xclipse_set_ip_blocks(adev);
+		if (r) {
+			adev->num_ip_blocks = 0;
+			return r;
+		}
+		break;
 	default:
 		r = amdgpu_discovery_set_ip_blocks(adev);
 		if (r) {
@@ -3454,6 +3464,9 @@ static int amdgpu_device_ip_resume(struct amdgpu_device *adev)
 	r = amdgpu_device_ip_resume_phase1(adev);
 	if (r)
 		return r;
+	/* Samsung Xclipse 920: runtime resume step timing */
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_mark(adev, XCLIPSE_PM_T_PHASE1);
 
 	r = amdgpu_device_fw_loading(adev);
 	if (r)
@@ -3467,6 +3480,8 @@ static int amdgpu_device_ip_resume(struct amdgpu_device *adev)
 		return r;
 
 	amdgpu_fence_driver_hw_init(adev);
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_mark(adev, XCLIPSE_PM_T_PHASE2);
 
 	r = amdgpu_device_ip_resume_phase3(adev);
 
@@ -4442,6 +4457,10 @@ static int amdgpu_device_evict_resources(struct amdgpu_device *adev)
 	if (!adev->in_s4 && (adev->flags & AMD_IS_APU))
 		return 0;
 
+	/* Samsung Xclipse 920: no VRAM and no VRAM manager (amdgpu_ttm.c) */
+	if (amdgpu_is_xclipse(adev))
+		return 0;
+
 	/* No need to evict when going to S5 through S4 callbacks */
 	if (system_state == SYSTEM_POWER_OFF)
 		return 0;
@@ -4749,9 +4768,18 @@ int amdgpu_device_resume(struct drm_device *dev, bool notify_clients)
 	r = amdgpu_device_ip_late_init(adev);
 	if (r)
 		goto exit;
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_mark(adev, XCLIPSE_PM_T_LATE);
 
-	queue_delayed_work(system_dfl_wq, &adev->delayed_init_work,
-			   msecs_to_jiffies(AMDGPU_RESUME_MS));
+	/*
+	 * Samsung Xclipse 920 runtime resume: no IB tests. The vendor queues
+	 * them only at init (sgpu amdgpu_device.c: amdgpu_device_init());
+	 * its amdgpu_device_resume() only flushes them. The GFX resume has
+	 * run each ring's ring test (gfx_v10_0_cp_resume()).
+	 */
+	if (!(amdgpu_is_xclipse(adev) && adev->in_runpm))
+		queue_delayed_work(system_dfl_wq, &adev->delayed_init_work,
+				   msecs_to_jiffies(AMDGPU_RESUME_MS));
 exit:
 	if (amdgpu_sriov_vf(adev)) {
 		amdgpu_virt_init_data_exchange(adev);
@@ -4794,7 +4822,9 @@ exit:
 #endif
 	}
 
-	amdgpu_vram_mgr_clear_reset_blocks(adev);
+	/* Samsung Xclipse 920: no VRAM manager to clear (amdgpu_ttm.c) */
+	if (!amdgpu_is_xclipse(adev))
+		amdgpu_vram_mgr_clear_reset_blocks(adev);
 	adev->in_suspend = false;
 
 	if (amdgpu_acpi_smart_shift_update(adev, AMDGPU_SS_DEV_D0))

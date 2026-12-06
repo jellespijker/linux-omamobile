@@ -46,6 +46,8 @@
 #include "gfx_v10_0.h"
 #include "gfx_v10_0_cleaner_shader.h"
 #include "nbio_v2_3.h"
+#include "xclipse.h"
+#include "xclipse_fw.h"
 
 /*
  * Navi10 has two graphic rings to share each graphic pipe.
@@ -3691,6 +3693,7 @@ static void gfx_v10_0_rlc_backdoor_autoload_buffer_fini(struct amdgpu_device *ad
 static int gfx_v10_0_rlc_backdoor_autoload_enable(struct amdgpu_device *adev);
 static int gfx_v10_0_wait_for_rlc_autoload_complete(struct amdgpu_device *adev);
 static void gfx_v10_0_ring_emit_ce_meta(struct amdgpu_ring *ring, bool resume);
+static void gfx_v10_0_cp_enable(struct amdgpu_device *adev, bool enable);
 static void gfx_v10_0_ring_emit_de_meta(struct amdgpu_ring *ring, bool resume);
 static void gfx_v10_0_ring_emit_frame_cntl(struct amdgpu_ring *ring, bool start, bool secure);
 static u32 gfx_v10_3_get_disabled_sa(struct amdgpu_device *adev);
@@ -3915,6 +3918,15 @@ static void gfx_v10_0_init_spm_golden_registers(struct amdgpu_device *adev)
 static void gfx_v10_0_init_golden_registers(struct amdgpu_device *adev)
 {
 	if (amdgpu_sriov_vf(adev))
+		return;
+
+	/*
+	 * Xclipse reports GC 10.3.1 but is not Van Gogh: sgpu
+	 * gfx_v10_0_init_golden_registers() programs nothing for
+	 * CHIP_VANGOGH_LITE (its settings are applied after the RLC boot,
+	 * gfx_v10_0_xclipse_rlc_boot())
+	 */
+	if (amdgpu_is_xclipse(adev))
 		return;
 
 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
@@ -4797,7 +4809,24 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		adev->gfx.mec.num_queue_per_pipe = 8;
 		break;
 	}
-	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
+	if (amdgpu_is_xclipse(adev)) {
+		/*
+		 * sgpu gfx_v10_0.c: gfx_v10_0_sw_init(), CHIP_VANGOGH_LITE: ME pipe 0
+		 * and MEC 0 pipe 0, four queues each. One GFX queue is used, as user
+		 * space sees one (UAPI.md S3.2); the four compute queues are kept.
+		 */
+		adev->gfx.me.num_me = 1;
+		adev->gfx.me.num_pipe_per_me = 1;
+		adev->gfx.me.num_queue_per_pipe = 1;
+		adev->gfx.mec.num_mec = 1;
+		adev->gfx.mec.num_pipe_per_mec = 1;
+		adev->gfx.mec.num_queue_per_pipe = 4;
+	}
+	/*
+	 * No cleaner shader on Xclipse: sgpu has none and whether its CP
+	 * firmware knows PACKET3_RUN_CLEANER_SHADER is unknown
+	 */
+	switch (amdgpu_is_xclipse(adev) ? 0 : amdgpu_ip_version(adev, GC_HWIP, 0)) {
 	case IP_VERSION(10, 1, 10):
 	case IP_VERSION(10, 1, 1):
 	case IP_VERSION(10, 1, 2):
@@ -4866,12 +4895,14 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		break;
 	}
 
-	/* KIQ event */
-	r = amdgpu_irq_add_id(adev, SOC15_IH_CLIENTID_GRBM_CP,
-			      GFX_10_1__SRCID__CP_IB2_INTERRUPT_PKT,
-			      &adev->gfx.kiq[0].irq);
-	if (r)
-		return r;
+	/* KIQ event; Xclipse has no KIQ (sgpu: "Skip KIQ event!") */
+	if (!amdgpu_is_xclipse(adev)) {
+		r = amdgpu_irq_add_id(adev, SOC15_IH_CLIENTID_GRBM_CP,
+				      GFX_10_1__SRCID__CP_IB2_INTERRUPT_PKT,
+				      &adev->gfx.kiq[0].irq);
+		if (r)
+			return r;
+	}
 
 	/* EOP Event */
 	r = amdgpu_irq_add_id(adev, SOC15_IH_CLIENTID_GRBM_CP,
@@ -4954,32 +4985,59 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
 		}
 	}
 
+	/*
+	 * Xclipse has no SDMA, so no page-table update rings: page tables are
+	 * written by the CPU only (gmc_v10_0_sw_init() sets both CPU update
+	 * modes; sgpu amdgpu_vm.c, CHIP_VANGOGH_LITE, and amdgpu_device.c,
+	 * vm_pte_num_scheds = 0). Each VM still owns two scheduler entities
+	 * for its bookkeeping (fence context of the VMID owner, ready/stopped
+	 * state, error status), and drm_sched_entity_init() needs at least
+	 * one scheduler. Give them the first compute ring's: in CPU update
+	 * mode no page-table job is ever pushed to these entities.
+	 */
+	if (amdgpu_is_xclipse(adev) && adev->gfx.num_compute_rings) {
+		adev->vm_manager.vm_pte_scheds[0] = &adev->gfx.compute_ring[0].sched;
+		adev->vm_manager.vm_pte_num_scheds = 1;
+	}
+
 	adev->gfx.gfx_supported_reset =
 		amdgpu_get_soft_full_reset_mask(&adev->gfx.gfx_ring[0]);
 	adev->gfx.compute_supported_reset =
 		amdgpu_get_soft_full_reset_mask(&adev->gfx.compute_ring[0]);
+	/* per-queue reset goes through the KIQ, which Xclipse lacks */
 	if (!amdgpu_sriov_vf(adev) &&
-	    !adev->debug_disable_gpu_ring_reset) {
+	    !adev->debug_disable_gpu_ring_reset && !amdgpu_is_xclipse(adev)) {
 		adev->gfx.compute_supported_reset |= AMDGPU_RESET_TYPE_PER_QUEUE;
 		adev->gfx.gfx_supported_reset |= AMDGPU_RESET_TYPE_PER_QUEUE;
 	}
 
-	r = amdgpu_gfx_kiq_init(adev, GFX10_MEC_HPD_SIZE, 0);
-	if (r) {
-		DRM_ERROR("Failed to init KIQ BOs!\n");
-		return r;
-	}
+	/*
+	 * Xclipse: no KIQ. Its firmware maps queues only by register writes
+	 * (sgpu gfx_v10_0.c: gfx_v10_0_sw_init(), "Skip KIQ and KIQ ring init!";
+	 * gfx_v10_0_mec_init(), "For VANGOGH_LITE, use PIO to map the KCQ").
+	 */
+	if (!amdgpu_is_xclipse(adev)) {
+		r = amdgpu_gfx_kiq_init(adev, GFX10_MEC_HPD_SIZE, 0);
+		if (r) {
+			DRM_ERROR("Failed to init KIQ BOs!\n");
+			return r;
+		}
 
-	r = amdgpu_gfx_kiq_init_ring(adev, xcc_id);
-	if (r)
-		return r;
+		r = amdgpu_gfx_kiq_init_ring(adev, xcc_id);
+		if (r)
+			return r;
+	}
 
 	r = amdgpu_gfx_mqd_sw_init(adev, sizeof(struct v10_compute_mqd), 0);
 	if (r)
 		return r;
 
-	/* allocate visible FB for rlc auto-loading fw */
-	if (adev->firmware.load_type == AMDGPU_FW_LOAD_RLC_BACKDOOR_AUTO) {
+	/*
+	 * allocate visible FB for rlc auto-loading fw; on Xclipse the image is
+	 * already in its firmware region (gfx_v10_0_early_init())
+	 */
+	if (adev->firmware.load_type == AMDGPU_FW_LOAD_RLC_BACKDOOR_AUTO &&
+	    !amdgpu_is_xclipse(adev)) {
 		r = gfx_v10_0_rlc_backdoor_autoload_buffer_init(adev);
 		if (r)
 			return r;
@@ -5031,8 +5089,10 @@ static int gfx_v10_0_sw_fini(struct amdgpu_ip_block *ip_block)
 
 	amdgpu_gfx_mqd_sw_fini(adev, 0);
 
-	amdgpu_gfx_kiq_free_ring(&adev->gfx.kiq[0].ring);
-	amdgpu_gfx_kiq_fini(adev, 0);
+	if (!amdgpu_is_xclipse(adev)) {
+		amdgpu_gfx_kiq_free_ring(&adev->gfx.kiq[0].ring);
+		amdgpu_gfx_kiq_fini(adev, 0);
+	}
 
 	amdgpu_gfx_cleaner_shader_sw_fini(adev);
 
@@ -5042,7 +5102,8 @@ static int gfx_v10_0_sw_fini(struct amdgpu_ip_block *ip_block)
 	gfx_v10_0_rlc_fini(adev);
 	gfx_v10_0_mec_fini(adev);
 
-	if (adev->firmware.load_type == AMDGPU_FW_LOAD_RLC_BACKDOOR_AUTO)
+	if (adev->firmware.load_type == AMDGPU_FW_LOAD_RLC_BACKDOOR_AUTO &&
+	    !amdgpu_is_xclipse(adev))
 		gfx_v10_0_rlc_backdoor_autoload_buffer_fini(adev);
 
 	gfx_v10_0_free_microcode(adev);
@@ -5358,8 +5419,13 @@ static void gfx_v10_0_constants_init(struct amdgpu_device *adev)
 	 * 1 - all occlusion counters to pipe 0
 	 * 2 - all occlusion counters to pipe 1
 	 */
-	WREG32_FIELD15(GC, 0, DB_RING_CONTROL, COUNTER_CONTROL,
-		       (adev->gfx.me.num_pipe_per_me > 1) ? 0 : 1);
+	/*
+	 * Not on Xclipse: gc_10_4_0_offset.h has no DB_RING_CONTROL, mainline's
+	 * offset is another register there (sgpu never writes it)
+	 */
+	if (!amdgpu_is_xclipse(adev))
+		WREG32_FIELD15(GC, 0, DB_RING_CONTROL, COUNTER_CONTROL,
+			       (adev->gfx.me.num_pipe_per_me > 1) ? 0 : 1);
 
 	/* XXX SH_MEM regs */
 	/* where to put LDS, scratch, GPUVM in FSA64 space */
@@ -5381,7 +5447,9 @@ static void gfx_v10_0_constants_init(struct amdgpu_device *adev)
 	mutex_unlock(&adev->srbm_mutex);
 
 	gfx_v10_0_init_compute_vmid(adev);
-	gfx_v10_0_init_gds_vmid(adev);
+	/* no GDS on Xclipse (sgpu gfx_v10_0_constants_init()) */
+	if (!amdgpu_is_xclipse(adev))
+		gfx_v10_0_init_gds_vmid(adev);
 
 }
 
@@ -5564,6 +5632,380 @@ static int gfx_v10_0_rlc_load_microcode(struct amdgpu_device *adev)
 	WREG32_SOC15(GC, 0, mmRLC_GPM_UCODE_ADDR, adev->gfx.rlc_fw_version);
 
 	return 0;
+}
+
+/*
+ * Samsung Xclipse 920 (xclipse.h). Vendor driver: sgpu, i.e.
+ * drivers/gpu/drm/samsung/sgpu/gfx_v10_0.c of the SM-S901B kernel source
+ * unless another file is named. Register offsets that mainline lacks are
+ * from drivers/gpu/drm/samsung/include/asic_reg/gc/gc_10_4_0_offset.h.
+ */
+#define mmGL2ACEM_BIN0_xclipse			0x5c50
+#define mmGL2ACEM_BIN0_xclipse_BASE_IDX		1
+#define mmGL2ACEM_LLC0_RD_xclipse		0x5c51
+#define mmGL2ACEM_LLC0_RD_xclipse_BASE_IDX	1
+#define mmGL2ACEM_LLC_MTY_32DG_xclipse		0x5c62
+#define mmGL2ACEM_LLC_MTY_32DG_xclipse_BASE_IDX	1
+
+/*
+ * sgpu emu_mobile0_asic_init.h: emu_mobile0_setting_cl78945[] ("EVT1_LSD,
+ * Voyager_Integration_Guide 6.4.4 GFX initializations"), applied by sgpu
+ * emu_soc.c: emu_soc_asic_init() from gfx_v10_0_fw_init() on MGFX0 EVT1.0
+ * only. Absolute dword offsets in the GC window as in the vendor table,
+ * except GCR_GENERAL_CNTL: the table says 0x0027, which is outside GC; the
+ * register is 0x1260 + 0x1580 = 0x27e0 (gc_10_4_0_offset.h, and the
+ * vendor's own emu_mobile0_asic_init_reg_set[] writes 0x500 there).
+ */
+static const struct {
+	u32 reg;
+	u32 val;
+} gfx_v10_0_xclipse_evt1_0_init[] = {
+	{ 0xce03, 0xfffffff3 },	/* GL2C_ADDR_MATCH_MASK */
+	{ 0xce21, 0xfffffff3 },	/* GL2A_ADDR_MATCH_MASK */
+	{ 0x27e0, 0x00000500 },	/* GCR_GENERAL_CNTL (vendor table: 0x0027) */
+	{ 0xc441, 0x000c0108 },	/* SPI_CONFIG_CNTL_1 */
+	{ 0xc24d, 0x00000001 },	/* VGT_NUM_INSTANCES */
+	{ 0xa100, 0xffffffff },	/* VGT_MAX_VTX_INDX */
+	{ 0xa0d4, 0x00000000 },	/* PA_SC_RASTER_CONFIG */
+	{ 0xdc02, 0x00000000 },	/* CB_PERFCOUNTER0_SELECT1 */
+	{ 0x2285, 0x00000007 },	/* PA_CL_ENHANCE */
+	{ 0x260d, 0x00000421 },	/* DB_DEBUG2 */
+	{ 0x260e, 0x00000200 },	/* DB_DEBUG3 */
+};
+
+/*
+ * Start the RLC on the signed image (xclipse_fw.c, S4) and apply what the
+ * vendor applies right after it. sgpu gfx_v10_0_fw_init(),
+ * CONFIG_DRM_SGPU_EXYNOS branch (not EVT0): SMC boot with retries, then the
+ * GL2 ACEM (LLC allocation) and SX settings, then emu_soc_asic_init(). This
+ * replaces gfx_v10_0_rlc_resume(): the kernel neither stops, loads nor
+ * starts the RLC on this chip, and RLC_CGCG_CGLS_CTRL/RLC_PG_CNTL are left
+ * as the firmware sets them.
+ */
+/* see gfx_v10_0_compute_mqd_init() */
+static bool xclipse_sgpu_pq_control;
+module_param(xclipse_sgpu_pq_control, bool, 0444);
+MODULE_PARM_DESC(xclipse_sgpu_pq_control,
+		 "Xclipse 920 experiment: compute queues with the vendor's CP_HQD_PQ_CONTROL (UNORD_DISPATCH 0, RPTR_BLOCK_SIZE 0; default off)");
+
+/*
+ * The vendor retries the start SMC ten times and holds the GC in reset
+ * (SMC_CMD_REG write of RSMU_HARD_RESETB_GC) between tries
+ * (sgpu gfx_v10_0_fw_init()). During bring-up one attempt and no reset
+ * write is the default; xclipse_fw_boot() (WS-F) keeps the vendor's ten.
+ */
+static unsigned int xclipse_boot_tries = 1;
+module_param(xclipse_boot_tries, uint, 0444);
+MODULE_PARM_DESC(xclipse_boot_tries,
+		 "Xclipse 920: attempts of the RLC start SMC; >1 adds the vendor's GC reset hold between attempts (default 1, vendor 10)");
+
+/*
+ * @tries: 0 for the bring-up default (amdgpu.xclipse_boot_tries); runtime
+ * resume passes the vendor's 10. @cold: the power domain was really off, so
+ * the GC is in reset and is not read on an ALREADY_DONE answer
+ * (xclipse_fw_smc_boot_cold()).
+ */
+static int gfx_v10_0_xclipse_fw_boot(struct amdgpu_device *adev, bool cold,
+				     unsigned int tries)
+{
+#if IS_ENABLED(CONFIG_DRM_AMDGPU_XCLIPSE_FW)
+	if (!tries)
+		tries = xclipse_boot_tries;
+	tries = clamp(tries, 1U, 10U);
+	if (cold)
+		return xclipse_fw_smc_boot_cold(adev->dev, adev->rmmio,
+						adev->rmmio_base, tries,
+						adev->usec_timeout);
+	return xclipse_fw_smc_boot(adev->dev, adev->rmmio, adev->rmmio_base,
+				   tries, adev->usec_timeout);
+#else
+	return -ENODEV;
+#endif
+}
+
+/*
+ * Xclipse clock self-check (xclipse.c): time an IB of @n WRITE_DATA packets
+ * (CP and memory path work that scales with the G3D clock) on the GFX
+ * ring, end to end through its fence. Returns nanoseconds or an error.
+ * The caller makes sure nothing else uses the ring.
+ */
+s64 gfx_v10_0_xclipse_time_ib(struct amdgpu_device *adev, unsigned int n)
+{
+	struct amdgpu_ring *ring = &adev->gfx.gfx_ring[0];
+	struct dma_fence *f = NULL;
+	struct amdgpu_ib ib;
+	unsigned int index, i;
+	u64 gpu_addr;
+	ktime_t t0;
+	s64 ns;
+	long r;
+
+	memset(&ib, 0, sizeof(ib));
+	r = amdgpu_wb_get(adev, &index);
+	if (r)
+		return r;
+	gpu_addr = adev->wb.gpu_addr + (index * 4);
+
+	r = amdgpu_ib_get(adev, NULL, n * 5 * 4, AMDGPU_IB_POOL_DIRECT, &ib);
+	if (r)
+		goto err_wb;
+
+	for (i = 0; i < n; i++) {
+		ib.ptr[i * 5 + 0] = PACKET3(PACKET3_WRITE_DATA, 3);
+		/* confirm only the last write, so the CP streams the rest */
+		ib.ptr[i * 5 + 1] = WRITE_DATA_DST_SEL(5) |
+				    (i == n - 1 ? WR_CONFIRM : 0);
+		ib.ptr[i * 5 + 2] = lower_32_bits(gpu_addr);
+		ib.ptr[i * 5 + 3] = upper_32_bits(gpu_addr);
+		ib.ptr[i * 5 + 4] = i;
+	}
+	ib.length_dw = n * 5;
+
+	t0 = ktime_get();
+	r = amdgpu_ib_schedule(ring, 1, &ib, NULL, &f);
+	if (r)
+		goto err_ib;
+	r = dma_fence_wait_timeout(f, false, msecs_to_jiffies(10000));
+	ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+	if (r == 0)
+		r = -ETIMEDOUT;
+	else if (r > 0)
+		r = le32_to_cpu(adev->wb.wb[index]) == n - 1 ? 0 : -EINVAL;
+
+err_ib:
+	amdgpu_ib_free(&ib, NULL);
+	dma_fence_put(f);
+err_wb:
+	amdgpu_wb_free(adev, index);
+	return r ? r : ns;
+}
+
+/*
+ * Xclipse compute dispatch test (xclipse.c debugfs, amdgpu_xclipse_dispatch):
+ * one wave of a five-instruction shader that stores the value of user SGPR
+ * 2 at the address in user SGPRs 0-1, dispatched from a kernel IB (VMID 0)
+ * on @ring, which may be the GFX ring or a compute ring. It reproduces in
+ * the kernel what hangs for user space on the compute rings (Mesa keeps
+ * radeonsi's internal compute off them). Assembled with LLVM for gfx1030:
+ *
+ *   v_mov_b32 v0, 0                    7e000280
+ *   v_mov_b32 v1, s2                   7e020202
+ *   global_store_dword v0, v1, s[0:1]  dc708000 00000100
+ *   s_waitcnt_vscnt null, 0x0          bbfd0000
+ *   s_endpgm                           bf810000
+ *
+ * The register setup follows a dispatch from a kernel IB in mainline
+ * gfx_v9_0.c (gfx_v9_0_do_edc_gpr_workarounds()) with the GFX10 fields
+ * user space sets (wave32, MEM_ORDERED); the CU mask is opened in full.
+ * Returns 0 if the value arrived, -ETIMEDOUT if the fence did not signal
+ * (the queue is then hung: reboot), -EIO if it signalled without the value.
+ */
+static const u32 gfx_v10_0_xclipse_store_shader[] = {
+	0x7e000280, 0x7e020202, 0xdc708000, 0x00000100, 0xbbfd0000, 0xbf810000,
+	/* s_code_end padding, for the instruction prefetch */
+	0xbf9f0000, 0xbf9f0000, 0xbf9f0000, 0xbf9f0000,
+};
+
+#define XCLIPSE_DISPATCH_SHADER_OFFSET	256	/* in the IB, 256-byte aligned */
+
+static void gfx_v10_0_xclipse_sh_reg(struct amdgpu_ib *ib, u32 reg, u32 val)
+{
+	ib->ptr[ib->length_dw++] = PACKET3(PACKET3_SET_SH_REG, 1);
+	ib->ptr[ib->length_dw++] = reg - PACKET3_SET_SH_REG_START;
+	ib->ptr[ib->length_dw++] = val;
+}
+
+int gfx_v10_0_xclipse_dispatch_test(struct amdgpu_ring *ring, u32 magic,
+				    long timeout_ms)
+{
+	struct amdgpu_device *adev = ring->adev;
+	struct dma_fence *f = NULL;
+	struct amdgpu_ib ib;
+	unsigned int index;
+	u64 dst, shader;
+	u32 rsrc1, got;
+	long r;
+
+	memset(&ib, 0, sizeof(ib));
+	r = amdgpu_wb_get(adev, &index);
+	if (r)
+		return r;
+	dst = adev->wb.gpu_addr + (index * 4);
+	adev->wb.wb[index] = cpu_to_le32(0xdeadbeef);
+
+	r = amdgpu_ib_get(adev, NULL, XCLIPSE_DISPATCH_SHADER_OFFSET +
+			  sizeof(gfx_v10_0_xclipse_store_shader),
+			  AMDGPU_IB_POOL_DIRECT, &ib);
+	if (r)
+		goto err_wb;
+
+	shader = ib.gpu_addr + XCLIPSE_DISPATCH_SHADER_OFFSET;
+	if (shader & 0xff) {
+		r = -EINVAL;
+		goto err_ib;
+	}
+	memcpy((u8 *)ib.ptr + XCLIPSE_DISPATCH_SHADER_OFFSET,
+	       gfx_v10_0_xclipse_store_shader,
+	       sizeof(gfx_v10_0_xclipse_store_shader));
+
+	/* 2 VGPRs (granule 8 in wave32: 0), denormals as user space, ordered */
+	rsrc1 = REG_SET_FIELD(0, COMPUTE_PGM_RSRC1, VGPRS, 0);
+	rsrc1 = REG_SET_FIELD(rsrc1, COMPUTE_PGM_RSRC1, FLOAT_MODE, 0xc0);
+	rsrc1 = REG_SET_FIELD(rsrc1, COMPUTE_PGM_RSRC1, DX10_CLAMP, 1);
+	rsrc1 = REG_SET_FIELD(rsrc1, COMPUTE_PGM_RSRC1, MEM_ORDERED, 1);
+
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_LO),
+				 lower_32_bits(shader >> 8));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_HI),
+				 upper_32_bits(shader >> 8));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_RSRC1),
+				 rsrc1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_RSRC2),
+				 REG_SET_FIELD(0, COMPUTE_PGM_RSRC2, USER_SGPR, 3));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_PGM_RSRC3), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_TMPRING_SIZE), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_RESOURCE_LIMITS), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_STATIC_THREAD_MGMT_SE0),
+				 0xffffffff);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_START_X), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_START_Y), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_START_Z), 0);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_NUM_THREAD_X), 1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_NUM_THREAD_Y), 1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_NUM_THREAD_Z), 1);
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_0),
+				 lower_32_bits(dst));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_1),
+				 upper_32_bits(dst));
+	gfx_v10_0_xclipse_sh_reg(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_2),
+				 magic);
+
+	/* one 1x1x1 group, wave32 */
+	ib.ptr[ib.length_dw++] = PACKET3(PACKET3_DISPATCH_DIRECT, 3);
+	ib.ptr[ib.length_dw++] = 1;
+	ib.ptr[ib.length_dw++] = 1;
+	ib.ptr[ib.length_dw++] = 1;
+	ib.ptr[ib.length_dw++] =
+		REG_SET_FIELD(REG_SET_FIELD(0, COMPUTE_DISPATCH_INITIATOR,
+					    COMPUTE_SHADER_EN, 1),
+			      COMPUTE_DISPATCH_INITIATOR, CS_W32_EN, 1);
+
+	/* CS partial flush, as gfx_v9_0_do_edc_gpr_workarounds() */
+	ib.ptr[ib.length_dw++] = PACKET3(PACKET3_EVENT_WRITE, 0);
+	ib.ptr[ib.length_dw++] = EVENT_TYPE(7) | EVENT_INDEX(4);
+
+	if (WARN_ON(ib.length_dw * 4 > XCLIPSE_DISPATCH_SHADER_OFFSET)) {
+		r = -EINVAL;
+		goto err_ib;
+	}
+
+	r = amdgpu_ib_schedule(ring, 1, &ib, NULL, &f);
+	if (r)
+		goto err_ib;
+
+	r = dma_fence_wait_timeout(f, false, msecs_to_jiffies(timeout_ms));
+	got = le32_to_cpu(adev->wb.wb[index]);
+	if (r == 0) {
+		dev_err(adev->dev, "xclipse: dispatch test on %s: no fence after %ld ms; value %#x; CP_STAT %#x GRBM_STATUS %#x\n",
+			ring->name, timeout_ms, got,
+			RREG32_SOC15(GC, 0, mmCP_STAT),
+			RREG32_SOC15(GC, 0, mmGRBM_STATUS));
+		r = -ETIMEDOUT;
+	} else if (r > 0) {
+		dev_info(adev->dev, "xclipse: dispatch test on %s: value %#x, want %#x: %s\n",
+			 ring->name, got, magic, got == magic ? "PASS" : "FAIL");
+		r = got == magic ? 0 : -EIO;
+	}
+
+err_ib:
+	amdgpu_ib_free(&ib, NULL);
+	dma_fence_put(f);
+err_wb:
+	amdgpu_wb_free(adev, index);
+	return r;
+}
+
+/* job timeout without a GPU reset (xclipse.c): stop ME, PFP and MEC */
+void gfx_v10_0_xclipse_halt_cp(struct amdgpu_device *adev)
+{
+	gfx_v10_0_cp_enable(adev, false);
+}
+
+static void gfx_v10_0_xclipse_post_boot(struct amdgpu_device *adev);
+
+static int gfx_v10_0_xclipse_rlc_boot(struct amdgpu_device *adev, bool cold,
+				      unsigned int tries)
+{
+	int r;
+
+	r = gfx_v10_0_xclipse_fw_boot(adev, cold, tries);
+	if (r) {
+		dev_err(adev->dev, "xclipse: RLC did not start: %d\n", r);
+		return r;
+	}
+
+	gfx_v10_0_xclipse_post_boot(adev);
+
+	/* the boot logs once; runtime resumes keep quiet */
+	if (adev->in_runpm)
+		return 0;
+
+	dev_info(adev->dev, "xclipse: RLC running: RLC_RLCS_BOOTLOAD_STATUS %#x CP_STAT %#x GRBM_STATUS %#x\n",
+		 RREG32_SOC15(GC, 0, mmRLC_RLCS_BOOTLOAD_STATUS),
+		 RREG32_SOC15(GC, 0, mmCP_STAT),
+		 RREG32_SOC15(GC, 0, mmGRBM_STATUS));
+	dev_info(adev->dev, "xclipse: firmware RLC %#x PFP %#x ME %#x MEC %#x\n",
+		 adev->gfx.rlc_fw_version, adev->gfx.pfp_fw_version,
+		 adev->gfx.me_fw_version, adev->gfx.mec_fw_version);
+
+	return 0;
+}
+
+/* sgpu gfx_v10_0_fw_init(): the settings right after the start SMC */
+static void gfx_v10_0_xclipse_post_boot(struct amdgpu_device *adev)
+{
+	unsigned int i;
+
+	/* sgpu gfx_v10_0_fw_init(): "DEBUG SCI: ACEM setting" */
+	WREG32_SOC15(GC, 0, mmGL2ACEM_BIN0_xclipse, 0x124D96DB);
+	WREG32_SOC15(GC, 0, mmGL2ACEM_LLC0_RD_xclipse, 0x0001B69A);
+	/* "32B no allocate for both RD/WR" */
+	WREG32_SOC15(GC, 0, mmGL2ACEM_LLC_MTY_32DG_xclipse, 0x00000001);
+	/* "disable optimization" */
+	WREG32_SOC15(GC, 0, mmSX_DEBUG_1, 0x20020);
+
+	if (XCLIPSE_IS_MGFX0_EVT1_0(adev->rev_id)) {
+		for (i = 0; i < ARRAY_SIZE(gfx_v10_0_xclipse_evt1_0_init); i++)
+			WREG32(gfx_v10_0_xclipse_evt1_0_init[i].reg,
+			       gfx_v10_0_xclipse_evt1_0_init[i].val);
+	}
+}
+
+/* runtime resume (amdgpu_xclipse_pm.c), before the IP blocks resume */
+int gfx_v10_0_xclipse_runtime_boot(struct amdgpu_device *adev, bool cold,
+				   unsigned int tries)
+{
+	u32 status;
+
+	/*
+	 * The domain stayed on, so the GC was never reset and can be read:
+	 * if the RLC still reports itself booted, skip the start SMC and its
+	 * autoload wait. That is where the vendor ends up as well when the
+	 * secure monitor answers ALREADY_DONE (sgpu gfx_v10_0_fw_init():
+	 * RLC_RLCS_BOOTLOAD_STATUS & 0xC0000000, then nothing more). The
+	 * ACEM and SX settings are written again all the same.
+	 */
+	if (!cold) {
+		status = RREG32_SOC15(GC, 0, mmRLC_RLCS_BOOTLOAD_STATUS);
+		if (status & 0xc0000000) {
+			dev_dbg(adev->dev, "xclipse: RLC still booted (RLC_RLCS_BOOTLOAD_STATUS %#x): no start SMC\n",
+				status);
+			gfx_v10_0_xclipse_post_boot(adev);
+			return 0;
+		}
+	}
+
+	return gfx_v10_0_xclipse_rlc_boot(adev, cold, tries);
 }
 
 static int gfx_v10_0_rlc_resume(struct amdgpu_device *adev)
@@ -6087,7 +6529,9 @@ static int gfx_v10_0_cp_gfx_enable(struct amdgpu_device *adev, bool enable)
 
 	tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT, enable ? 0 : 1);
 	tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, enable ? 0 : 1);
-	tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, CE_HALT, enable ? 0 : 1);
+	/* Xclipse has no CE (sgpu gfx_v10_0_cp_gfx_enable()) */
+	if (!amdgpu_is_xclipse(adev))
+		tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, CE_HALT, enable ? 0 : 1);
 
 	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 2))
 		WREG32_SOC15_RLC(GC, 0, mmCP_ME_CNTL, tmp);
@@ -6991,6 +7435,20 @@ static int gfx_v10_0_compute_mqd_init(struct amdgpu_device *adev, void *m,
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, UNORD_DISPATCH, 1);
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, TUNNEL_DISPATCH,
 			    prop->allow_tunneling);
+	/*
+	 * Xclipse, experiment (amdgpu.xclipse_sgpu_pq_control=1): the vendor's
+	 * queue control (sgpu gfx_v10_0.c: gfx_v10_0_compute_mqd_init():
+	 * UNORD_DISPATCH 0, and RPTR_BLOCK_SIZE written as
+	 * "(order_base_2(AMDGPU_GPU_PAGE_SIZE / 4) - 1) << 8", which the field
+	 * mask turns into 0). With PIO mapping this register is the part of
+	 * the compute MQD that differs from mainline on the hardware
+	 * (gfx_v10_0_kiq_init_register() writes it; queue priorities and
+	 * quantum are not written there in either driver).
+	 */
+	if (amdgpu_is_xclipse(adev) && xclipse_sgpu_pq_control) {
+		tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, RPTR_BLOCK_SIZE, 0);
+		tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, UNORD_DISPATCH, 0);
+	}
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, PRIV_STATE, 1);
 	tmp = REG_SET_FIELD(tmp, CP_HQD_PQ_CONTROL, KMD_QUEUE, 1);
 	mqd->cp_hqd_pq_control = tmp;
@@ -7212,6 +7670,166 @@ static int gfx_v10_0_kcq_init_queue(struct amdgpu_ring *ring, bool restore)
 	return 0;
 }
 
+/*
+ * Xclipse has no KIQ: queues are mapped by programming the HQD registers
+ * from the MQD directly ("PIO").
+ *
+ * Compute: sgpu gfx_v10_0_pio_map_queue() (installed as
+ * adev->gfx.mec.pio_map_queue for CHIP_VANGOGH_LITE in gfx_v10_0_mec_init()
+ * and called from sgpu amdgpu_gfx.c: amdgpu_gfx_enable_kcq_pio()): clear the
+ * ring, mark the MQD active and write it with gfx_v10_0_kiq_init_register(),
+ * the same register sequence the KIQ itself is set up with.
+ */
+static void gfx_v10_0_xclipse_map_kcq(struct amdgpu_ring *ring)
+{
+	struct amdgpu_device *adev = ring->adev;
+	struct v10_compute_mqd *mqd = ring->mqd_ptr;
+
+	amdgpu_ring_clear_ring(ring);
+
+	mutex_lock(&adev->srbm_mutex);
+	nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
+	mqd->cp_hqd_active = 1;
+	gfx_v10_0_kiq_init_register(ring);
+	nv_grbm_select(adev, 0, 0, 0, 0);
+	mutex_unlock(&adev->srbm_mutex);
+}
+
+/* sgpu amdgpu_gfx.h: AMDGPU_CP_HQD_DEQUEUE_MODE_STD */
+#define XCLIPSE_CP_HQD_DEQUEUE_MODE_STD	2
+
+/* sgpu gfx_v10_0_pio_unmap_queue(), with AMDGPU_CP_HQD_DEQUEUE_MODE_STD */
+static void gfx_v10_0_xclipse_unmap_kcq(struct amdgpu_ring *ring)
+{
+	struct amdgpu_device *adev = ring->adev;
+	unsigned int i;
+
+	mutex_lock(&adev->srbm_mutex);
+	nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
+	WREG32_SOC15(GC, 0, mmCP_HQD_DEQUEUE_REQUEST,
+		     (XCLIPSE_CP_HQD_DEQUEUE_MODE_STD <<
+		      CP_HQD_DEQUEUE_REQUEST__DEQUEUE_REQ__SHIFT) |
+		     (1 << CP_HQD_DEQUEUE_REQUEST__DEQUEUE_REQ_EN__SHIFT));
+	for (i = 0; i < adev->usec_timeout; i++) {
+		if (!(RREG32_SOC15(GC, 0, mmCP_HQD_ACTIVE) &
+		      CP_HQD_ACTIVE__ACTIVE_MASK))
+			break;
+		udelay(1);
+	}
+	nv_grbm_select(adev, 0, 0, 0, 0);
+	mutex_unlock(&adev->srbm_mutex);
+
+	if (i >= adev->usec_timeout)
+		dev_warn(adev->dev, "xclipse: timeout unmapping %s\n", ring->name);
+}
+
+/*
+ * GFX: sgpu gfx_v10_0_gfx_queue_init_register(), used by
+ * gfx_v10_0_async_kgq_resume_pio() for CHIP_VANGOGH_LITE. Called with the
+ * queue selected through GRBM.
+ */
+static void gfx_v10_0_xclipse_gfx_queue_init_register(struct amdgpu_ring *ring)
+{
+	struct amdgpu_device *adev = ring->adev;
+	struct v10_gfx_mqd *mqd = ring->mqd_ptr;
+	u32 process_quantum;
+
+	/* set mmCP_GFX_HQD_WPTR/_HI to 0 */
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_WPTR, mqd->cp_gfx_hqd_wptr);
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_WPTR_HI, mqd->cp_gfx_hqd_wptr_hi);
+
+	/* set GFX_MQD_BASE */
+	WREG32_SOC15(GC, 0, mmCP_GFX_MQD_BASE_ADDR, mqd->cp_mqd_base_addr);
+	WREG32_SOC15(GC, 0, mmCP_GFX_MQD_BASE_ADDR_HI, mqd->cp_mqd_base_addr_hi);
+
+	/* set GFX_MQD_CONTROL */
+	WREG32_SOC15(GC, 0, mmCP_GFX_MQD_CONTROL, mqd->cp_gfx_mqd_control);
+
+	/* set GFX_HQD_VMID to 0 */
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_VMID, mqd->cp_gfx_hqd_vmid);
+
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_QUEUE_PRIORITY,
+		     mqd->cp_gfx_hqd_queue_priority);
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_QUANTUM, mqd->cp_gfx_hqd_quantum);
+
+	process_quantum = RREG32_SOC15(GC, 0, mmCP_PROCESS_QUANTUM);
+	process_quantum = REG_SET_FIELD(process_quantum, CP_PROCESS_QUANTUM,
+					QUANTUM_DURATION, 0x80);
+	process_quantum = REG_SET_FIELD(process_quantum, CP_PROCESS_QUANTUM,
+					QUANTUM_EN, 0x1);
+	process_quantum = REG_SET_FIELD(process_quantum, CP_PROCESS_QUANTUM,
+					QUANTUM_SCALE, 0x2);
+	WREG32_SOC15(GC, 0, mmCP_PROCESS_QUANTUM, process_quantum);
+
+	/* set GFX_HQD_BASE, similar as CP_RB_BASE */
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_BASE, mqd->cp_gfx_hqd_base);
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_BASE_HI, mqd->cp_gfx_hqd_base_hi);
+
+	/* set GFX_HQD_RPTR_ADDR, similar as CP_RB_RPTR */
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_RPTR_ADDR, mqd->cp_gfx_hqd_rptr_addr);
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_RPTR_ADDR_HI,
+		     mqd->cp_gfx_hqd_rptr_addr_hi);
+
+	/* set GFX_HQD_CNTL, similar as CP_RB_CNTL */
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_CNTL, mqd->cp_gfx_hqd_cntl);
+
+	/* set RB_WPTR_POLL_ADDR */
+	WREG32_SOC15(GC, 0, mmCP_RB_WPTR_POLL_ADDR_LO,
+		     mqd->cp_rb_wptr_poll_addr_lo);
+	WREG32_SOC15(GC, 0, mmCP_RB_WPTR_POLL_ADDR_HI,
+		     mqd->cp_rb_wptr_poll_addr_hi);
+
+	/* set RB_DOORBELL_CONTROL */
+	WREG32_SOC15(GC, 0, mmCP_RB_DOORBELL_CONTROL,
+		     mqd->cp_rb_doorbell_control);
+
+	/* active the queue */
+	WREG32_SOC15(GC, 0, mmCP_GFX_HQD_ACTIVE, mqd->cp_gfx_hqd_active);
+}
+
+/*
+ * sgpu gfx_v10_0_async_kgq_resume_pio(): build each MQD as mainline does
+ * (gfx_v10_0_kgq_init_queue()), write it to the HQD, then send the clear
+ * state (gfx_v10_0_cp_gfx_start()), in place of amdgpu_gfx_enable_kgq().
+ */
+static int gfx_v10_0_xclipse_gfx_resume(struct amdgpu_device *adev)
+{
+	struct amdgpu_ring *ring;
+	int i, r;
+
+	for (i = 0; i < adev->gfx.num_gfx_rings; i++) {
+		ring = &adev->gfx.gfx_ring[i];
+		r = gfx_v10_0_kgq_init_queue(ring, false);
+		if (r)
+			return r;
+
+		mutex_lock(&adev->srbm_mutex);
+		nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
+		gfx_v10_0_xclipse_gfx_queue_init_register(ring);
+		nv_grbm_select(adev, 0, 0, 0, 0);
+		mutex_unlock(&adev->srbm_mutex);
+	}
+
+	return gfx_v10_0_cp_gfx_start(adev);
+}
+
+/* sgpu gfx_v10_0_kcq_resume() with amdgpu_gfx_enable_kcq_pio() */
+static int gfx_v10_0_xclipse_kcq_resume(struct amdgpu_device *adev)
+{
+	int i, r;
+
+	gfx_v10_0_cp_compute_enable(adev, true);
+
+	for (i = 0; i < adev->gfx.num_compute_rings; i++) {
+		r = gfx_v10_0_kcq_init_queue(&adev->gfx.compute_ring[i], false);
+		if (r)
+			return r;
+		gfx_v10_0_xclipse_map_kcq(&adev->gfx.compute_ring[i]);
+	}
+
+	return 0;
+}
+
 static int gfx_v10_0_kiq_resume(struct amdgpu_device *adev)
 {
 	gfx_v10_0_kiq_init_queue(&adev->gfx.kiq[0].ring);
@@ -7253,6 +7871,24 @@ static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
 			return r;
 	}
 
+	if (amdgpu_is_xclipse(adev)) {
+		/* no KIQ: map the queues by register writes (see above) */
+		r = gfx_v10_0_xclipse_kcq_resume(adev);
+		if (r)
+			return r;
+
+		r = gfx_v10_0_xclipse_gfx_resume(adev);
+		if (r)
+			return r;
+
+		r = xclipse_stage_done(adev, XCLIPSE_STAGE_RINGS);
+		if (r) {
+			gfx_v10_0_cp_enable(adev, false);
+			return r;
+		}
+		goto ring_tests;
+	}
+
 	r = gfx_v10_0_kiq_resume(adev);
 	if (r)
 		return r;
@@ -7271,6 +7907,7 @@ static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
 			return r;
 	}
 
+ring_tests:
 	for (i = 0; i < adev->gfx.num_gfx_rings; i++) {
 		ring = &adev->gfx.gfx_ring[i];
 		r = amdgpu_ring_test_helper(ring);
@@ -7515,6 +8152,32 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
 	if (!gfx_v10_0_check_grbm_cam_remapping(adev))
 		gfx_v10_0_setup_grbm_cam_remapping(adev);
 
+	if (amdgpu_is_xclipse(adev)) {
+		/*
+		 * sgpu: the RLC is started (gfx_v10_0_fw_init(), from
+		 * amdgpu_device_fw_loading()) before gfx_v10_0_hw_init(), which
+		 * then runs constants_init and init_csb and no rlc_resume.
+		 */
+		/*
+		 * First init: the RLC was started in early_init, before any
+		 * other GC access (vendor order). Runtime resume starts it
+		 * before any IP block resumes (xclipse_pm_runtime_resume(), as
+		 * sgpu's amdgpu_device_resume() runs amdgpu_device_fw_loading()
+		 * first), so only a reset, or a resume that did not come
+		 * through there, starts it here.
+		 */
+		if (amdgpu_in_reset(adev) ||
+		    (adev->in_suspend && !adev->in_runpm)) {
+			r = gfx_v10_0_xclipse_rlc_boot(adev, false, 0);
+			if (r)
+				return r;
+		}
+
+		gfx_v10_0_constants_init(adev);
+		gfx_v10_0_init_csb(adev);
+		goto cp_resume;
+	}
+
 	gfx_v10_0_constants_init(adev);
 
 	r = gfx_v10_0_rlc_resume(adev);
@@ -7530,6 +8193,7 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
 	    amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 2))
 		gfx_v10_0_tcp_harvest(adev);
 
+cp_resume:
 	r = gfx_v10_0_cp_resume(adev);
 	if (r)
 		return r;
@@ -7537,7 +8201,9 @@ static int gfx_v10_0_hw_init(struct amdgpu_ip_block *ip_block)
 	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 0))
 		gfx_v10_3_program_pbb_mode(adev);
 
-	if (amdgpu_ip_version(adev, GC_HWIP, 0) >= IP_VERSION(10, 3, 0) && !amdgpu_sriov_vf(adev))
+	/* no power brake programming on Xclipse (sgpu has none; DIDT/SMU-less) */
+	if (amdgpu_ip_version(adev, GC_HWIP, 0) >= IP_VERSION(10, 3, 0) &&
+	    !amdgpu_sriov_vf(adev) && !amdgpu_is_xclipse(adev))
 		gfx_v10_3_set_power_brake_sequence(adev);
 
 	r = amdgpu_irq_get(adev, &adev->gfx.priv_reg_irq, 0);
@@ -7575,10 +8241,21 @@ static int gfx_v10_0_hw_fini(struct amdgpu_ip_block *ip_block)
 	 * It needs to set power gating again during gfxoff control
 	 * otherwise the gfxoff disallowing will be failed to set.
 	 */
-	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 1))
+	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 1) &&
+	    !amdgpu_is_xclipse(adev))
 		gfx_v10_0_set_powergating_state(ip_block, AMD_PG_STATE_UNGATE);
 
-	if (!adev->no_hw_access) {
+	/*
+	 * Xclipse: no KIQ to unmap through; compute queues are unmapped by
+	 * register writes, the GFX queue is left to the CP halt below (sgpu
+	 * gfx_v10_0_hw_fini(): amdgpu_gfx_disable_kcq() -> _pio, no KGQ unmap)
+	 */
+	if (amdgpu_is_xclipse(adev) && !adev->no_hw_access) {
+		int i;
+
+		for (i = 0; i < adev->gfx.num_compute_rings; i++)
+			gfx_v10_0_xclipse_unmap_kcq(&adev->gfx.compute_ring[i]);
+	} else if (!adev->no_hw_access) {
 		if (amdgpu_async_gfx_ring) {
 			if (amdgpu_gfx_disable_kgq(adev, 0))
 				DRM_ERROR("KGQ disable failed\n");
@@ -7724,6 +8401,20 @@ static uint64_t gfx_v10_0_get_gpu_clock_counter(struct amdgpu_device *adev)
 {
 	uint64_t clock, clock_lo, clock_hi, hi_check;
 
+	/*
+	 * Xclipse has no SMUIO: the RLC's 25.6 MHz GPU clock counter, as sgpu
+	 * gfx_v10_0_get_gpu_clock_counter() reads it for CHIP_VANGOGH_LITE
+	 * (UAPI.md S3.6, same rate as gpu_counter_freq)
+	 */
+	if (amdgpu_is_xclipse(adev)) {
+		mutex_lock(&adev->gfx.gpu_clock_mutex);
+		WREG32_SOC15(GC, 0, mmRLC_CAPTURE_GPU_CLOCK_COUNT, 1);
+		clock = (uint64_t)RREG32_SOC15(GC, 0, mmRLC_GPU_CLOCK_COUNT_LSB) |
+			((uint64_t)RREG32_SOC15(GC, 0, mmRLC_GPU_CLOCK_COUNT_MSB) << 32ULL);
+		mutex_unlock(&adev->gfx.gpu_clock_mutex);
+		return clock;
+	}
+
 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
 	case IP_VERSION(10, 1, 3):
 	case IP_VERSION(10, 1, 4):
@@ -7800,6 +8491,10 @@ static void gfx_v10_0_ring_emit_gds_switch(struct amdgpu_ring *ring,
 {
 	struct amdgpu_device *adev = ring->adev;
 
+	/* no GDS on Xclipse (sgpu gfx_v10_0_ring_emit_gds_switch()) */
+	if (amdgpu_is_xclipse(adev))
+		return;
+
 	/* GDS Base */
 	gfx_v10_0_write_data_to_reg(ring, 0, false,
 				    SOC15_REG_OFFSET(GC, 0, mmGDS_VMID0_BASE) + 2 * vmid,
@@ -7819,6 +8514,66 @@ static void gfx_v10_0_ring_emit_gds_switch(struct amdgpu_ring *ring,
 	gfx_v10_0_write_data_to_reg(ring, 0, false,
 				    SOC15_REG_OFFSET(GC, 0, mmGDS_OA_VMID0) + vmid,
 				    (1 << (oa_size + oa_base)) - (1 << oa_base));
+}
+
+/*
+ * Xclipse: put the signed unified image into its firmware region and have
+ * the secure world accept it (xclipse_load_firmware(), S4), then start the
+ * RLC. This runs in
+ * early_init, not sw_init: amdgpu_device_ip_init() runs the GMC block's
+ * hw_init right after its sw_init, before GFX sw_init, and that hw_init
+ * places the frame-buffer aperture over the region, so the base must be
+ * known by then. sgpu does the same (gfx_v10_0_early_init() ->
+ * gfx_v10_0_rlc_backdoor_autoload_buffer_init()). It also records the
+ * microcode versions the image carries, which AMDGPU_INFO_FW_VERSION
+ * reports (UAPI.md S3.5).
+ */
+static int gfx_v10_0_xclipse_early_init(struct amdgpu_device *adev)
+{
+	int r;
+
+	/* sgpu gfx_v10_0_early_init(): 4 compute rings; one GFX ring here */
+	adev->gfx.num_gfx_rings = 1;
+	adev->gfx.num_compute_rings = min_t(int, adev->gfx.num_compute_rings, 4);
+	/* no KIQ: kiq.pmf stays NULL (sgpu skips gfx_v10_0_set_kiq_pm4_funcs()) */
+	adev->gfx.kiq[0].pmf = NULL;
+
+	/*
+	 * The CP firmware does WAIT_REG_MEM write-then-wait in one packet
+	 * (sgpu gfx_v10_0_ring_emit_reg_write_reg_wait(): "M0&M1 FW can support
+	 * read and write reg in one WAIT_REG_MEM cmd")
+	 */
+	adev->gfx.cp_fw_write_wait = true;
+	/* no SMU, so no GFXOFF */
+	adev->pm.pp_feature &= ~PP_GFXOFF_MASK;
+
+	r = xclipse_load_firmware(adev);
+	if (r) {
+		dev_err(adev->dev, "xclipse: firmware load failed: %d\n", r);
+		return r;
+	}
+	dev_info(adev->dev, "xclipse: firmware image at %#llx accepted\n",
+		 adev->gfx.rlc.rlc_autoload_gpu_addr);
+
+	/*
+	 * Start the RLC now, as sgpu does right after early init
+	 * (amdgpu_device_init() -> amdgpu_device_fw_loading() ->
+	 * gfx_v10_0_fw_init()): the start SMC releases the GC from reset, and
+	 * the GMC, IH and common blocks access the GC from their sw_init and
+	 * hw_init on. GFX is the last block, so this runs after every other
+	 * early_init.
+	 */
+	r = gfx_v10_0_xclipse_rlc_boot(adev, false, 0);
+	if (r)
+		return r;
+
+	r = xclipse_identify(adev);
+	if (r)
+		return r;
+	dev_info(adev->dev, "xclipse: GRBM_CHIP_REVISION %#010x: family %u, external revision %#x\n",
+		 adev->rev_id, adev->family, adev->external_rev_id);
+
+	return xclipse_stage_done(adev, XCLIPSE_STAGE_FW);
 }
 
 static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)
@@ -7863,6 +8618,9 @@ static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)
 	gfx_v10_0_init_rlcg_reg_access_ctrl(adev);
 
 	amdgpu_init_rlc_reg_funcs(adev);
+
+	if (amdgpu_is_xclipse(adev))
+		return gfx_v10_0_xclipse_early_init(adev);
 
 	return gfx_v10_0_init_microcode(adev);
 }
@@ -8451,7 +9209,11 @@ static int gfx_v10_0_set_powergating_state(struct amdgpu_ip_block *ip_block,
 	struct amdgpu_device *adev = ip_block->adev;
 	bool enable = (state == AMD_PG_STATE_GATE);
 
-	if (amdgpu_sriov_vf(adev))
+	/*
+	 * Xclipse: no GFXOFF (no SMU); its power gating (IFPO) is not
+	 * ported yet (WS-D)
+	 */
+	if (amdgpu_sriov_vf(adev) || amdgpu_is_xclipse(adev))
 		return 0;
 
 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
@@ -8488,7 +9250,12 @@ static int gfx_v10_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
 {
 	struct amdgpu_device *adev = ip_block->adev;
 
-	if (amdgpu_sriov_vf(adev))
+	/*
+	 * Xclipse: clock gating stays as the firmware leaves it until power
+	 * management is ported (WS-D). sgpu enables CGCG/3D CGCG/MGCG with its
+	 * own MGCG sequence (vangogh_lite_gc.c) and IFPO from here.
+	 */
+	if (amdgpu_sriov_vf(adev) || amdgpu_is_xclipse(adev))
 		return 0;
 
 	switch (amdgpu_ip_version(adev, GC_HWIP, 0)) {
@@ -8633,6 +9400,10 @@ static void gfx_v10_0_ring_emit_hdp_flush(struct amdgpu_ring *ring)
 {
 	struct amdgpu_device *adev = ring->adev;
 	u32 ref_and_mask, reg_mem_engine;
+
+	/* no HDP on Xclipse (sgpu gfx_v10_0_ring_emit_hdp_flush()) */
+	if (amdgpu_is_xclipse(adev))
+		return;
 
 	if (!adev->gfx.funcs->get_hdp_flush_mask) {
 		dev_err(adev->dev, "%s: gfx hdp flush is not supported.\n", __func__);
@@ -9812,9 +10583,52 @@ static void gfx_v10_0_ring_end_use(struct amdgpu_ring *ring)
 	amdgpu_gfx_enforce_isolation_ring_end_use(ring);
 }
 
+/*
+ * Xclipse bring-up stage 4: run the IB tests now (mainline runs them later
+ * from amdgpu_device_delayed_init_work_handler()) so the stage can be
+ * checked and stopped at before the device is published.
+ */
+static int gfx_v10_0_late_init(struct amdgpu_ip_block *ip_block)
+{
+	struct amdgpu_device *adev = ip_block->adev;
+	int r;
+
+	if (!amdgpu_is_xclipse(adev))
+		return 0;
+
+	/*
+	 * Runtime resume: the clock is set up and amdgpu_device_resume() runs
+	 * the IB tests itself (delayed_init_work, flushed)
+	 */
+	if (adev->in_suspend)
+		return 0;
+
+	/* G3D clock, where sgpu sets its boot level (xclipse_clk_init()) */
+	xclipse_clk_init(adev);
+
+	r = amdgpu_ib_ring_tests(adev);
+	if (r) {
+		dev_err(adev->dev, "xclipse: IB tests failed: %d\n", r);
+		return r;
+	}
+
+	r = xclipse_stage_done(adev, XCLIPSE_STAGE_TESTS);
+	if (r)
+		return r;
+
+	/*
+	 * G3D clock scaling, from where sgpu starts it (amdgpu_device_init()
+	 * -> sgpu_devfreq_init(), after the IP blocks are up); after the IB
+	 * tests so that the clock self-check above runs at a fixed rate
+	 */
+	xclipse_pm_devfreq_init(adev);
+	return 0;
+}
+
 static const struct amd_ip_funcs gfx_v10_0_ip_funcs = {
 	.name = "gfx_v10_0",
 	.early_init = gfx_v10_0_early_init,
+	.late_init = gfx_v10_0_late_init,
 	.sw_init = gfx_v10_0_sw_init,
 	.sw_fini = gfx_v10_0_sw_fini,
 	.hw_init = gfx_v10_0_hw_init,
@@ -10045,6 +10859,10 @@ static void gfx_v10_0_set_gds_init(struct amdgpu_device *adev)
 	unsigned int total_cu = adev->gfx.config.max_cu_per_sh *
 			    adev->gfx.config.max_sh_per_se *
 			    adev->gfx.config.max_shader_engines;
+
+	/* no GDS, GWS or OA on Xclipse (sgpu gfx_v10_0_set_gds_init()) */
+	if (amdgpu_is_xclipse(adev))
+		return;
 
 	adev->gds.gds_size = 0x10000;
 	adev->gds.gds_compute_max_wave_id = total_cu * 32 - 1;

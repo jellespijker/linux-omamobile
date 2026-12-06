@@ -40,6 +40,7 @@
 #include "amdgpu.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_reset.h"
+#include "xclipse.h"
 
 /*
  * Cast helper
@@ -116,6 +117,10 @@ void amdgpu_fence_emit(struct amdgpu_ring *ring, struct amdgpu_fence *af,
 
 	amdgpu_ring_emit_fence(ring, ring->fence_drv.gpu_addr,
 			       seq, flags | AMDGPU_FENCE_FLAG_INT);
+
+	/* Samsung Xclipse 920: GPU busy time for devfreq */
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_fence_emitted(ring);
 
 	pm_runtime_get_noresume(adev_to_drm(adev)->dev);
 	ptr = &ring->fence_drv.fences[seq & ring->fence_drv.num_fences_mask];
@@ -215,6 +220,10 @@ bool amdgpu_fence_process(struct amdgpu_ring *ring)
 		seq = amdgpu_fence_read(ring);
 
 	} while (atomic_cmpxchg(&drv->last_seq, last_seq, seq) != last_seq);
+
+	/* Samsung Xclipse 920: GPU busy time for devfreq */
+	if (amdgpu_is_xclipse(adev))
+		xclipse_pm_fence_signaled(ring, seq);
 
 	if (timer_delete(&ring->fence_drv.fallback_timer) &&
 	    seq != ring->fence_drv.sync_seq)

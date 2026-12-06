@@ -625,6 +625,8 @@ struct amdgpu_device {
 	struct pci_dev			*pdev;
 	/* Set only on a platform device (amdgpu_platform.c) */
 	struct amdgpu_bus_platform	*plat;
+	/* Samsung Xclipse 920 power management (amdgpu_xclipse_pm.c) */
+	struct xclipse_pm		*xclipse_pm;
 	/* The two ends of the physical PCIe link outside the device. */
 	struct pci_dev			*link_dev;
 	struct pci_dev			*link_partner;
@@ -984,6 +986,17 @@ static inline uint32_t amdgpu_ip_version_full(const struct amdgpu_device *adev,
 {
 	/* This returns full version - major/minor/rev/variant/subrevision */
 	return adev->ip_versions[ip][inst];
+}
+
+/*
+ * Samsung Xclipse 920 (Exynos 2200): GC 10.3 on a platform bus, no VRAM,
+ * no SDMA/PSP/SMU, firmware started by the secure world. Every behaviour
+ * that differs from mainline's GC 10.3 path is guarded by this predicate
+ * (see xclipse.c), so all of it is found with one grep.
+ */
+static inline bool amdgpu_is_xclipse(const struct amdgpu_device *adev)
+{
+	return adev->asic_type == CHIP_XCLIPSE920;
 }
 
 static inline struct amdgpu_device *drm_to_adev(struct drm_device *ddev)

@@ -95,6 +95,13 @@ struct amdgpu_bus_platform {
 	const struct amdgpu_platform_desc *desc;
 	struct resource *win[AMDGPU_BUS_WIN_COUNT];	/* NULL if absent */
 	int irq;
+	/*
+	 * Runtime PM callbacks reach the driver (Xclipse: amdgpu.xclipse_runpm);
+	 * set after a successful probe, cleared before the drm device goes,
+	 * together with @adev.
+	 */
+	bool runpm;
+	struct amdgpu_device *adev;
 };
 
 /* True for a PCI GPU, false for a platform device. */

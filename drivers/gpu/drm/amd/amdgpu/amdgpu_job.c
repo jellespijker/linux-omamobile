@@ -28,6 +28,7 @@
 #include <drm/drm_drv.h>
 
 #include "amdgpu.h"
+#include "xclipse.h"
 #include "amdgpu_trace.h"
 #include "amdgpu_reset.h"
 #include "amdgpu_dev_coredump.h"
@@ -118,6 +119,10 @@ static enum drm_gpu_sched_stat amdgpu_job_timedout(struct drm_sched_job *s_job)
 			s_job->sched->name);
 		goto exit;
 	}
+
+	/* Samsung Xclipse 920: no GPU reset, see xclipse_job_timedout() */
+	if (amdgpu_is_xclipse(adev) && xclipse_job_timedout(ring, job))
+		goto exit;
 
 	dev_err(adev->dev, "ring %s timeout, signaled seq=%u, emitted seq=%u\n",
 		job->base.sched->name, atomic_read(&ring->fence_drv.last_seq),
@@ -441,12 +446,19 @@ static struct dma_fence *amdgpu_job_run(struct drm_sched_job *sched_job)
 	struct amdgpu_device *adev = ring->adev;
 	struct dma_fence *fence = NULL, *finished;
 	struct amdgpu_job *job;
-	int r = 0;
+	int r = 0, pm = 0;
 
 	job = to_amdgpu_job(sched_job);
 	finished = &job->base.s_fence->finished;
 
 	trace_amdgpu_sched_run_job(job);
+
+	/* Samsung Xclipse 920: power for a job queued while runtime-suspended */
+	if (amdgpu_is_xclipse(adev)) {
+		pm = xclipse_pm_job_get(adev);
+		if (pm < 0)
+			dma_fence_set_error(finished, pm);
+	}
 
 	/* Skip job if VRAM is lost and never resubmit gangs */
 	if (job->generation != amdgpu_vm_generation(adev, job->vm) ||
@@ -467,6 +479,9 @@ static struct dma_fence *amdgpu_job_run(struct drm_sched_job *sched_job)
 
 	job->job_run_counter++;
 	amdgpu_job_free_resources(job);
+
+	if (pm > 0)
+		xclipse_pm_job_put(adev);
 
 	fence = r ? ERR_PTR(r) : fence;
 	return fence;

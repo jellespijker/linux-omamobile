@@ -66,6 +66,7 @@ enum amd_asic_type {
 	CHIP_BEIGE_GOBY,	/* 34 */
 	CHIP_YELLOW_CARP,	/* 35 */
 	CHIP_IP_DISCOVERY,	/* 36 */
+	CHIP_XCLIPSE920,	/* 37: Samsung Exynos 2200, platform bus, no IP discovery */
 	CHIP_LAST,
 };
 
