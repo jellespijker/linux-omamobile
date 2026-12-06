@@ -57,8 +57,9 @@
 #define S2MPS25_REG_LDO22M_CTRL		0xce
 #define S2MPS25_REG_LDO27M_CTRL		0xd3
 #define S2MPS25_REG_LDO29M_CTRL		0xd5
-/* S2MPS26_REG_LDO17S_CTRL, S2MPS26_REG_LDO19S_CTRL */
+/* S2MPS26_REG_LDO17S_CTRL, _LDO18S_CTRL, _LDO19S_CTRL */
 #define S2MPS26_REG_LDO17S_CTRL		0xec
+#define S2MPS26_REG_LDO18S_CTRL		0xed
 #define S2MPS26_REG_LDO19S_CTRL		0xee
 
 /*
@@ -362,9 +363,16 @@ static const struct regulator_desc s2mps25_descs[] = {
  * s_l19_reg "vdd_ldo19s": 2900000 uV, always-on and boot-on, and no
  * consumer anywhere in the stock tree (dtbo7.dts, LDO19 under
  * s2mps26mfd@2f): a candidate for the sensor hub's sensors' supply.
+ *
+ * LDO18S is another (LDO_DESC("LDO18", ..., 2, _REG(_LDO18S_CTRL), 2, ...)),
+ * so 2.8 V is selector 40. Stock s_l18_reg "VDDAF_2.8V_SUB": 2800000 uV,
+ * initial-mode 3 (the full enable field), neither always-on nor boot-on;
+ * the wide and tele camera modules' focus actuators switch it in their
+ * power sequences.
  */
 static const struct regulator_desc s2mps26_descs[] = {
 	S2MPS2X_LDO("LDO17S", "ldo17", S2MPS26_REG_LDO17S_CTRL, 1800000, 25000),
+	S2MPS2X_LDO("LDO18S", "ldo18", S2MPS26_REG_LDO18S_CTRL, 1800000, 25000),
 	S2MPS2X_LDO("LDO19S", "ldo19", S2MPS26_REG_LDO19S_CTRL, 1800000, 25000),
 };
 
