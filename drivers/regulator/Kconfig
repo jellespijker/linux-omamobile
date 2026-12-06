@@ -1469,6 +1469,19 @@ config REGULATOR_S2MPS11
 	 Buck converters including Dual-Phase Buck converter, Buck-Boost
 	 converter, various LDOs.
 
+config REGULATOR_S2MPS25_ACPM
+	tristate "Samsung S2MPS25/S2MPS26 regulators through ACPM"
+	depends on EXYNOS_ACPM_PROTOCOL
+	depends on OF
+	help
+	  This driver supports regulators of the Samsung S2MPS25 and S2MPS26
+	  PMICs of Exynos 2200 boards, which are reached through the ACPM
+	  firmware. It only switches the LDOs it knows on and off; it does
+	  not change their voltages.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called s2mps25-acpm-regulator.
+
 config REGULATOR_S5M8767
 	tristate "Samsung S5M8767A voltage regulator"
 	depends on MFD_SEC_CORE || COMPILE_TEST
