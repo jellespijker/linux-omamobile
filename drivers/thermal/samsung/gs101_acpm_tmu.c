@@ -121,11 +121,24 @@ static const struct gs101_tmu_data zumapro_tmu_data = {
 	.nr_sensors = 7,
 };
 
+/*
+ * Exynos 2200: the vendor kernel reads temperatures the same way
+ * (TMU_IPC_INIT once, then TMU_IPC_READ_TEMP per sensor, in
+ * drivers/thermal/samsung/exynos_acpm_tmu.c). Stock Galaxy S22 device tree:
+ * acpm_tmu has acpm-ipc-channel = <0x07>, and the samsung,exynos-tmu-v2
+ * nodes give the sensor ids 0 to 6: BIG, MID, LITTLE, G3D, ISP, NPU, CP.
+ */
+static const struct gs101_tmu_data exynos2200_tmu_data = {
+	.acpm_chan = 7,
+	.nr_sensors = 7,
+};
+
 static const struct of_device_id gs101_tmu_of_match[] = {
 	{ .compatible = "google,gs101-acpm-tmu", .data = &gs101_tmu_data },
 	{ .compatible = "google,gs201-acpm-tmu", .data = &gs201_tmu_data },
 	{ .compatible = "google,zuma-acpm-tmu", .data = &zumapro_tmu_data },
 	{ .compatible = "google,zumapro-acpm-tmu", .data = &zumapro_tmu_data },
+	{ .compatible = "samsung,exynos2200-acpm-tmu", .data = &exynos2200_tmu_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, gs101_tmu_of_match);
