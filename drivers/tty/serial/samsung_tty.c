@@ -59,6 +59,9 @@
 
 #define S3C24XX_TX_PIO			1
 #define S3C24XX_TX_DMA			2
+
+/* The longest wait for the transmitter before a change of the baud rate */
+#define S3C24XX_BAUD_CHANGE_WAIT_US	30000
 #define S3C24XX_RX_PIO			1
 #define S3C24XX_RX_DMA			2
 
@@ -236,6 +239,48 @@ static inline const char *s3c24xx_serial_portname(const struct uart_port *port)
 {
 	return to_platform_device(port->dev)->name;
 }
+
+/*
+ * Bring-up tracing: log the port's state at every change of its settings
+ * and at every flush. Can be set while running, in
+ * /sys/module/samsung_tty/parameters/trace.
+ */
+static bool trace;
+module_param(trace, bool, 0644);
+MODULE_PARM_DESC(trace, "Log the port state at each termios change and flush");
+
+/*
+ * Two more bring-up switches, for a device that takes short packets and not
+ * long ones: a second stop bit gives its receiver a bit time of slack per
+ * character, and the trim shifts every baud rate, in thousandths, in case
+ * the port's clock is not at the rate the clock tree says. Both take effect
+ * at the next change of the port's settings.
+ */
+static bool stop2;
+module_param(stop2, bool, 0644);
+MODULE_PARM_DESC(stop2, "Send two stop bits whatever is asked for (bring-up)");
+
+static unsigned int tx_chunk;
+module_param(tx_chunk, uint, 0644);
+MODULE_PARM_DESC(tx_chunk, "Put at most this many characters in the FIFO per transmit interrupt, 0 for no limit (bring-up)");
+
+static int baud_trim;
+module_param(baud_trim, int, 0644);
+MODULE_PARM_DESC(baud_trim, "Change every baud rate by this many thousandths, -100 to 100 (bring-up)");
+
+/*
+ * Bring-up (r0s Bluetooth): the highest rate a port may be set to. The
+ * stock Bluetooth stack runs this chip at 3200000 baud; with the 200 MHz
+ * port clock and the fractional divider that comes out at 3225806 (+0.8%).
+ */
+static unsigned int max_baud = 3000000;
+module_param(max_baud, uint, 0644);
+MODULE_PARM_DESC(max_baud, "Highest baud rate a port may be set to (bring-up)");
+
+/* Bring-up: log each rate change with the divider and the rate it gives */
+static bool log_baud;
+module_param(log_baud, bool, 0644);
+MODULE_PARM_DESC(log_baud, "Log each baud rate change with its divider (bring-up)");
 
 static bool s3c24xx_serial_txempty_nofifo(const struct uart_port *port)
 {
@@ -859,7 +904,7 @@ static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport)
 {
 	struct uart_port *port = &ourport->port;
 	struct tty_port *tport = &port->state->port;
-	unsigned int count, dma_count = 0, tail;
+	unsigned int count, dma_count = 0, tail, chunk;
 
 	count = kfifo_out_linear(&tport->xmit_fifo, &tail, UART_XMIT_SIZE);
 
@@ -897,7 +942,10 @@ static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport)
 		dma_count = 0;
 	}
 
-	while (!(rd_regl(port, S3C2410_UFSTAT) & ourport->info->tx_fifofull)) {
+	chunk = READ_ONCE(tx_chunk) ?: UINT_MAX;
+
+	while (chunk-- &&
+	       !(rd_regl(port, S3C2410_UFSTAT) & ourport->info->tx_fifofull)) {
 		unsigned char ch;
 
 		if (!uart_fifo_get(port, &ch))
@@ -983,10 +1031,40 @@ static unsigned int s3c24xx_serial_tx_empty(struct uart_port *port)
 		if ((ufstat & info->tx_fifomask) ||
 		    (ufstat & info->tx_fifofull))
 			return 0;
-		return TIOCSER_TEMT;
 	}
 
+	/*
+	 * With the FIFO empty the last character can still be in the shift
+	 * register: only the status bit says that the line is idle.
+	 */
 	return s3c24xx_serial_txempty_nofifo(port) ? TIOCSER_TEMT : 0;
+}
+
+/*
+ * Discard what is waiting in the transmit FIFO. Without this, characters
+ * that a device held off with CTS stay there and are sent, at whatever rate
+ * is then set, once it takes characters again: after a failed firmware
+ * download they went to a Bluetooth controller that had just been reset.
+ */
+static void s3c24xx_serial_flush_buffer(struct uart_port *port)
+{
+	struct s3c24xx_uart_port *ourport = to_ourport(port);
+	u32 ufcon;
+
+	if (ourport->tx_in_progress == S3C24XX_TX_DMA)
+		return;
+
+	ufcon = rd_regl(port, S3C2410_UFCON);
+	if (!(ufcon & S3C2410_UFCON_FIFOMODE))
+		return;
+
+	if (trace)
+		dev_info(port->dev, "flush: UFSTAT %#x UMSTAT %#x, tx %u rx %u\n",
+			 rd_regl(port, S3C2410_UFSTAT),
+			 rd_regl(port, S3C2410_UMSTAT),
+			 port->icount.tx, port->icount.rx);
+
+	wr_regl(port, S3C2410_UFCON, ufcon | S3C2410_UFCON_RESETTX);
 }
 
 /* no modem control lines */
@@ -1483,7 +1561,10 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	 * Ask the core to calculate the divisor for us.
 	 */
 
-	baud = uart_get_baud_rate(port, termios, old, 0, 3000000);
+	baud = uart_get_baud_rate(port, termios, old, 0,
+				  clamp(max_baud, 115200U, 4000000U));
+	if (baud_trim)
+		baud += (int)baud / 1000 * clamp(baud_trim, -100, 100);
 	quot = s3c24xx_serial_getclk(ourport, baud, &clk, &clk_sel);
 	if (baud == 38400 && (port->flags & UPF_SPD_MASK) == UPF_SPD_CUST)
 		quot = port->custom_divisor;
@@ -1519,6 +1600,17 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 		}
 	}
 
+	if (log_baud) {
+		unsigned int slots = ourport->info->has_divslot ?
+			(cfg->has_fracval ? udivslot : hweight16(udivslot)) : 0;
+		unsigned int den = 16 * (quot + 1) + slots;
+
+		dev_info(port->dev,
+			 "baud %u: clock %lu Hz, divider %u, slots %u: %lu baud\n",
+			 baud, ourport->baudclk_rate, quot, slots,
+			 den ? ourport->baudclk_rate / den : 0);
+	}
+
 	switch (termios->c_cflag & CSIZE) {
 	case CS5:
 		dev_dbg(port->dev, "config: 5bits/char\n");
@@ -1542,7 +1634,7 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	/* preserve original lcon IR settings */
 	ulcon |= (cfg->ulcon & S3C2410_LCON_IRM);
 
-	if (termios->c_cflag & CSTOPB)
+	if ((termios->c_cflag & CSTOPB) || stop2)
 		ulcon |= S3C2410_LCON_STOPB;
 
 	if (termios->c_cflag & PARENB) {
@@ -1557,6 +1649,43 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	dev_dbg(port->dev,
 		"setting ulcon to %08x, brddiv to %d, udivslot %08x\n",
 		ulcon, quot, udivslot);
+
+	/*
+	 * A character that is still on its way out would be sent partly at
+	 * the new rate. Give the transmitter the time to finish before the
+	 * divider changes; not for long, since CTS may be holding it.
+	 */
+	if (rd_regl(port, S3C2410_UBRDIV) != quot ||
+	    (ourport->info->has_divslot &&
+	     rd_regl(port, S3C2443_DIVSLOT) != udivslot)) {
+		u32 ufstat = rd_regl(port, S3C2410_UFSTAT);
+		u32 utrstat = rd_regl(port, S3C2410_UTRSTAT);
+		unsigned int waited = 0;
+
+		while (!s3c24xx_serial_tx_empty(port) &&
+		       waited < S3C24XX_BAUD_CHANGE_WAIT_US) {
+			usleep_range(50, 100);
+			waited += 50;
+		}
+
+		if (trace || waited >= S3C24XX_BAUD_CHANGE_WAIT_US)
+			dev_info(port->dev,
+				 "baud %u (UBRDIV %u -> %u): UFSTAT %#x UTRSTAT %#x before, waited %u us, UFSTAT %#x UMCON %#x UMSTAT %#x after, tx %u rx %u\n",
+				 baud, rd_regl(port, S3C2410_UBRDIV), quot,
+				 ufstat, utrstat, waited,
+				 rd_regl(port, S3C2410_UFSTAT),
+				 rd_regl(port, S3C2410_UMCON),
+				 rd_regl(port, S3C2410_UMSTAT),
+				 port->icount.tx, port->icount.rx);
+	} else if (trace) {
+		dev_info(port->dev,
+			 "termios, same baud %u, CRTSCTS %d: UFSTAT %#x UMCON %#x UMSTAT %#x, tx %u rx %u\n",
+			 baud, !!(termios->c_cflag & CRTSCTS),
+			 rd_regl(port, S3C2410_UFSTAT),
+			 rd_regl(port, S3C2410_UMCON),
+			 rd_regl(port, S3C2410_UMSTAT),
+			 port->icount.tx, port->icount.rx);
+	}
 
 	uart_port_lock_irqsave(port, &flags);
 
@@ -1676,6 +1805,7 @@ static void s3c24xx_serial_put_poll_char(struct uart_port *port,
 static const struct uart_ops s3c64xx_serial_ops = {
 	.pm		= s3c24xx_serial_pm,
 	.tx_empty	= s3c24xx_serial_tx_empty,
+	.flush_buffer	= s3c24xx_serial_flush_buffer,
 	.get_mctrl	= s3c24xx_serial_get_mctrl,
 	.set_mctrl	= s3c24xx_serial_set_mctrl,
 	.stop_tx	= s3c24xx_serial_stop_tx,
