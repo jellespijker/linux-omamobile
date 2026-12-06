@@ -53,6 +53,19 @@ config PHY_ZUMA_PCIE
 	  stock's register tables, and its power-down isolation is released
 	  through the PMU.
 
+config PHY_EXYNOS2200_PCIE
+	tristate "Samsung Exynos 2200 PCIe PHY driver"
+	depends on OF && (ARCH_EXYNOS || COMPILE_TEST)
+	depends on EXYNOS_PMU || COMPILE_TEST
+	select GENERIC_PHY
+	select MFD_SYSCON
+	help
+	  Enable support for the one-lane PCIe PHY of the Samsung Exynos 2200
+	  SoC's first PCIe controller, which connects the Wi-Fi chip on
+	  Galaxy S22 phones. It is used by the gs201 PCIe controller driver.
+	  The PHY is programmed from the vendor kernel's register tables, and
+	  its power-down isolation is released through the PMU.
+
 config PHY_GS201_MIPI_DCPHY
 	tristate "Google gs201 MIPI DC-PHY receiver driver"
 	depends on OF && (ARCH_EXYNOS || COMPILE_TEST)
