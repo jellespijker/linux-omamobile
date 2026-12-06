@@ -33,7 +33,8 @@
  *    the pull-ups are on the module's IO rails, so an unpowered module is
  *    not driven, and the lens driver powers the pull-ups (vio) itself.
  *
- * The EEPROMs (AF calibration at 0x2d34-0x2d40) are not described.
+ * The EEPROMs (AF calibration at 0x2d34-0x2d40) are not described as
+ * devices; the wide sensor reads its crosstalk calibration from its own.
  */
 
 &s2mpb02 {
@@ -99,6 +100,13 @@
 
 &s5kgn3 {
 	lens-focus = <&lens_wide>;
+	/*
+	 * The module EEPROM (stock rear_eeprom@50 on hsi2c_14, 32 KiB): its
+	 * crosstalk calibration for the full resolution mode's remosaic
+	 * (rom_xtc_cal_data_addr_list = <0x3000 0x4499 0x01>), read while the
+	 * sensor is powered, whose VDDIO_1.8V_CAM pulls the bus up
+	 */
+	samsung,cal-eeprom = <&hsi2c_14 0x50>;
 };
 
 &s5k3k1 {
