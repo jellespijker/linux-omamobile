@@ -104,6 +104,16 @@ static bool vcm_debug = true;
 module_param(vcm_debug, bool, 0644);
 MODULE_PARM_DESC(vcm_debug, "AK7377: log the supplies and the I2C results at each power-up");
 
+/*
+ * The product ID read (a write and a read with a repeated start, as the
+ * vendor does it) failed with -ENXIO on both modules of the first phone,
+ * while every write went through; on the tele the write after it failed
+ * too. Read it only if asked.
+ */
+static bool read_id;
+module_param(read_id, bool, 0644);
+MODULE_PARM_DESC(read_id, "AK7377: read the product ID register at power-up (diagnosis)");
+
 static bool stay_standby;
 module_param(stay_standby, bool, 0644);
 MODULE_PARM_DESC(stay_standby, "AK7377: do not enter active mode at power-up (diagnosis)");
@@ -126,7 +136,6 @@ struct ak7375_device {
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ak7375_supply_names)];
 	/* Optional second supply of the actuator circuit (vdd2) */
 	struct regulator *vdd2;
-	bool id_logged;
 
 	/* active or standby mode */
 	bool active;
@@ -163,6 +172,27 @@ static int ak7375_i2c_write(struct ak7375_device *ak7375,
 		return -EIO;
 
 	return 0;
+}
+
+/* A write retried a few times, 5 ms apart: the AK7377 can NACK for a while */
+static int ak7375_i2c_write_retry(struct ak7375_device *ak7375, u8 addr,
+				  u16 data, u8 size, const char *what)
+{
+	unsigned int tries;
+	int ret;
+
+	for (tries = 0; tries < 4; tries++) {
+		if (tries)
+			usleep_range(5000, 5100);
+		ret = ak7375_i2c_write(ak7375, addr, data, size);
+		if (!ret)
+			break;
+	}
+	if (vcm_debug || ret)
+		dev_info(ak7375->sd.dev, "%s: %d after %u retries\n", what, ret,
+			 tries < 4 ? tries : 3);
+
+	return ret;
 }
 
 static void ak7375_log_supply(struct ak7375_device *ak7375, const char *name,
@@ -204,19 +234,21 @@ static int ak7377_power_up(struct ak7375_device *ak7375)
 		if (!ret)
 			break;
 	}
-	id = i2c_smbus_read_byte_data(client, cdef->reg_product_id);
-	if (vcm_debug || !ak7375->id_logged)
-		dev_info(dev, "standby: %d after %u retries; product ID 0x%02x (%d)\n",
-			 ret, tries, id < 0 ? 0 : id, id < 0 ? id : 0);
-	ak7375->id_logged = true;
+	if (vcm_debug)
+		dev_info(dev, "standby: %d after %u retries\n", ret, tries);
 	if (ret)
 		return ret;
+	if (read_id) {
+		id = i2c_smbus_read_byte_data(client, cdef->reg_product_id);
+		dev_info(dev, "product ID 0x%02x (%d)\n", id < 0 ? 0 : id,
+			 id < 0 ? id : 0);
+		/* the part may NACK a while after a failed read */
+		usleep_range(5000, 5100);
+	}
 
-	ret = ak7375_i2c_write(ak7375, cdef->reg_position,
-			       ak7375->focus->val << cdef->shift_pos, 2);
-	if (vcm_debug)
-		dev_info(dev, "position %d in standby: %d\n",
-			 ak7375->focus->val, ret);
+	ret = ak7375_i2c_write_retry(ak7375, cdef->reg_position,
+				     ak7375->focus->val << cdef->shift_pos, 2,
+				     "position in standby");
 	if (ret)
 		return ret;
 	if (stay_standby) {
@@ -224,11 +256,10 @@ static int ak7377_power_up(struct ak7375_device *ak7375)
 		return 0;
 	}
 
-	ret = ak7375_i2c_write(ak7375, cdef->reg_cont, cdef->mode_active, 1);
-	if (ret) {
-		dev_warn(dev, "active: %d\n", ret);
+	ret = ak7375_i2c_write_retry(ak7375, cdef->reg_cont, cdef->mode_active,
+				     1, "active");
+	if (ret)
 		return ret;
-	}
 
 	/*
 	 * The first runs saw the part NACK for about 60 ms after it went
