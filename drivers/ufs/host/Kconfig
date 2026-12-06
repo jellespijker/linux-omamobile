@@ -128,6 +128,19 @@ config SCSI_UFS_EXYNOS
 	  Select this if you have UFS host controller on Samsung Exynos SoC.
 	  If unsure, say N.
 
+config SCSI_UFS_EXYNOS_DMATEST
+	tristate "Read-only DMA placement sweep (bring-up test)"
+	depends on SCSI_UFS_EXYNOS && BLOCK && m
+	select CRC32
+	help
+	  A test module that reads a read-only block device into buffers
+	  taken from a chosen part of physical memory (below or above
+	  4 GiB), sorted by address, and reports which physical range a
+	  failed or corrupted read used. It never writes to the device.
+	  Used to chase UFS system bus fatal errors on Exynos 2200.
+
+	  If unsure, say N.
+
 config SCSI_UFS_VARIABLE_SG_ENTRY_SIZE
 	bool
 	default y if SCSI_UFS_EXYNOS && SCSI_UFS_CRYPTO
