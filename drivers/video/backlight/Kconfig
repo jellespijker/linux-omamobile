@@ -351,6 +351,20 @@ config BACKLIGHT_RT4831
 	  It's commonly used to drive the display WLED. There're four channels
 	  inisde, and each channel can provide up to 30mA current.
 
+config BACKLIGHT_S6E3FAC_R0S
+	tristate "Samsung S6E3FAC panel of the Galaxy S22 (r0s), bootloader display"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on OF && HAS_IOMEM
+	help
+	  Brightness, display off/on (bl_power) and the 60 Hz switch for the
+	  S6E3FAC panel of the Samsung Galaxy S22 (SM-S901B), on a display the
+	  bootloader left running and no DECON/DSIM driver owns. Sends DCS
+	  commands through DSIM0's command FIFOs while DECON0's hardware
+	  trigger is paused.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called s6e3fac-r0s-bl.
+
 config BACKLIGHT_SAHARA
 	tristate "Tabletkiosk Sahara Touch-iT Backlight Driver"
 	depends on X86
