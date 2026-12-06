@@ -18,9 +18,18 @@
  *  - is-cis-gn3.c: the mode change, stream, exposure, frame length, gain
  *    and test pattern registers, cited at each use.
  *
- * One mode: the vendor's "2040x1532_30fps" (setfile mode 18, stock module
- * node mode23), 2040x1532 RAW10 at 30 fps, four by four binned from the
- * full array. C-PHY, 3 trios at 2585.6 Msps: the table's OP PLL
+ * Two modes, both RAW10 at 30 fps over the whole array: the vendor's
+ * "2040x1532_30fps" (setfile mode 18, stock module node mode23), four by
+ * four binned, for preview; and "4080x3060_60fps_R10" (setfile mode 5,
+ * stock mode5 and stock's photo mode), two by two binned to 12.5 MP Bayer,
+ * for stills. The vendor runs the 4080x3060 table at 60 fps with a
+ * 0x1560 line at 3315.2 Msps (0x0310 = 0x103); here, unless binned_fast is
+ * set, its line is the one stock's 4080-pixel-wide "4080x3060_30fps_CROP_R10"
+ * table uses at the 2040x1532 mode's rate (0x0342 = 0x2ac0, 0x0310 = 0xca:
+ * 2585.6 Msps, frame length 0x16d4 for 30 fps), so the link and the
+ * receiver see the rate the smaller mode is proven at, and about half the
+ * vendor's pixel rate per line. The rest of the table is the vendor's.
+ * About the first mode: C-PHY, 3 trios at 2585.6 Msps: the table's OP PLL
  * (0x0310 = 0xca), the module node's 0xa19 and the default of the vendor's
  * "8k_A2A2" adaptive MIPI set, the lowest rate any stock mode uses. The set
  * also has 2547.2 (0xc7) and 2483.2 Msps (0xc2), which the vendor picks
@@ -98,10 +107,10 @@
 #define S5KGN3_PAGE_UNLOCKED		0x0005
 #define S5KGN3_PAGE_LOCKED		0x0085
 
-/* is-cis-gn3.h sensor_gn3_common/spec_mode_attr[SENSOR_GN3_2040X1532_30FPS] */
-#define S5KGN3_EXPOSURE_MIN		0x8
-#define S5KGN3_EXPOSURE_MARGIN		0x18
-#define S5KGN3_EXPOSURE_STEP		4	/* GN3_CIT_ALIGN_4_STEP */
+/*
+ * is-cis-gn3.h sensor_gn3_common_mode_attr[]: the same gains for both modes
+ * used (setfile modes 5 and 18); the integration limits are per mode
+ */
 #define S5KGN3_AGAIN_MIN		0x20	/* get_min_analog_gain: 1x */
 #define S5KGN3_AGAIN_MAX		0x800
 #define S5KGN3_DGAIN_MIN		0x100	/* get_min_digital_gain: 1x */
@@ -109,11 +118,9 @@
 #define S5KGN3_FLL_MAX			0xffff
 
 #define S5KGN3_INCK_RATE		19200000
-/* sensor_gn3_pllinfo_A_2040x1532_30fps */
+/* sensor_gn3_pllinfo_A_*: the same pclk in every mode */
 #define S5KGN3_PIXEL_RATE		1920000000ULL	/* pclk */
-#define S5KGN3_FLL_DEFAULT		0x1b50		/* frame_length_lines */
-#define S5KGN3_LLP			0x23c0		/* line_length_pck */
-/* About 1/60 s in lines of 4.77 us; the vendor leaves it to its AE */
+/* About 1/60 s in the preview mode's lines of 4.77 us; the vendor leaves it to its AE */
 #define S5KGN3_EXPOSURE_DEFAULT		3496
 
 /* Stock power_seq delays (us) */
@@ -127,8 +134,6 @@
 #define S5KGN3_SOFT_RESET_DELAY_US	1000
 #define S5KGN3_INIT_DELAY_US		5000
 
-#define S5KGN3_WIDTH			2040
-#define S5KGN3_HEIGHT			1532
 #define S5KGN3_MBUS_CODE		MEDIA_BUS_FMT_SGBRG10_1X10
 
 /*
@@ -145,9 +150,18 @@ static const struct {
 	{ 0x00c2, 1241600000 },	/* 2483.2 Msps */
 };
 
+/* The vendor's binned 4080x3060 line at 3315.2 Msps (full12b set) */
+#define S5KGN3_LINK_FREQ_FAST		1657600000
+#define S5KGN3_LINK_FREQ_FAST_INDEX	3
+#define S5KGN3_OP_PLL_FAST		0x0103
+
 static const s64 s5kgn3_link_freqs[] = {
-	1292800000, 1273600000, 1241600000,
+	1292800000, 1273600000, 1241600000, S5KGN3_LINK_FREQ_FAST,
 };
+
+static bool binned_fast;
+module_param(binned_fast, bool, 0444);
+MODULE_PARM_DESC(binned_fast, "4080x3060 with the vendor's 60 fps line at 3315.2 Msps (default: its 30 fps line at 2585.6 Msps)");
 
 static unsigned int mipi_index;
 module_param(mipi_index, uint, 0444);
@@ -3486,6 +3500,478 @@ static const struct cci_reg_sequence s5kgn3_2040x1532_regs[] = {
 	{ CCI_REG16(0x6000), 0x0085 },
 };
 
+/*
+ * is-cis-gn3-setA-19p2.h: sensor_gn3_setfile_A_4080x3060_60fps_R10 (415
+ * writes); its line length, frame length and OP PLL are set again after it
+ */
+static const struct cci_reg_sequence s5kgn3_4080x3060_regs[] = {
+	{ CCI_REG16(0xfcfc), 0x4000 },
+	{ CCI_REG16(0x6000), 0x0005 },
+	{ CCI_REG16(0xfcfc), 0x2000 },
+	{ CCI_REG16(0x3656), 0x0006 },
+	{ CCI_REG16(0xafb2), 0x0004 },
+	{ CCI_REG16(0xafb4), 0x0003 },
+	{ CCI_REG16(0xafc6), 0x0003 },
+	{ CCI_REG16(0xafc8), 0x0003 },
+	{ CCI_REG16(0xafca), 0x0003 },
+	{ CCI_REG16(0xafcc), 0x0003 },
+	{ CCI_REG16(0xafce), 0x0004 },
+	{ CCI_REG16(0xcf80), 0x0000 },
+	{ CCI_REG16(0xcf82), 0x0000 },
+	{ CCI_REG16(0xcf84), 0x0000 },
+	{ CCI_REG16(0xcf86), 0x0000 },
+	{ CCI_REG16(0xcfa8), 0x0000 },
+	{ CCI_REG16(0xcfaa), 0x0000 },
+	{ CCI_REG16(0xcfac), 0x0000 },
+	{ CCI_REG16(0xcfae), 0x0000 },
+	{ CCI_REG16(0xcfd0), 0x0000 },
+	{ CCI_REG16(0xcfd2), 0x0000 },
+	{ CCI_REG16(0xcfd4), 0x0000 },
+	{ CCI_REG16(0xcfd6), 0x0000 },
+	{ CCI_REG16(0xcff8), 0x0000 },
+	{ CCI_REG16(0xcffa), 0x0000 },
+	{ CCI_REG16(0xcffc), 0x0000 },
+	{ CCI_REG16(0xcffe), 0x0000 },
+	{ CCI_REG16(0x2bc2), 0x0007 },
+	{ CCI_REG16(0x2bca), 0x0007 },
+	{ CCI_REG16(0x2c70), 0xa48b },
+	{ CCI_REG16(0x2c72), 0xa48b },
+	{ CCI_REG16(0x2c78), 0xa4ff },
+	{ CCI_REG16(0x2c7a), 0xa4ff },
+	{ CCI_REG16(0xb99e), 0x0001 },
+	{ CCI_REG16(0xae68), 0x0003 },
+	{ CCI_REG16(0xae6a), 0x0003 },
+	{ CCI_REG16(0xae6c), 0x0003 },
+	{ CCI_REG16(0xae6e), 0x0004 },
+	{ CCI_REG16(0xae70), 0x0005 },
+	{ CCI_REG16(0x0e72), 0x0000 },
+	{ CCI_REG16(0x0e78), 0x0078 },
+	{ CCI_REG16(0x0f76), 0x1560 },
+	{ CCI_REG16(0x0e84), 0x0101 },
+	{ CCI_REG16(0x2510), 0x0000 },
+	{ CCI_REG16(0x2514), 0x0000 },
+	{ CCI_REG16(0x251c), 0x0100 },
+	{ CCI_REG16(0x2520), 0x0000 },
+	{ CCI_REG16(0x2522), 0x0000 },
+	{ CCI_REG16(0x2550), 0x0003 },
+	{ CCI_REG16(0x2552), 0x0004 },
+	{ CCI_REG16(0x25f0), 0x0010 },
+	{ CCI_REG16(0x25f2), 0x0012 },
+	{ CCI_REG16(0x25f8), 0x0010 },
+	{ CCI_REG16(0x25fa), 0x0012 },
+	{ CCI_REG16(0x26a0), 0x0720 },
+	{ CCI_REG16(0x26a2), 0x0640 },
+	{ CCI_REG16(0x26a6), 0xcc0e },
+	{ CCI_REG16(0x2af0), 0x0101 },
+	{ CCI_REG16(0x2b20), 0x8001 },
+	{ CCI_REG16(0x2b22), 0x03c1 },
+	{ CCI_REG16(0x2b28), 0x00c2 },
+	{ CCI_REG16(0x2b2a), 0x0000 },
+	{ CCI_REG16(0x2bc0), 0x0007 },
+	{ CCI_REG16(0x2bc8), 0x0007 },
+	{ CCI_REG16(0x2c90), 0x007f },
+	{ CCI_REG16(0x2c92), 0x007f },
+	{ CCI_REG16(0x2c98), 0x05dc },
+	{ CCI_REG16(0x2c9a), 0x05dc },
+	{ CCI_REG16(0x323e), 0x0101 },
+	{ CCI_REG16(0x329a), 0x0001 },
+	{ CCI_REG16(0x339e), 0x0054 },
+	{ CCI_REG16(0x33a6), 0x0054 },
+	{ CCI_REG16(0x33a8), 0x0054 },
+	{ CCI_REG16(0x33c6), 0x0060 },
+	{ CCI_REG16(0x33ce), 0x0060 },
+	{ CCI_REG16(0x33d0), 0x0060 },
+	{ CCI_REG16(0x34ee), 0x000a },
+	{ CCI_REG16(0x34f0), 0x0001 },
+	{ CCI_REG16(0x34f4), 0x0001 },
+	{ CCI_REG16(0x3502), 0x0025 },
+	{ CCI_REG16(0x3504), 0x0013 },
+	{ CCI_REG16(0x3516), 0x0000 },
+	{ CCI_REG16(0x3518), 0x0005 },
+	{ CCI_REG16(0x352a), 0x0000 },
+	{ CCI_REG16(0x352c), 0x0005 },
+	{ CCI_REG16(0x353e), 0x0000 },
+	{ CCI_REG16(0x3540), 0x0005 },
+	{ CCI_REG16(0x3552), 0x0000 },
+	{ CCI_REG16(0x3554), 0x0005 },
+	{ CCI_REG16(0x3566), 0x0000 },
+	{ CCI_REG16(0x3568), 0x0005 },
+	{ CCI_REG16(0x357a), 0x0000 },
+	{ CCI_REG16(0x357c), 0x0005 },
+	{ CCI_REG16(0x362e), 0x0034 },
+	{ CCI_REG16(0x3630), 0x0020 },
+	{ CCI_REG16(0x3646), 0x0020 },
+	{ CCI_REG16(0x365a), 0x0020 },
+	{ CCI_REG16(0x366e), 0x0020 },
+	{ CCI_REG16(0x36a6), 0x000c },
+	{ CCI_REG16(0x36a8), 0x0012 },
+	{ CCI_REG16(0x36ac), 0x000c },
+	{ CCI_REG16(0x3796), 0x000c },
+	{ CCI_REG16(0x3798), 0x0010 },
+	{ CCI_REG16(0x379c), 0x0010 },
+	{ CCI_REG16(0x37aa), 0x0012 },
+	{ CCI_REG16(0x37ac), 0x0012 },
+	{ CCI_REG16(0x3b9e), 0x0004 },
+	{ CCI_REG16(0x3ba0), 0x0004 },
+	{ CCI_REG16(0x3bc6), 0x0004 },
+	{ CCI_REG16(0x3bc8), 0x0004 },
+	{ CCI_REG16(0x4d9e), 0x0004 },
+	{ CCI_REG16(0x4da4), 0x0030 },
+	{ CCI_REG16(0x4dda), 0x0086 },
+	{ CCI_REG16(0x4ddc), 0x0044 },
+	{ CCI_REG16(0x4e02), 0x004d },
+	{ CCI_REG16(0x4e04), 0x00fd },
+	{ CCI_REG16(0x4e2a), 0x00e6 },
+	{ CCI_REG16(0x4e2e), 0x00ad },
+	{ CCI_REG16(0x6602), 0x000c },
+	{ CCI_REG16(0x6616), 0x015d },
+	{ CCI_REG16(0x662a), 0x0169 },
+	{ CCI_REG16(0x663e), 0x02ba },
+	{ CCI_REG16(0xa9e2), 0x0a00 },
+	{ CCI_REG16(0xa9e4), 0x0000 },
+	{ CCI_REG16(0xaaa8), 0x0080 },
+	{ CCI_REG16(0xaaaa), 0x3bc0 },
+	{ CCI_REG16(0xaa34), 0x0e0e },
+	{ CCI_REG16(0xaa48), 0x0701 },
+	{ CCI_REG16(0xaa52), 0x0200 },
+	{ CCI_REG16(0xaa5c), 0x0204 },
+	{ CCI_REG16(0xaa5e), 0x0404 },
+	{ CCI_REG16(0xaa70), 0x0404 },
+	{ CCI_REG16(0xaa86), 0x0b13 },
+	{ CCI_REG16(0xaa8a), 0x0b0b },
+	{ CCI_REG16(0xaad8), 0x445f },
+	{ CCI_REG16(0xaada), 0x34dd },
+	{ CCI_REG16(0xaadc), 0xfdbf },
+	{ CCI_REG16(0xaade), 0x4dd9 },
+	{ CCI_REG16(0xaae2), 0x6281 },
+	{ CCI_REG16(0xaae8), 0x0020 },
+	{ CCI_REG16(0xaaf2), 0x0020 },
+	{ CCI_REG16(0xab1a), 0x0000 },
+	{ CCI_REG16(0xad6e), 0x2672 },
+	{ CCI_REG16(0xad70), 0x3ed4 },
+	{ CCI_REG16(0xad72), 0x1fc2 },
+	{ CCI_REG16(0xad74), 0x4c00 },
+	{ CCI_REG16(0xad76), 0xdf6a },
+	{ CCI_REG16(0xad7c), 0x06b8 },
+	{ CCI_REG16(0xad7e), 0x0102 },
+	{ CCI_REG16(0xadec), 0x0010 },
+	{ CCI_REG16(0xadee), 0x0010 },
+	{ CCI_REG16(0xadfe), 0x0010 },
+	{ CCI_REG16(0xae00), 0x0016 },
+	{ CCI_REG16(0xae08), 0x0100 },
+	{ CCI_REG16(0xae18), 0x0000 },
+	{ CCI_REG16(0xae1a), 0x0000 },
+	{ CCI_REG16(0xae1c), 0x0000 },
+	{ CCI_REG16(0xae1e), 0x0000 },
+	{ CCI_REG16(0xae20), 0x4000 },
+	{ CCI_REG16(0xae22), 0xee0c },
+	{ CCI_REG16(0xae24), 0x4000 },
+	{ CCI_REG16(0xae26), 0xfda0 },
+	{ CCI_REG16(0xae28), 0x4000 },
+	{ CCI_REG16(0xae2a), 0xfda2 },
+	{ CCI_REG16(0xae2c), 0x0000 },
+	{ CCI_REG16(0xae2e), 0x0000 },
+	{ CCI_REG16(0x3462), 0x0048 },
+	{ CCI_REG16(0x6202), 0x81e9 },
+	{ CCI_REG16(0x62a2), 0x81e9 },
+	{ CCI_REG16(0x3454), 0x017d },
+	{ CCI_REG16(0x3468), 0x000a },
+	{ CCI_REG16(0x6208), 0x01ab },
+	{ CCI_REG16(0x62a8), 0x01ab },
+	{ CCI_REG16(0x3456), 0x017d },
+	{ CCI_REG16(0x346a), 0x000a },
+	{ CCI_REG16(0x620a), 0x01ab },
+	{ CCI_REG16(0x62aa), 0x01ab },
+	{ CCI_REG16(0x3466), 0x000a },
+	{ CCI_REG16(0x6206), 0x01ab },
+	{ CCI_REG16(0x62a6), 0x01ab },
+	{ CCI_REG16(0xae30), 0x0000 },
+	{ CCI_REG16(0xae32), 0x0000 },
+	{ CCI_REG16(0xae34), 0x0000 },
+	{ CCI_REG16(0xae36), 0x0000 },
+	{ CCI_REG16(0xae38), 0x0000 },
+	{ CCI_REG16(0xae3a), 0x0000 },
+	{ CCI_REG16(0xae3c), 0x0000 },
+	{ CCI_REG16(0xae3e), 0x0000 },
+	{ CCI_REG16(0xae40), 0x0000 },
+	{ CCI_REG16(0xae42), 0x0000 },
+	{ CCI_REG16(0xae44), 0x0000 },
+	{ CCI_REG16(0xae46), 0x0000 },
+	{ CCI_REG16(0xae48), 0x0000 },
+	{ CCI_REG16(0xae4a), 0x0000 },
+	{ CCI_REG16(0xb408), 0x0100 },
+	{ CCI_REG16(0xb422), 0x0000 },
+	{ CCI_REG16(0xb4b6), 0xabe0 },
+	{ CCI_REG16(0xb6ec), 0x0001 },
+	{ CCI_REG16(0xb71c), 0x0000 },
+	{ CCI_REG16(0xb726), 0x0180 },
+	{ CCI_REG16(0xb728), 0x0180 },
+	{ CCI_REG16(0xb750), 0x0001 },
+	{ CCI_REG16(0xb780), 0x0000 },
+	{ CCI_REG16(0xb782), 0x0000 },
+	{ CCI_REG16(0xb784), 0x0000 },
+	{ CCI_REG16(0xb928), 0x0022 },
+	{ CCI_REG16(0xb938), 0x0001 },
+	{ CCI_REG16(0xb960), 0x0000 },
+	{ CCI_REG16(0xb976), 0x0001 },
+	{ CCI_REG16(0xb978), 0x0000 },
+	{ CCI_REG16(0xb98a), 0x0078 },
+	{ CCI_REG16(0xb98c), 0x0001 },
+	{ CCI_REG16(0xbd26), 0x06a4 },
+	{ CCI_REG16(0xbd28), 0x06c0 },
+	{ CCI_REG16(0xbd2c), 0x07ff },
+	{ CCI_REG16(0xbd2e), 0x0700 },
+	{ CCI_REG16(0xbd30), 0xff40 },
+	{ CCI_REG16(0xbd32), 0xff40 },
+	{ CCI_REG16(0xc740), 0x0080 },
+	{ CCI_REG16(0xc74e), 0xff40 },
+	{ CCI_REG16(0xc750), 0xff40 },
+	{ CCI_REG16(0xc752), 0xff40 },
+	{ CCI_REG16(0xc754), 0xff40 },
+	{ CCI_REG16(0xc756), 0xff40 },
+	{ CCI_REG16(0xc758), 0xff40 },
+	{ CCI_REG16(0xc75a), 0xff40 },
+	{ CCI_REG16(0xc75c), 0xff40 },
+	{ CCI_REG16(0xc76e), 0x076c },
+	{ CCI_REG16(0xc770), 0x049e },
+	{ CCI_REG16(0xc77c), 0x0001 },
+	{ CCI_REG16(0xc780), 0xff40 },
+	{ CCI_REG16(0xc782), 0xff40 },
+	{ CCI_REG16(0xc784), 0xff40 },
+	{ CCI_REG16(0xc786), 0xff40 },
+	{ CCI_REG16(0xc788), 0xff40 },
+	{ CCI_REG16(0xc78a), 0xff40 },
+	{ CCI_REG16(0xc78c), 0xff40 },
+	{ CCI_REG16(0xc78e), 0xff40 },
+	{ CCI_REG16(0xc7a0), 0x07f0 },
+	{ CCI_REG16(0xc7a2), 0x0700 },
+	{ CCI_REG16(0xc7ae), 0x0001 },
+	{ CCI_REG16(0xcaaa), 0x0100 },
+	{ CCI_REG16(0xcada), 0x0606 },
+	{ CCI_REG16(0xcae8), 0x01e0 },
+	{ CCI_REG16(0xcaea), 0x0c00 },
+	{ CCI_REG16(0xcaec), 0x0010 },
+	{ CCI_REG16(0xcb22), 0x0002 },
+	{ CCI_REG16(0xcb2e), 0x0010 },
+	{ CCI_REG16(0xcb30), 0x001f },
+	{ CCI_REG16(0xcb32), 0x1930 },
+	{ CCI_REG16(0xcb34), 0x193f },
+	{ CCI_REG16(0xcf70), 0x0100 },
+	{ CCI_REG16(0xcf72), 0x03ff },
+	{ CCI_REG16(0xcf74), 0x1000 },
+	{ CCI_REG16(0xcf76), 0x1000 },
+	{ CCI_REG16(0xcf78), 0x0400 },
+	{ CCI_REG16(0xcf7a), 0x4000 },
+	{ CCI_REG16(0xcf7c), 0x0fe0 },
+	{ CCI_REG16(0xcf7e), 0x0fc0 },
+	{ CCI_REG16(0xcf98), 0x0100 },
+	{ CCI_REG16(0xcf9a), 0x03ff },
+	{ CCI_REG16(0xcf9c), 0x1000 },
+	{ CCI_REG16(0xcf9e), 0x1000 },
+	{ CCI_REG16(0xcfa0), 0x0400 },
+	{ CCI_REG16(0xcfa2), 0x4000 },
+	{ CCI_REG16(0xcfa4), 0x1008 },
+	{ CCI_REG16(0xcfa6), 0x0fe8 },
+	{ CCI_REG16(0xcfc0), 0x0100 },
+	{ CCI_REG16(0xcfc2), 0x03ff },
+	{ CCI_REG16(0xcfc4), 0x1000 },
+	{ CCI_REG16(0xcfc6), 0x1000 },
+	{ CCI_REG16(0xcfc8), 0x0400 },
+	{ CCI_REG16(0xcfca), 0x4000 },
+	{ CCI_REG16(0xcfcc), 0x1008 },
+	{ CCI_REG16(0xcfce), 0x0fe8 },
+	{ CCI_REG16(0xcfe8), 0x0100 },
+	{ CCI_REG16(0xcfea), 0x03ff },
+	{ CCI_REG16(0xcfec), 0x1000 },
+	{ CCI_REG16(0xcfee), 0x1000 },
+	{ CCI_REG16(0xcff0), 0x0400 },
+	{ CCI_REG16(0xcff2), 0x4000 },
+	{ CCI_REG16(0xcff4), 0x0fe0 },
+	{ CCI_REG16(0xcff6), 0x0fc0 },
+	{ CCI_REG16(0xd010), 0x0000 },
+	{ CCI_REG16(0xd012), 0x0000 },
+	{ CCI_REG16(0xd014), 0x0000 },
+	{ CCI_REG16(0xd016), 0x0000 },
+	{ CCI_REG16(0xd038), 0x0000 },
+	{ CCI_REG16(0xd03a), 0x0000 },
+	{ CCI_REG16(0xd03c), 0x0000 },
+	{ CCI_REG16(0xd03e), 0x0000 },
+	{ CCI_REG16(0xd060), 0x0000 },
+	{ CCI_REG16(0xd062), 0x0000 },
+	{ CCI_REG16(0xd064), 0x0000 },
+	{ CCI_REG16(0xd066), 0x0000 },
+	{ CCI_REG16(0xd088), 0x0000 },
+	{ CCI_REG16(0xd08a), 0x0000 },
+	{ CCI_REG16(0xd08c), 0x0000 },
+	{ CCI_REG16(0xd08e), 0x0000 },
+	{ CCI_REG16(0xd164), 0x0000 },
+	{ CCI_REG16(0xd168), 0x0000 },
+	{ CCI_REG16(0xd174), 0x0000 },
+	{ CCI_REG16(0xd178), 0x0000 },
+	{ CCI_REG16(0xd1da), 0x001f },
+	{ CCI_REG16(0xd1dc), 0x0000 },
+	{ CCI_REG16(0xd1de), 0x001d },
+	{ CCI_REG16(0xd1e0), 0x0000 },
+	{ CCI_REG16(0xd1e2), 0x0000 },
+	{ CCI_REG16(0xd1e4), 0x0000 },
+	{ CCI_REG16(0xd1e6), 0x0000 },
+	{ CCI_REG16(0xd1e8), 0x0000 },
+	{ CCI_REG16(0xd1ea), 0x0020 },
+	{ CCI_REG16(0xd1ec), 0x0000 },
+	{ CCI_REG16(0xd1ee), 0x001f },
+	{ CCI_REG16(0xd1f0), 0x0000 },
+	{ CCI_REG16(0xd1f2), 0x0000 },
+	{ CCI_REG16(0xd1f4), 0x0000 },
+	{ CCI_REG16(0xd1f6), 0x0000 },
+	{ CCI_REG16(0xd1f8), 0x0000 },
+	{ CCI_REG16(0xd2dc), 0x0008 },
+	{ CCI_REG16(0xd2e0), 0x0008 },
+	{ CCI_REG16(0xd2ec), 0x0008 },
+	{ CCI_REG16(0xd2f0), 0x0008 },
+	{ CCI_REG16(0xd75e), 0x2000 },
+	{ CCI_REG16(0xd762), 0x2000 },
+	{ CCI_REG16(0xd768), 0x2000 },
+	{ CCI_REG16(0xd76c), 0x2000 },
+	{ CCI_REG16(0xd76e), 0x2000 },
+	{ CCI_REG16(0xd772), 0x2000 },
+	{ CCI_REG16(0xd778), 0x2000 },
+	{ CCI_REG16(0xd77c), 0x2000 },
+	{ CCI_REG16(0xda70), 0x0000 },
+	{ CCI_REG16(0xe0e0), 0x0001 },
+	{ CCI_REG16(0xe0ee), 0x0ff0 },
+	{ CCI_REG16(0xe0f0), 0x0c00 },
+	{ CCI_REG16(0xe8d8), 0xffff },
+	{ CCI_REG16(0xe8dc), 0x0040 },
+	{ CCI_REG16(0xe8de), 0x0040 },
+	{ CCI_REG16(0xe8e4), 0x0000 },
+	{ CCI_REG16(0xe8e6), 0x0000 },
+	{ CCI_REG16(0xe8e8), 0x0000 },
+	{ CCI_REG16(0xea60), 0x0018 },
+	{ CCI_REG16(0xea70), 0x0100 },
+	{ CCI_REG16(0xea72), 0xffc8 },
+	{ CCI_REG16(0xea74), 0xffc8 },
+	{ CCI_REG16(0xea76), 0x0028 },
+	{ CCI_REG16(0xea78), 0x0028 },
+	{ CCI_REG16(0xea7a), 0x0000 },
+	{ CCI_REG16(0xea7c), 0x0000 },
+	{ CCI_REG16(0xea7e), 0x0002 },
+	{ CCI_REG16(0xea80), 0x0002 },
+	{ CCI_REG16(0xea82), 0xfffe },
+	{ CCI_REG16(0xea84), 0xfffe },
+	{ CCI_REG16(0xea86), 0x0000 },
+	{ CCI_REG16(0xea88), 0x0000 },
+	{ CCI_REG16(0xeb20), 0x0000 },
+	{ CCI_REG16(0xeb2a), 0x0000 },
+	{ CCI_REG16(0xfcfc), 0x2001 },
+	{ CCI_REG16(0x0896), 0x0080 },
+	{ CCI_REG16(0x08aa), 0x0000 },
+	{ CCI_REG16(0x08ac), 0xffff },
+	{ CCI_REG16(0x08ae), 0x0206 },
+	{ CCI_REG16(0x08b2), 0x0001 },
+	{ CCI_REG16(0x08b8), 0x0080 },
+	{ CCI_REG16(0x08c0), 0x0000 },
+	{ CCI_REG16(0x08c2), 0x0020 },
+	{ CCI_REG16(0x08c4), 0x0800 },
+	{ CCI_REG16(0x0916), 0x1f98 },
+	{ CCI_REG16(0x0918), 0x1fa0 },
+	{ CCI_REG16(0x091a), 0x0006 },
+	{ CCI_REG16(0x091e), 0x0008 },
+	{ CCI_REG16(0x0924), 0x0000 },
+	{ CCI_REG16(0x0926), 0x0080 },
+	{ CCI_REG16(0x092c), 0x0080 },
+	{ CCI_REG16(0x092e), 0x0000 },
+	{ CCI_REG16(0x0930), 0xffff },
+	{ CCI_REG16(0x1130), 0x0000 },
+	{ CCI_REG16(0x156e), 0x0f85 },
+	{ CCI_REG16(0x1570), 0x007b },
+	{ CCI_REG16(0x1572), 0x007a },
+	{ CCI_REG16(0x5670), 0x0000 },
+	{ CCI_REG16(0xfcfc), 0x2002 },
+	{ CCI_REG16(0x812c), 0x0000 },
+	{ CCI_REG16(0x812e), 0x0000 },
+	{ CCI_REG16(0xfcfc), 0x4000 },
+	{ CCI_REG16(0x0112), 0x0a0a },
+	{ CCI_REG16(0x0118), 0x0000 },
+	{ CCI_REG16(0x020c), 0x0000 },
+	{ CCI_REG16(0x021e), 0x0000 },
+	{ CCI_REG16(0x0270), 0x2b2b },
+	{ CCI_REG16(0x0272), 0x2b10 },
+	{ CCI_REG16(0x0310), 0x0103 },
+	{ CCI_REG16(0x0340), 0x16d4 },
+	{ CCI_REG16(0x0342), 0x1560 },
+	{ CCI_REG16(0x0344), 0x0020 },
+	{ CCI_REG16(0x0346), 0x0040 },
+	{ CCI_REG16(0x0348), 0x3fdf },
+	{ CCI_REG16(0x034a), 0x187f },
+	{ CCI_REG16(0x034c), 0x0ff0 },
+	{ CCI_REG16(0x034e), 0x0bf4 },
+	{ CCI_REG16(0x0350), 0x0000 },
+	{ CCI_REG16(0x0352), 0x0016 },
+	{ CCI_REG16(0x0380), 0x0002 },
+	{ CCI_REG16(0x0382), 0x0002 },
+	{ CCI_REG16(0x0384), 0x0002 },
+	{ CCI_REG16(0x0386), 0x0002 },
+	{ CCI_REG16(0x0720), 0x0001 },
+	{ CCI_REG16(0x0722), 0x0000 },
+	{ CCI_REG16(0x0728), 0x07f8 },
+	{ CCI_REG16(0x072a), 0x02fc },
+	{ CCI_REG16(0x0900), 0x2222 },
+	{ CCI_REG16(0x0b02), 0x0103 },
+	{ CCI_REG16(0x0b08), 0x0001 },
+	{ CCI_REG16(0x0b30), 0x00ff },
+	{ CCI_REG16(0x6000), 0x0085 },
+};
+
+struct s5kgn3_mode {
+	u32 width;
+	u32 height;
+	const char *name;
+	const struct cci_reg_sequence *regs;
+	unsigned int num_regs;
+	u32 llp;		/* line_length_pck */
+	u32 fll;		/* frame_length_lines at 30 fps */
+	/* sensor_gn3_common/spec_mode_attr[] of the setfile mode */
+	u32 exp_min;
+	u32 exp_margin;
+	u32 exp_step;
+	bool fast;		/* binned_fast: the vendor's 3315.2 Msps line */
+};
+
+static const struct s5kgn3_mode s5kgn3_modes[] = {
+	{
+		.width = 2040, .height = 1532, .name = "2040x1532",
+		.regs = s5kgn3_2040x1532_regs,
+		.num_regs = ARRAY_SIZE(s5kgn3_2040x1532_regs),
+		.llp = 0x23c0, .fll = 0x1b50,
+		.exp_min = 0x8, .exp_margin = 0x18, .exp_step = 4,
+	},
+	{
+		/* setfile 5 with stock's CROP_R10 line at 2585.6 Msps */
+		.width = 4080, .height = 3060, .name = "4080x3060",
+		.regs = s5kgn3_4080x3060_regs,
+		.num_regs = ARRAY_SIZE(s5kgn3_4080x3060_regs),
+		.llp = 0x2ac0, .fll = 0x16d4,
+		.exp_min = 0x4, .exp_margin = 0x24, .exp_step = 2,
+	},
+	{
+		/* setfile 5 as the vendor's, its 60 fps frame doubled */
+		.width = 4080, .height = 3060, .name = "4080x3060 (3315.2 Msps)",
+		.regs = s5kgn3_4080x3060_regs,
+		.num_regs = ARRAY_SIZE(s5kgn3_4080x3060_regs),
+		.llp = 0x1560, .fll = 2 * 0x16d4,
+		.exp_min = 0x4, .exp_margin = 0x24, .exp_step = 2,
+		.fast = true,
+	},
+};
+
+/* The modes offered: the preview mode and one of the two 4080x3060 */
+static const struct s5kgn3_mode *s5kgn3_mode(unsigned int i)
+{
+	return &s5kgn3_modes[i == 0 ? 0 : binned_fast ? 2 : 1];
+}
+
+#define S5KGN3_NUM_MODES	2
+
 /* is-cis-gn3.h: sensor_gn3_cis_dual_master_settings (20 writes) */
 static const struct cci_reg_sequence s5kgn3_dual_master_regs[] = {
 	{ CCI_REG16(0xfcfc), 0x4000 },
@@ -3596,7 +4082,10 @@ struct s5kgn3 {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *link_freq;
 	unsigned int mipi;		/* index into s5kgn3_mipi, fixed at probe */
+	const struct s5kgn3_mode *mode;	/* the active format's */
 
 	struct dentry *debugfs;
 };
@@ -3612,9 +4101,9 @@ static int s5kgn3_s_ctrl(struct v4l2_ctrl *ctrl)
 	int ret = 0;
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
-		int exp_max = ALIGN_DOWN(S5KGN3_HEIGHT + ctrl->val -
-					 S5KGN3_EXPOSURE_MARGIN,
-					 S5KGN3_EXPOSURE_STEP);
+		const struct s5kgn3_mode *mode = sensor->mode;
+		int exp_max = ALIGN_DOWN(mode->height + ctrl->val -
+					 mode->exp_margin, mode->exp_step);
 
 		__v4l2_ctrl_modify_range(sensor->exposure,
 					 sensor->exposure->minimum, exp_max,
@@ -3629,7 +4118,7 @@ static int s5kgn3_s_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_VBLANK:
 		cci_write(sensor->regmap, S5KGN3_REG_FRAME_LENGTH,
-			  S5KGN3_HEIGHT + ctrl->val, &ret);
+			  sensor->mode->height + ctrl->val, &ret);
 		break;
 	case V4L2_CID_EXPOSURE:
 		cci_write(sensor->regmap, S5KGN3_REG_COARSE_INT, ctrl->val, &ret);
@@ -3664,8 +4153,8 @@ static int s5kgn3_init_controls(struct s5kgn3 *sensor)
 {
 	struct v4l2_ctrl_handler *hdl = &sensor->ctrls;
 	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl *ctrl;
-	int vblank = S5KGN3_FLL_DEFAULT - S5KGN3_HEIGHT;
+	const struct s5kgn3_mode *mode = sensor->mode;
+	int vblank = mode->fll - mode->height;
 	int ret;
 
 	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
@@ -3674,37 +4163,37 @@ static int s5kgn3_init_controls(struct s5kgn3 *sensor)
 
 	v4l2_ctrl_handler_init(hdl, 10);
 
-	ctrl = v4l2_ctrl_new_int_menu(hdl, &s5kgn3_ctrl_ops, V4L2_CID_LINK_FREQ,
-				      ARRAY_SIZE(s5kgn3_link_freqs) - 1,
-				      sensor->mipi, s5kgn3_link_freqs);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->link_freq = v4l2_ctrl_new_int_menu(hdl, &s5kgn3_ctrl_ops,
+						   V4L2_CID_LINK_FREQ,
+						   ARRAY_SIZE(s5kgn3_link_freqs) - 1,
+						   sensor->mipi, s5kgn3_link_freqs);
+	if (sensor->link_freq)
+		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	v4l2_ctrl_new_std(hdl, &s5kgn3_ctrl_ops, V4L2_CID_PIXEL_RATE,
 			  S5KGN3_PIXEL_RATE, S5KGN3_PIXEL_RATE, 1,
 			  S5KGN3_PIXEL_RATE);
 
-	ctrl = v4l2_ctrl_new_std(hdl, &s5kgn3_ctrl_ops, V4L2_CID_HBLANK,
-				 S5KGN3_LLP - S5KGN3_WIDTH,
-				 S5KGN3_LLP - S5KGN3_WIDTH, 1,
-				 S5KGN3_LLP - S5KGN3_WIDTH);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->hblank = v4l2_ctrl_new_std(hdl, &s5kgn3_ctrl_ops, V4L2_CID_HBLANK,
+					   mode->llp - mode->width,
+					   mode->llp - mode->width, 1,
+					   mode->llp - mode->width);
+	if (sensor->hblank)
+		sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	/* No shorter frame than the table's (30 fps) */
 	sensor->vblank = v4l2_ctrl_new_std(hdl, &s5kgn3_ctrl_ops,
 					   V4L2_CID_VBLANK,
-					   S5KGN3_FLL_DEFAULT - S5KGN3_HEIGHT,
-					   S5KGN3_FLL_MAX - S5KGN3_HEIGHT, 1,
+					   mode->fll - mode->height,
+					   S5KGN3_FLL_MAX - mode->height, 1,
 					   vblank);
 
 	sensor->exposure = v4l2_ctrl_new_std(hdl, &s5kgn3_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
-					     S5KGN3_EXPOSURE_MIN,
-					     ALIGN_DOWN(S5KGN3_FLL_DEFAULT -
-							S5KGN3_EXPOSURE_MARGIN,
-							S5KGN3_EXPOSURE_STEP),
-					     S5KGN3_EXPOSURE_STEP,
+					     mode->exp_min,
+					     ALIGN_DOWN(mode->fll - mode->exp_margin,
+							mode->exp_step),
+					     mode->exp_step,
 					     S5KGN3_EXPOSURE_DEFAULT);
 
 	v4l2_ctrl_new_std(hdl, &s5kgn3_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
@@ -3809,8 +4298,16 @@ static int s5kgn3_setup(struct s5kgn3 *sensor)
 	s5kgn3_write(sensor, CCI_REG16(0xfcfc), 0x4000, &ret);
 	s5kgn3_write(sensor, S5KGN3_REG_PAGE_UNLOCK, S5KGN3_PAGE_UNLOCKED, &ret);
 	s5kgn3_write(sensor, S5KGN3_REG_FAST_CHANGE, 0x00ff, &ret);
-	s5kgn3_write_table(sensor, "the 2040x1532 mode", s5kgn3_2040x1532_regs,
-			   ARRAY_SIZE(s5kgn3_2040x1532_regs), &ret);
+	s5kgn3_write_table(sensor, sensor->mode->name, sensor->mode->regs,
+			   sensor->mode->num_regs, &ret);
+	/*
+	 * The mode's own line length (and frame length, which the vertical
+	 * blanking control sets again): the 4080x3060 table's line is changed
+	 * here unless binned_fast. The page is still 0x4000.
+	 */
+	s5kgn3_write(sensor, CCI_REG16(0xfcfc), 0x4000, &ret);
+	s5kgn3_write(sensor, CCI_REG16(0x0342), sensor->mode->llp, &ret);
+	s5kgn3_write(sensor, S5KGN3_REG_FRAME_LENGTH, sensor->mode->fll, &ret);
 	s5kgn3_write_table(sensor, "the mode's tail", s5kgn3_mode_tail_regs,
 			   ARRAY_SIZE(s5kgn3_mode_tail_regs), &ret);
 	/* set_frame_duration() and set_exposure_time(): no shift */
@@ -3886,6 +4383,7 @@ static int s5kgn3_enable_streams(struct v4l2_subdev *sd,
 			   ARRAY_SIZE(s5kgn3_stream_regs), &ret);
 	s5kgn3_write(sensor, CCI_REG16(0xfcfc), 0x4000, &ret);
 	s5kgn3_write(sensor, S5KGN3_REG_OP_PLL_MULT,
+		     sensor->mode->fast ? S5KGN3_OP_PLL_FAST :
 		     s5kgn3_mipi[sensor->mipi].op_pll_mult, &ret);
 	s5kgn3_write(sensor, S5KGN3_REG_PAGE_UNLOCK, S5KGN3_PAGE_LOCKED, &ret);
 	s5kgn3_write(sensor, S5KGN3_REG_MODE_ORIENT, S5KGN3_MODE_STREAMING, &ret);
@@ -3930,10 +4428,11 @@ static int s5kgn3_disable_streams(struct v4l2_subdev *sd,
 	return ret;
 }
 
-static void s5kgn3_fill_format(struct v4l2_mbus_framefmt *fmt)
+static void s5kgn3_fill_format(const struct s5kgn3_mode *mode,
+			       struct v4l2_mbus_framefmt *fmt)
 {
-	fmt->width = S5KGN3_WIDTH;
-	fmt->height = S5KGN3_HEIGHT;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
 	fmt->code = S5KGN3_MBUS_CODE;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
@@ -3958,24 +4457,77 @@ static int s5kgn3_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index || fse->code != S5KGN3_MBUS_CODE)
+	const struct s5kgn3_mode *mode;
+
+	if (fse->index >= S5KGN3_NUM_MODES || fse->code != S5KGN3_MBUS_CODE)
 		return -EINVAL;
 
-	fse->min_width = S5KGN3_WIDTH;
-	fse->max_width = S5KGN3_WIDTH;
-	fse->min_height = S5KGN3_HEIGHT;
-	fse->max_height = S5KGN3_HEIGHT;
+	mode = s5kgn3_mode(fse->index);
+	fse->min_width = mode->width;
+	fse->max_width = mode->width;
+	fse->min_height = mode->height;
+	fse->max_height = mode->height;
 
 	return 0;
+}
+
+/* The controls that follow the mode; the control lock (the state lock) held */
+static int s5kgn3_update_controls(struct s5kgn3 *sensor)
+{
+	const struct s5kgn3_mode *mode = sensor->mode;
+	int vblank = mode->fll - mode->height;
+	int ret;
+
+	ret = __v4l2_ctrl_s_ctrl(sensor->link_freq,
+				 mode->fast ? S5KGN3_LINK_FREQ_FAST_INDEX :
+				 sensor->mipi);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_modify_range(sensor->hblank, mode->llp - mode->width,
+				       mode->llp - mode->width, 1,
+				       mode->llp - mode->width);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_modify_range(sensor->vblank, vblank,
+				       S5KGN3_FLL_MAX - mode->height, 1, vblank);
+	if (ret)
+		return ret;
+	ret = __v4l2_ctrl_s_ctrl(sensor->vblank, vblank);
+	if (ret)
+		return ret;
+
+	return __v4l2_ctrl_modify_range(sensor->exposure, mode->exp_min,
+					ALIGN_DOWN(mode->fll - mode->exp_margin,
+						   mode->exp_step),
+					mode->exp_step,
+					min_t(s64, S5KGN3_EXPOSURE_DEFAULT,
+					      ALIGN_DOWN(mode->fll - mode->exp_margin,
+							 mode->exp_step)));
 }
 
 static int s5kgn3_set_format(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *fmt)
 {
-	/* One mode only: whatever is asked, this is what there is */
-	s5kgn3_fill_format(&fmt->format);
+	struct s5kgn3 *sensor = to_s5kgn3(sd);
+	const struct s5kgn3_mode *mode = s5kgn3_mode(0);
+	unsigned int i;
+
+	/* The smallest mode that holds the size asked for, else the largest */
+	for (i = 0; i < S5KGN3_NUM_MODES; i++) {
+		mode = s5kgn3_mode(i);
+		if (mode->width >= fmt->format.width &&
+		    mode->height >= fmt->format.height)
+			break;
+	}
+
+	s5kgn3_fill_format(mode, &fmt->format);
 	*v4l2_subdev_state_get_format(state, fmt->pad) = fmt->format;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE && sensor->mode != mode) {
+		sensor->mode = mode;
+		return s5kgn3_update_controls(sensor);
+	}
 
 	return 0;
 }
@@ -4016,7 +4568,7 @@ static int s5kgn3_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 static int s5kgn3_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *state)
 {
-	s5kgn3_fill_format(v4l2_subdev_state_get_format(state, 0));
+	s5kgn3_fill_format(s5kgn3_mode(0), v4l2_subdev_state_get_format(state, 0));
 
 	return 0;
 }
@@ -4340,6 +4892,7 @@ static int s5kgn3_probe(struct i2c_client *client)
 		return dev_err_probe(dev, -EINVAL, "mipi_index %u out of range\n",
 				     mipi_index);
 	sensor->mipi = mipi_index;
+	sensor->mode = s5kgn3_mode(0);
 
 	v4l2_i2c_subdev_init(&sensor->sd, client, &s5kgn3_subdev_ops);
 	sensor->sd.internal_ops = &s5kgn3_internal_ops;
