@@ -53,6 +53,16 @@ properties:
   vddd-supply:
     description: Digital core power supply (0.925 V)
 
+  samsung,cal-eeprom:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: the I2C bus of the module's EEPROM
+          - description: its address
+    description:
+      The camera module's calibration EEPROM (16-bit addressed), from which
+      the full resolution mode's crosstalk calibration is read.
+
   reset-gpios:
     description: GPIO connected to the reset pin (active low)
     maxItems: 1
