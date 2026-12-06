@@ -9,6 +9,7 @@
 #include <linux/bitfield.h>
 #include <linux/firmware/samsung/exynos-acpm-protocol.h>
 #include <linux/ktime.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/units.h>
 
@@ -65,4 +66,30 @@ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
 		return 0;
 
 	return xfer.rxd[1] * HZ_PER_KHZ;
+}
+
+/**
+ * acpm_dvfs_get_rate_raw() - ask for a domain's rate and return the reply.
+ * @handle:		ACPM handle.
+ * @acpm_chan_id:	ACPM channel of the DVFS service.
+ * @clk_id:		DVFS domain.
+ * @reply:		the four words of the firmware's reply.
+ *
+ * Return: 0 on success, the transfer's error otherwise.
+ */
+int acpm_dvfs_get_rate_raw(struct acpm_handle *handle,
+			   unsigned int acpm_chan_id, unsigned int clk_id,
+			   u32 reply[4])
+{
+	struct acpm_xfer xfer;
+	u32 cmd[4] = {0};
+	int ret;
+
+	acpm_dvfs_init_get_rate_cmd(cmd, clk_id);
+	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
+
+	ret = acpm_do_xfer(handle, &xfer);
+	memcpy(reply, cmd, sizeof(cmd));
+
+	return ret;
 }

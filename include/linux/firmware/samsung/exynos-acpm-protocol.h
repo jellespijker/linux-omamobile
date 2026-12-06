@@ -13,12 +13,45 @@
 struct acpm_handle;
 struct device_node;
 
+/**
+ * struct acpm_dvfs_domain_info - what the firmware's table says of a domain.
+ * @domain_id:	the firmware's own id for the domain.
+ * @num_lv:	number of levels.
+ * @init_khz:	rate the firmware starts the domain at, in kHz.
+ * @min_khz:	lowest rate of the domain, in kHz.
+ * @max_khz:	highest rate of the domain, in kHz.
+ * @first_khz:	rate of the first level of the table, in kHz.
+ * @last_khz:	rate of the last level of the table, in kHz.
+ * @nr_levels:	number of levels read into @levels_khz: @num_lv, or fewer
+ *		if the table has more than ACPM_DVFS_MAX_LEVELS.
+ * @levels_khz:	the rate of each level, in kHz, in the table's order
+ *		(highest first in the firmwares seen so far).
+ */
+#define ACPM_DVFS_MAX_LEVELS	32
+
+struct acpm_dvfs_domain_info {
+	u32 domain_id;
+	u32 num_lv;
+	u32 init_khz;
+	u32 min_khz;
+	u32 max_khz;
+	u32 first_khz;
+	u32 last_khz;
+	u32 nr_levels;
+	u32 levels_khz[ACPM_DVFS_MAX_LEVELS];
+};
+
 struct acpm_dvfs_ops {
 	int (*set_rate)(struct acpm_handle *handle, unsigned int acpm_chan_id,
 			unsigned int clk_id, unsigned long rate);
 	unsigned long (*get_rate)(struct acpm_handle *handle,
 				  unsigned int acpm_chan_id,
 				  unsigned int clk_id);
+	int (*get_rate_raw)(struct acpm_handle *handle,
+			    unsigned int acpm_chan_id, unsigned int clk_id,
+			    u32 reply[4]);
+	int (*get_domain_info)(struct acpm_handle *handle, unsigned int clk_id,
+			       struct acpm_dvfs_domain_info *info);
 };
 
 struct acpm_pmic_ops {

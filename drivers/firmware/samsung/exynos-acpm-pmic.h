@@ -26,4 +26,21 @@ int acpm_pmic_bulk_write(struct acpm_handle *handle,
 int acpm_pmic_update_reg(struct acpm_handle *handle,
 			 unsigned int acpm_chan_id, u8 type, u8 reg, u8 chan,
 			 u8 value, u8 mask);
+
+/* The same operations for firmware that addresses the PMICs by SPMI id. */
+int acpm_pmic_spmi_read_reg(struct acpm_handle *handle,
+			    unsigned int acpm_chan_id, u8 type, u8 reg, u8 sid,
+			    u8 *buf);
+int acpm_pmic_spmi_bulk_read(struct acpm_handle *handle,
+			     unsigned int acpm_chan_id, u8 type, u8 reg, u8 sid,
+			     u8 count, u8 *buf);
+int acpm_pmic_spmi_write_reg(struct acpm_handle *handle,
+			     unsigned int acpm_chan_id, u8 type, u8 reg, u8 sid,
+			     u8 value);
+int acpm_pmic_spmi_bulk_write(struct acpm_handle *handle,
+			      unsigned int acpm_chan_id, u8 type, u8 reg,
+			      u8 sid, u8 count, const u8 *buf);
+int acpm_pmic_spmi_update_reg(struct acpm_handle *handle,
+			      unsigned int acpm_chan_id, u8 type, u8 reg,
+			      u8 sid, u8 value, u8 mask);
 #endif /* __EXYNOS_ACPM_PMIC_H__ */
