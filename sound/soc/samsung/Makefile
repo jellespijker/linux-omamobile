@@ -42,3 +42,6 @@ obj-$(CONFIG_SND_SOC_ARNDALE) += snd-soc-arndale.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_TM2_WM5110) += snd-soc-tm2-wm5110.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_ARIES_WM8994) += snd-soc-aries-wm8994.o
 obj-$(CONFIG_SND_SOC_SAMSUNG_MIDAS_WM1811) += snd-soc-midas-wm1811.o
+
+snd-soc-exynos2200-slif-y := exynos2200-slif.o
+obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS2200_SLIF) += snd-soc-exynos2200-slif.o
