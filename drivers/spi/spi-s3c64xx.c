@@ -1617,6 +1617,24 @@ static const struct s3c64xx_spi_port_config exynos850_spi_port_config = {
 	.quirks		= S3C64XX_SPI_QUIRK_CS_AUTO,
 };
 
+/*
+ * Exynos 2200. The FIFO is 256 bytes deep (stock Galaxy S22 device tree:
+ * samsung,spi-fifosize = <0x100>) and the vendor kernel's spi-s3c64xx.c
+ * fills it with 32-bit accesses (writesb_32) and asks the CMU for four
+ * times the bus rate; no other port configuration has both.
+ */
+static const struct s3c64xx_spi_port_config exynos2200_spi_port_config = {
+	.fifo_depth	= 256,
+	.rx_fifomask	= S3C64XX_SPI_ST_RX_FIFO_RDY_V2,
+	.tx_fifomask	= S3C64XX_SPI_ST_TX_FIFO_RDY_V2,
+	.tx_st_done	= 25,
+	.clk_div	= 4,
+	.high_speed	= true,
+	.clk_from_cmu	= true,
+	.use_32bit_io	= true,
+	.quirks		= S3C64XX_SPI_QUIRK_CS_AUTO,
+};
+
 static const struct s3c64xx_spi_port_config exynosautov9_spi_port_config = {
 	/* fifo_lvl_mask is deprecated. Use {rx, tx}_fifomask instead. */
 	.fifo_lvl_mask	= { 0x1ff, 0x1ff, 0x7f, 0x7f, 0x7f, 0x7f, 0x1ff, 0x7f,
@@ -1708,6 +1726,9 @@ static const struct of_device_id s3c64xx_spi_dt_match[] = {
 	},
 	{ .compatible = "samsung,exynos850-spi",
 			.data = &exynos850_spi_port_config,
+	},
+	{ .compatible = "samsung,exynos2200-spi",
+			.data = &exynos2200_spi_port_config,
 	},
 	{ .compatible = "samsung,exynosautov9-spi",
 			.data = &exynosautov9_spi_port_config,
