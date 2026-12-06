@@ -89,4 +89,20 @@ config GS201_BCL
 config EXYNOS_REGULATOR_COUPLER
 	bool "Exynos SoC Regulator Coupler" if COMPILE_TEST
 	depends on ARCH_EXYNOS || COMPILE_TEST
+
+config EXYNOS2200_CPUPM
+	tristate "Exynos 2200 CPU power-down handshake with the firmware"
+	depends on (ARCH_EXYNOS && ARM64) || COMPILE_TEST
+	depends on CPU_PM
+	default m if ARCH_EXYNOS && ARM64
+	help
+	  The EL3 firmware of the Exynos 2200 refuses the PSCI CPU_SUSPEND
+	  power-down idle state until the kernel writes a magic word to a
+	  firmware location and, around every entry, a power-mode hint to
+	  the PMU, as the vendor kernel's CPUPM driver does. This driver
+	  does both, so cpuidle's C2 state can be used. It probes only from
+	  a "samsung,exynos2200-cpupm" node and cannot be unloaded.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called exynos2200-cpupm.
 endif
