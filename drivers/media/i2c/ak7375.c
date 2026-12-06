@@ -31,6 +31,8 @@ struct ak73xx_chipdef {
 	 */
 	u16 ctrl_steps;
 	u16 ctrl_delay_us;
+	/* A product ID register, read and logged at the first power-up (0: none) */
+	u8 reg_product_id;
 	/*
 	 * The vcm may take time (tDELAY) to power on and start taking
 	 * I2C messages.
@@ -65,6 +67,30 @@ static const struct ak73xx_chipdef ak7375_cdef = {
 	.power_delay_us	= 10000,
 };
 
+/*
+ * The AK737x family of the Samsung Galaxy S22's wide and tele camera
+ * modules (AK7374, product ID 0x0e, or AK7377, 0x13, read at register 0xf3:
+ * stock dtbo7 vendor_product_id), driven by Samsung's GPL
+ * is-actuator-ak737x.c with the AK7375's register layout: 12-bit position
+ * at 0x00/0x01 (value << 4), control at 0x02 with active 0x00, standby 0x40
+ * and sleep 0x20. Stock waits 10 ms after the supplies before the first
+ * access (actuator_i2c_delay).
+ */
+static const struct ak73xx_chipdef ak7377_cdef = {
+	.reg_position	= 0x0,
+	.reg_cont	= 0x2,
+	.shift_pos	= 4,	/* 12 bits position values, need to << 4 */
+	.mode_active	= 0x0,
+	.mode_standby	= 0x40,
+	.has_standby	= true,
+	.focus_pos_max	= 4095,
+	.focus_steps	= 1,
+	.ctrl_steps	= 64,
+	.ctrl_delay_us	= 1000,
+	.power_delay_us	= 10000,
+	.reg_product_id	= 0xf3,
+};
+
 /* about 250 ms in all: a camera PMIC's first enable after probe is slow */
 #define AK7375_RESUME_TRIES	12
 #define AK7375_RESUME_RETRY_US	20000
@@ -81,6 +107,9 @@ struct ak7375_device {
 	struct v4l2_subdev sd;
 	struct v4l2_ctrl *focus;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(ak7375_supply_names)];
+	/* Optional second supply of the actuator circuit (vdd2) */
+	struct regulator *vdd2;
+	bool id_logged;
 
 	/* active or standby mode */
 	bool active;
@@ -214,6 +243,14 @@ static int ak7375_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	ak7375_dev->vdd2 = devm_regulator_get_optional(&client->dev, "vdd2");
+	if (IS_ERR(ak7375_dev->vdd2)) {
+		if (PTR_ERR(ak7375_dev->vdd2) != -ENODEV)
+			return dev_err_probe(&client->dev, PTR_ERR(ak7375_dev->vdd2),
+					     "Failed to get vdd2\n");
+		ak7375_dev->vdd2 = NULL;
+	}
+
 	v4l2_i2c_subdev_init(&ak7375_dev->sd, client, &ak7375_ops);
 	ak7375_dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	ak7375_dev->sd.internal_ops = &ak7375_int_ops;
@@ -294,6 +331,8 @@ power_off:
 				     ak7375_dev->supplies);
 	if (ret)
 		return ret;
+	if (ak7375_dev->vdd2)
+		regulator_disable(ak7375_dev->vdd2);
 
 	ak7375_dev->active = false;
 	ak7375_dev->ready = false;
@@ -318,10 +357,18 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	if (ak7375_dev->active)
 		return 0;
 
+	if (ak7375_dev->vdd2) {
+		ret = regulator_enable(ak7375_dev->vdd2);
+		if (ret)
+			return ret;
+	}
 	ret = regulator_bulk_enable(ARRAY_SIZE(ak7375_supply_names),
 				    ak7375_dev->supplies);
-	if (ret)
+	if (ret) {
+		if (ak7375_dev->vdd2)
+			regulator_disable(ak7375_dev->vdd2);
 		return ret;
+	}
 
 	/*
 	 * Wait for vcm to become ready. A VCM whose supply comes from a
@@ -349,6 +396,14 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	}
 	if (tries)
 		dev_info(dev, "answered after %u retries\n", tries);
+	if (cdef->reg_product_id && !ak7375_dev->id_logged) {
+		struct i2c_client *client = v4l2_get_subdevdata(sd);
+		int id = i2c_smbus_read_byte_data(client, cdef->reg_product_id);
+
+		dev_info(dev, "product ID 0x%02x (register 0x%02x)\n", id,
+			 cdef->reg_product_id);
+		ak7375_dev->id_logged = true;
+	}
 
 	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
 	     val <= ak7375_dev->focus->val;
@@ -369,6 +424,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 static const struct of_device_id ak7375_of_table[] = {
 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
+	{ .compatible = "asahi-kasei,ak7377", .data = &ak7377_cdef, },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, ak7375_of_table);
