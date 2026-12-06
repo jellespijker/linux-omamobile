@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/samsung,exynos2200-abox.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos2200 ABOX audio subsystem (AP-driven data path)
+
+maintainers:
+  - Jelle Spijker <spijker.jelle@gmail.com>
+
+description: |
+  ABOX is the audio block of the Exynos2200 (ABOX version 4.0.1). It holds
+  DMA engines that read (RDMA) and write (WDMA) audio buffers in memory, a
+  router (SPUS for playback, SPUM for capture) and the serial audio ports
+  (UAIF) towards codecs, next to three DSP cores. This binding describes the
+  register blocks the application processor programs directly; the DSP cores
+  and their firmware are not described and stay powered off.
+
+  The node maps the whole register window. Its children are the DMA engines
+  and serial ports used by a sound card; their reg is inside the parent's
+  "sfr" window and gives the block's offset in it (RDMA n at 0x1000 + n *
+  0x100, WDMA n at 0x3000 + n * 0x100, UAIF n at 0x0c00 + n * 0x20). Children
+  do not map their own registers: they use the parent's.
+
+  A sound card links the UAIF ports to their codecs with audio-graph-card2,
+  which takes a link's CPU DAI node as the link's platform as well. Each UAIF
+  therefore names the DMA engine of its fixed route (samsung,abox-dma), and
+  the PCM of that engine is registered on the UAIF's device.
+
+properties:
+  compatible:
+    const: samsung,exynos2200-abox
+
+  reg:
+    minItems: 3
+    items:
+      - description: ABOX registers (SFR)
+      - description: AUD system registers (SYSREG_AUD)
+      - description: ABOX timer
+      - description:
+          DSP SRAM. Only used to place Samsung's signed DSP image for the
+          hypervisor's signature check, which opens the audio stage-2 memory
+          protection; the DSP cores are not started.
+
+  reg-names:
+    minItems: 3
+    items:
+      - const: sfr
+      - const: sysreg
+      - const: timer
+      - const: sram
+
+  clocks:
+    items:
+      - description: AUDIF clock, the reference of the UAIF bit clocks
+      - description: ABOX bus clock (DIV_CLK_AUD_NOC)
+      - description: ABOX counter clock (DIV_CLK_AUD_CNT)
+
+  clock-names:
+    items:
+      - const: audif
+      - const: bus
+      - const: cnt
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+  samsung,pmu-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The PMU, for the ABOX option (silent reset) and the audio pad retention
+      release.
+
+  samsung,abox-gic:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The interrupt controller in front of the ABOX DSP cores and the AP,
+      through which the DMA engines' interrupts reach the AP.
+
+  dma-ranges: true
+
+  ranges: true
+
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 1
+
+patternProperties:
+  "^dma@[0-9a-f]+$":
+    type: object
+    description: One RDMA or WDMA engine, used as an ASoC platform component.
+    additionalProperties: false
+
+    properties:
+      compatible:
+        enum:
+          - samsung,exynos2200-abox-rdma
+          - samsung,exynos2200-abox-wdma
+
+      reg:
+        maxItems: 1
+
+      "#sound-dai-cells":
+        const: 0
+
+      sound-name-prefix: true
+
+    required:
+      - compatible
+      - reg
+
+  "^dai@[0-9a-f]+$":
+    type: object
+    description: One UAIF serial audio port, used as an ASoC CPU DAI.
+    $ref: dai-common.yaml#
+    unevaluatedProperties: false
+
+    properties:
+      compatible:
+        const: samsung,exynos2200-abox-uaif
+
+      reg:
+        maxItems: 1
+
+      clocks:
+        items:
+          - description: Bit clock divider (DIV_CLK_AUD_UAIFn)
+          - description: Bit clock gate (ABOX BCLK_UAIFn)
+          - description: Bit clock source mux (MUX_CLK_AUD_UAIFn)
+
+      clock-names:
+        items:
+          - const: bclk
+          - const: bclk_gate
+          - const: mux
+
+      samsung,abox-dma:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description:
+          The RDMA (playback) or WDMA (capture) engine of the port's fixed
+          route.
+
+      port:
+        $ref: audio-graph-port.yaml#
+        unevaluatedProperties: false
+
+      pinctrl-0: true
+      pinctrl-1: true
+
+      pinctrl-names:
+        description:
+          The pads of a port that drives external pins, selected by the
+          driver while the port runs and after it stops. A port connected
+          inside the SoC has none.
+        items:
+          - const: active
+          - const: idle
+
+      "#sound-dai-cells":
+        const: 0
+
+    required:
+      - compatible
+      - reg
+      - clocks
+      - clock-names
+      - samsung,abox-dma
+      - "#sound-dai-cells"
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - power-domains
+  - samsung,pmu-syscon
+  - "#address-cells"
+  - "#size-cells"
+  - ranges
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/samsung,exynos2200-cmu.h>
+
+    abox@18c50000 {
+        compatible = "samsung,exynos2200-abox";
+        reg = <0x18c50000 0x40000>,
+              <0x18c10000 0x10000>,
+              <0x18ce0000 0x10000>;
+        reg-names = "sfr", "sysreg", "timer";
+        clocks = <&cmu_aud CLK_MOUT_AUD_AUDIF0_USER>,
+                 <&cmu_aud CLK_DOUT_AUD_NOC>,
+                 <&cmu_aud CLK_DOUT_AUD_CNT>;
+        clock-names = "audif", "bus", "cnt";
+        power-domains = <&pd_aud>;
+        samsung,pmu-syscon = <&pmu_system_controller>;
+        samsung,abox-gic = <&abox_gic>;
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+        dma-ranges;
+
+        abox_rdma0: dma@18c51000 {
+            compatible = "samsung,exynos2200-abox-rdma";
+            reg = <0x18c51000 0x100>;
+            #sound-dai-cells = <0>;
+        };
+
+        dai@18c50c20 {
+            compatible = "samsung,exynos2200-abox-uaif";
+            reg = <0x18c50c20 0x20>;
+            clocks = <&cmu_aud CLK_DOUT_AUD_UAIF1>,
+                     <&cmu_aud CLK_GOUT_AUD_ABOX_BCLK_UAIF1>,
+                     <&cmu_aud CLK_MOUT_AUD_UAIF1>;
+            clock-names = "bclk", "bclk_gate", "mux";
+            samsung,abox-dma = <&abox_rdma0>;
+            pinctrl-0 = <&aud_i2s1_bus>;
+            pinctrl-1 = <&aud_i2s1_idle>;
+            pinctrl-names = "active", "idle";
+            #sound-dai-cells = <0>;
+        };
+    };

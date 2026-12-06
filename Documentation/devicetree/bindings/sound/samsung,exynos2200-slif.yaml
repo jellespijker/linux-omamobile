@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/samsung,exynos2200-slif.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos2200 Serial LIF digital microphone interface
+
+maintainers:
+  - Jelle Spijker <spijker.jelle@gmail.com>
+
+description: |
+  The Serial LIF takes up to three PDM microphones through the VTS block's
+  pads, decimates them in three DMIC_AUD blocks and sends the samples to an
+  ABOX UAIF port as TDM, as clock and frame master. It is a codec with one
+  DAI. It sits in the AUD power domain but its microphone clocks and pads
+  are in the VTS domain, so it needs both.
+
+properties:
+  compatible:
+    const: samsung,exynos2200-slif
+
+  reg:
+    items:
+      - description: Serial LIF registers
+      - description: DMIC_AUD0 decimator
+      - description: DMIC_AUD1 decimator
+      - description: DMIC_AUD2 decimator
+
+  reg-names:
+    items:
+      - const: sfr
+      - const: dmic_aud0
+      - const: dmic_aud1
+      - const: dmic_aud2
+
+  clocks:
+    items:
+      - description: VTS DMIC source (MUX_CLKCMU_VTS_DMIC_USER, CMU_VTS)
+      - description: AUD DMIC0 input mux (MUX_CLKVTS_AUD_DMIC0_USER, CMU_AUD)
+      - description: AUD DMIC1 input mux (MUX_CLKVTS_AUD_DMIC1_USER, CMU_AUD)
+      - description: VTS DMIC pad mux (MUX_CLK_VTS_DMIC_PAD, CMU_VTS)
+      - description: VTS AUD DMIC divider (DIV_CLKVTS_AUD_DMIC0, CMU_VTS)
+      - description: VTS AUD DMIC second divider (DIV_CLKVTS_AUD_DMIC1, CMU_VTS)
+      - description: Serial LIF mux (MUX_CLK_AUD_SERIAL_LIF, CMU_AUD)
+      - description: Serial LIF divider (DIV_CLK_AUD_SERIAL_LIF, CMU_AUD)
+
+  clock-names:
+    items:
+      - const: clk_slif_src
+      - const: mux_dmic_aud0
+      - const: mux_dmic_aud1
+      - const: mux_dmic_aud
+      - const: dmic_aud
+      - const: dmic_aud_div2
+      - const: mux_serial_lif
+      - const: serial_lif
+
+  power-domains:
+    items:
+      - description: AUD domain (the Serial LIF and its decimators)
+      - description: VTS domain (the microphone clocks and pads)
+
+  power-domain-names:
+    items:
+      - const: aud
+      - const: vts
+
+  micbias-supply:
+    description: Supply of the microphones' bias.
+
+  pinctrl-0: true
+
+  pinctrl-names:
+    description:
+      The microphone clock and data pads, selected by the driver while it
+      captures. There is no default state, so nothing touches the pads at
+      probe.
+    items:
+      - const: active
+
+  "#sound-dai-cells":
+    const: 0
+
+  port:
+    $ref: audio-graph-port.yaml#
+    unevaluatedProperties: false
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - power-domains
+  - power-domain-names
+  - "#sound-dai-cells"
+
+allOf:
+  - $ref: dai-common.yaml#
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/samsung,exynos2200-cmu.h>
+
+    codec@18f50000 {
+        compatible = "samsung,exynos2200-slif";
+        reg = <0x18f50000 0x400>,
+              <0x18f60000 0x20>,
+              <0x18f70000 0x20>,
+              <0x18f80000 0x20>;
+        reg-names = "sfr", "dmic_aud0", "dmic_aud1", "dmic_aud2";
+        clocks = <&cmu_vts CLK_MOUT_CLKCMU_VTS_DMIC_USER>,
+                 <&cmu_aud CLK_MOUT_AUD_DMIC0_USER>,
+                 <&cmu_aud CLK_MOUT_AUD_DMIC1_USER>,
+                 <&cmu_vts CLK_MOUT_CLKVTS_DMIC_PAD>,
+                 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC0>,
+                 <&cmu_vts CLK_DOUT_CLKVTS_AUD_DMIC1>,
+                 <&cmu_aud CLK_MOUT_AUD_SERIAL_LIF>,
+                 <&cmu_aud CLK_DOUT_AUD_SERIAL_LIF>;
+        clock-names = "clk_slif_src", "mux_dmic_aud0", "mux_dmic_aud1",
+                      "mux_dmic_aud", "dmic_aud", "dmic_aud_div2",
+                      "mux_serial_lif", "serial_lif";
+        power-domains = <&pd_aud>, <&pd_vts>;
+        power-domain-names = "aud", "vts";
+        micbias-supply = <&ldo26m_reg>;
+        pinctrl-0 = <&dmic_bus_clk0>, <&dmic_pdm0_bus>;
+        pinctrl-names = "active";
+        #sound-dai-cells = <0>;
+    };
