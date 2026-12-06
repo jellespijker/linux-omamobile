@@ -5,9 +5,16 @@
  *
  * Purpose: run the stock CP firmware far enough that the CP is ONLINE, so
  * that the GNSS core (Kepler) can be granted the shared S5520 RF chip. No
- * IPC client, no RFS, no data path: the CP is booted and then left alone,
- * with its radio off (it boots with the radio off and only the RIL can turn
- * it on, which this driver gives no channel for).
+ * IPC client, no RFS, no data path.
+ *
+ * Radio: after INIT_END this CP switches its radio on by itself (it reports
+ * PWR_PHONE_STATE "on" in an IPC notification, while cp2ap rat_mode stays
+ * 0). With lpm_at_online the driver therefore sends exactly one IPC
+ * message once the CP is ONLINE, PWR_PHONE_STATE EXEC LPM (what the stock
+ * RIL sends for airplane mode), and requires the CP to report LPM within
+ * lpm_timeout seconds; otherwise, or if the CP later reports its radio on,
+ * the CP is reset. The IPC ring is only read, never consumed, exactly as
+ * before (its read pointer is never written).
  *
  * This is a reduced port of the vendor CP interface (cpif "CPIF-20240119R1",
  * drivers/soc/samsung/cpif/ in the SM-S901B kernel source) plus the part of
@@ -324,6 +331,14 @@ static bool poweroff_at_shutdown = true;
 module_param(poweroff_at_shutdown, bool, 0444);
 MODULE_PARM_DESC(poweroff_at_shutdown, "Reset the CP at reboot/shutdown, as stock's power_off_cp()");
 
+static bool lpm_at_online = true;
+module_param(lpm_at_online, bool, 0444);
+MODULE_PARM_DESC(lpm_at_online, "At ONLINE send PWR_PHONE_STATE LPM (radio off) once and reset the CP unless it reports LPM (needs init_end=1)");
+
+static unsigned int lpm_timeout = 10;
+module_param(lpm_timeout, uint, 0444);
+MODULE_PARM_DESC(lpm_timeout, "Seconds to wait for the CP to report LPM after the request");
+
 struct cp_dev {
 	struct device *dev;
 	struct regmap *pmu;
@@ -359,6 +374,15 @@ struct cp_dev {
 	unsigned int n_wdt;
 	u32 cp_caps[2];
 	u32 udl_resp[2];
+
+	/* the radio-off request and what the CP reports (IPC ring 235) */
+	bool lpm_sent;
+	bool lpm_ok;
+	bool ipc_full_logged;
+	u16 lpm_idx;			/* DL slots before the request */
+	u16 lpm_ok_idx;			/* DL slot of the confirming report */
+	int radio_state;		/* last PWR_PHONE_STATE byte, -1 none */
+	int lpm_gen_code;		/* GEN_PHONE_RES code for it, -1 none */
 	s64 smc_ret[5];			/* re_init, toc, vss, main, ext_baaw */
 };
 
@@ -852,6 +876,177 @@ static void cp_cmd_work(struct work_struct *work)
 
 static void cp_power_off(struct cp_dev *cp, const char *why);
 
+/* ---- radio off: PWR_PHONE_STATE LPM on IPC ring 235 ---------------------- */
+
+#define SBD_IPC0_ID		1	/* cp_sbd_links[1], channel 235 */
+#define SBD_RPWP		(IPC_SBD_DESC + sizeof(struct cp_sbd_global_desc))
+#define SBD_RP(id, dir)		(SBD_RPWP + 2 * ((2 * (dir)) * SBD_NUM_CH + (id)))
+#define SBD_WP(id, dir)		(SBD_RPWP + 2 * ((2 * (dir) + 1) * SBD_NUM_CH + (id)))
+#define SBD_UL			0
+#define SBD_DL			1
+#define MASK_SEND_DATA		0x0001
+#define LPM_MSEQ		0x01
+
+/* the CP's radio state byte as stock rild reads it (IpcRxPwrState) */
+static bool pwr_state_on(int state)
+{
+	return state >= 2 && state <= 4;
+}
+
+/* buff_pos_array of ring (id, dir); its buff_len_array follows it */
+static u32 cp_sbd_cells(unsigned int id, unsigned int dir)
+{
+	u32 cell = SBD_RPWP + 2 * 2 * 2 * SBD_NUM_CH;
+	unsigned int i;
+
+	for (i = 0; i < id; i++)
+		cell += 8 * (cp_sbd_links[i][1] + cp_sbd_links[i][3]);
+	if (dir == SBD_DL)
+		cell += 8 * cp_sbd_links[id][1];
+	return cell;
+}
+
+/*
+ * Read, without consuming, every IPC message the CP has queued on ring 235
+ * and pick out PWR_PHONE_STATE reports (group 0x01 index 0x07, NOTI or
+ * RESP; the state byte follows the 7-byte IPC header) and the generic
+ * answer to our request (GEN 0x80 0x01 with aseq LPM_MSEQ). Positions are
+ * counted from the read pointer, which this driver never moves, so they
+ * only grow. Returns the number of queued messages.
+ */
+static unsigned int cp_ipc0_scan(struct cp_dev *cp, int *state, int *state_pos,
+				 int *gen_code)
+{
+	u32 qlen = cp_sbd_links[SBD_IPC0_ID][3];
+	u32 cells = cp_sbd_cells(SBD_IPC0_ID, SBD_DL);
+	u16 rp = readw(cp->ipc + SBD_RP(SBD_IPC0_ID, SBD_DL));
+	u16 wp = readw(cp->ipc + SBD_WP(SBD_IPC0_ID, SBD_DL));
+	unsigned int n = 0, i;
+
+	*state = -1;
+	*state_pos = -1;
+	if (rp >= qlen || wp >= qlen)
+		return 0;
+	/* the CP's slot contents before its write pointer */
+	rmb();
+	for (i = rp; i != wp; i = (i + 1) % qlen, n++) {
+		u32 pos = ipc_rd(cp, cells + 4 * i);
+		u32 len = ipc_rd(cp, cells + 4 * (qlen + i)) & 0xffff;
+		u8 b[16];
+
+		if (pos < IPC_SBD_BUFF || pos + sizeof(b) > IPC_BOOTLOG ||
+		    len < SIPC5_HDR_LEN + 8)
+			continue;
+		memcpy_fromio(b, cp->ipc + pos, sizeof(b));
+		/* SIPC5 header: start, channel 235; IPC header from byte 4 */
+		if ((b[0] & SIPC5_START) != SIPC5_START ||
+		    b[1] != cp_sbd_links[SBD_IPC0_ID][0])
+			continue;
+		if (b[8] == 0x01 && b[9] == 0x07 && (b[10] == 3 || b[10] == 2)) {
+			*state = b[11];
+			*state_pos = n;
+		} else if (b[8] == 0x80 && b[9] == 0x01 && b[7] == LPM_MSEQ &&
+			   len >= SIPC5_HDR_LEN + 12 && b[11] == 0x01 &&
+			   b[12] == 0x07) {
+			*gen_code = get_unaligned_le16(b + 14);
+		}
+	}
+	return n;
+}
+
+/* sbd_pio_tx() of one frame on ring 235, then the data interrupt */
+static int cp_send_lpm(struct cp_dev *cp)
+{
+	/* IPC: len 9, mseq, aseq 0, PWR 0x0107, EXEC, LPM 0x0001 */
+	static const u8 msg[] = { 0x09, 0x00, LPM_MSEQ, 0x00, 0x01, 0x07, 0x01,
+				  0x01, 0x00 };
+	u32 qlen = cp_sbd_links[SBD_IPC0_ID][1];
+	u32 cells = cp_sbd_cells(SBD_IPC0_ID, SBD_UL);
+	u16 rp = readw(cp->ipc + SBD_RP(SBD_IPC0_ID, SBD_UL));
+	u16 wp = readw(cp->ipc + SBD_WP(SBD_IPC0_ID, SBD_UL));
+	u8 hdr[SIPC5_HDR_LEN];
+	u32 pos;
+
+	if (rp >= qlen || wp >= qlen || (wp + 1) % qlen == rp)
+		return -EIO;
+	pos = ipc_rd(cp, cells + 4 * wp);
+	if (pos < IPC_SBD_BUFF ||
+	    pos + cp_sbd_links[SBD_IPC0_ID][2] > IPC_BOOTLOG)
+		return -EIO;
+	hdr[0] = SIPC5_START;
+	hdr[1] = cp_sbd_links[SBD_IPC0_ID][0];
+	put_unaligned_le16(sizeof(hdr) + sizeof(msg), hdr + 2);
+	memcpy_toio(cp->ipc + pos, hdr, sizeof(hdr));
+	memcpy_toio(cp->ipc + pos + sizeof(hdr), msg, sizeof(msg));
+	ipc_wr(cp, cells + 4 * (qlen + wp), sizeof(hdr) + sizeof(msg));
+	/* the slot and its length before the write pointer */
+	wmb();
+	writew((wp + 1) % qlen, cp->ipc + SBD_WP(SBD_IPC0_ID, SBD_UL));
+	/* the write pointer before the message word that announces it */
+	wmb();
+	writel(MASK_INT_VALID | MASK_SEND_DATA, cp->ipc + IPC_AP2CP_MSG);
+	/* the message word before the mailbox interrupt, as cp_send_cmd() */
+	wmb();
+	cp_mbox_send(cp, INT_AP2CP_MSG);
+	return 0;
+}
+
+/* Called with cp->lock held, right after ONLINE. Fails closed. */
+static int cp_radio_off(struct cp_dev *cp)
+{
+	int state, pos, gen = -1;
+	unsigned int n, waited;
+	int err;
+
+	if (!init_end) {
+		dev_err(cp->dev, "lpm_at_online needs init_end=1: resetting the CP\n");
+		cp_power_off(cp, "radio off impossible without INIT_END");
+		return -EINVAL;
+	}
+	n = cp_ipc0_scan(cp, &state, &pos, &gen);
+	cp->radio_state = state;
+	dev_info(cp->dev, "IPC ring 235: %u messages queued, radio state %d before the request\n",
+		 n, state);
+	if (n + 1 >= cp_sbd_links[SBD_IPC0_ID][3]) {
+		dev_err(cp->dev, "RADIO: IPC ring 235 already full, the answer would not be seen: resetting the CP\n");
+		cp_power_off(cp, "radio state not observable");
+		return -EIO;
+	}
+	cp->lpm_idx = n;
+	err = cp_send_lpm(cp);
+	if (err) {
+		dev_err(cp->dev, "RADIO: LPM request not sent (%d): resetting the CP\n", err);
+		cp_power_off(cp, "LPM request not sent");
+		return err;
+	}
+	cp->lpm_sent = true;
+	dev_info(cp->dev, "PWR_PHONE_STATE LPM -> CP\n");
+
+	for (waited = 0; waited < lpm_timeout * 10; waited++) {
+		msleep(100);
+		if (cp->stage != CP_ONLINE)
+			return -EIO;
+		n = cp_ipc0_scan(cp, &state, &pos, &gen);
+		cp->lpm_gen_code = gen;
+		if (pos >= cp->lpm_idx) {
+			cp->radio_state = state;
+			if (!pwr_state_on(state)) {
+				cp->lpm_ok = true;
+				cp->lpm_ok_idx = pos;
+				dev_info(cp->dev, "radio_state LPM confirmed by the CP (state %#x, %u ms, answer %#x)\n",
+					 state, (waited + 1) * 100, gen);
+				return 0;
+			}
+		}
+		if (n + 1 >= cp_sbd_links[SBD_IPC0_ID][3])
+			break;
+	}
+	dev_err(cp->dev, "RADIO: LPM not confirmed within %u s (last state %d, answer %#x, %u messages): resetting the CP\n",
+		lpm_timeout, cp->radio_state, gen, n);
+	cp_power_off(cp, "LPM not confirmed");
+	return -ETIMEDOUT;
+}
+
 /* Reset the CP if it ever reports an active radio access technology. */
 static void cp_guard_work(struct work_struct *work)
 {
@@ -861,6 +1056,27 @@ static void cp_guard_work(struct work_struct *work)
 
 	if (cp->stage != CP_ONLINE)
 		return;
+	if (cp->lpm_ok) {
+		int state, pos, gen = -1;
+		unsigned int n = cp_ipc0_scan(cp, &state, &pos, &gen);
+
+		if (pos > cp->lpm_ok_idx && state != cp->radio_state) {
+			cp->radio_state = state;
+			dev_info(cp->dev, "CP reports radio state %#x\n", state);
+		}
+		if (pos > cp->lpm_ok_idx && pwr_state_on(state)) {
+			dev_err(cp->dev, "RADIO: CP reports its radio ON (state %#x) after LPM: resetting the CP\n",
+				state);
+			mutex_lock(&cp->lock);
+			cp_power_off(cp, "radio on after LPM");
+			mutex_unlock(&cp->lock);
+			return;
+		}
+		if (n + 1 >= cp_sbd_links[SBD_IPC0_ID][3] && !cp->ipc_full_logged) {
+			cp->ipc_full_logged = true;
+			dev_warn(cp->dev, "IPC ring 235 full: later radio-state reports are not visible (rat_mode guard only)\n");
+		}
+	}
 	if (FIELD_GET(SBI_RAT_MODE, st)) {
 		dev_err(cp->dev, "CP reports rat_mode %lu (cp2ap %#x)%s\n",
 			FIELD_GET(SBI_RAT_MODE, st), st,
@@ -1161,6 +1377,11 @@ static int cp_stage_online(struct cp_dev *cp)
 	if (allow_sleep && !enable_irq_wake(cp->irq_mbox))
 		cp->irq_wake_on = true;
 	dev_info(cp->dev, "CP ONLINE (cp2ap %#x)\n", ipc_rd(cp, IPC_CP2AP_STATUS));
+	if (lpm_at_online) {
+		err = cp_radio_off(cp);
+		if (err)
+			return err;
+	}
 	schedule_delayed_work(&cp->guard_work, HZ);
 	return 0;
 }
@@ -1280,6 +1501,12 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			   cp->n_cmd[CMD_INIT_START], cp->n_cmd[CMD_PHONE_START],
 			   cp->n_cmd[CMD_CRASH_RESET] + cp->n_cmd[CMD_CRASH_EXIT],
 			   cp->cp_caps[0], cp->cp_caps[1]);
+	n += sysfs_emit_at(buf, n,
+			   "radio_state %s (state %d, lpm sent %d confirmed %d, answer %d)\n",
+			   cp->radio_state < 0 ? "unknown" :
+			   pwr_state_on(cp->radio_state) ? "ON" : "LPM",
+			   cp->radio_state, cp->lpm_sent, cp->lpm_ok,
+			   cp->lpm_gen_code);
 	if (cp->stage < CP_ONLINE && cp->stage != CP_CRASHED)
 		return n;
 	for (i = 0; i < SBD_NUM_CH; i++) {
@@ -1400,6 +1627,8 @@ static int cp_probe(struct platform_device *pdev)
 	INIT_WORK(&cp->cmd_work, cp_cmd_work);
 	INIT_DELAYED_WORK(&cp->guard_work, cp_guard_work);
 	cp->stage = CP_OFF;
+	cp->radio_state = -1;
+	cp->lpm_gen_code = -1;
 	platform_set_drvdata(pdev, cp);
 
 	cp->pmu = syscon_regmap_lookup_by_phandle(dev->of_node,
