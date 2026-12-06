@@ -335,9 +335,13 @@ static bool lpm_at_online = true;
 module_param(lpm_at_online, bool, 0444);
 MODULE_PARM_DESC(lpm_at_online, "At ONLINE send PWR_PHONE_STATE LPM (radio off) once and reset the CP unless it reports LPM (needs init_end=1)");
 
-static unsigned int lpm_timeout = 10;
+static unsigned int lpm_timeout = 15;
 module_param(lpm_timeout, uint, 0444);
 MODULE_PARM_DESC(lpm_timeout, "Seconds to wait for the CP to report LPM after the request");
+
+static unsigned int lpm_ready_timeout = 60;
+module_param(lpm_ready_timeout, uint, 0444);
+MODULE_PARM_DESC(lpm_ready_timeout, "Seconds to wait after INIT_END for the CP's IPC to come up (cp_active and PWR_PHONE_PWR_UP or a radio-state report) before the LPM request");
 
 struct cp_dev {
 	struct device *dev;
@@ -915,7 +919,7 @@ static u32 cp_sbd_cells(unsigned int id, unsigned int dir)
  * only grow. Returns the number of queued messages.
  */
 static unsigned int cp_ipc0_scan(struct cp_dev *cp, int *state, int *state_pos,
-				 int *gen_code)
+				 int *gen_code, bool *pwr_up)
 {
 	u32 qlen = cp_sbd_links[SBD_IPC0_ID][3];
 	u32 cells = cp_sbd_cells(SBD_IPC0_ID, SBD_DL);
@@ -925,6 +929,7 @@ static unsigned int cp_ipc0_scan(struct cp_dev *cp, int *state, int *state_pos,
 
 	*state = -1;
 	*state_pos = -1;
+	*pwr_up = false;
 	if (rp >= qlen || wp >= qlen)
 		return 0;
 	/* the CP's slot contents before its write pointer */
@@ -942,7 +947,10 @@ static unsigned int cp_ipc0_scan(struct cp_dev *cp, int *state, int *state_pos,
 		if ((b[0] & SIPC5_START) != SIPC5_START ||
 		    b[1] != cp_sbd_links[SBD_IPC0_ID][0])
 			continue;
-		if (b[8] == 0x01 && b[9] == 0x07 && (b[10] == 3 || b[10] == 2)) {
+		if (b[8] == 0x01 && b[9] == 0x01) {
+			*pwr_up = true;		/* PWR_PHONE_PWR_UP */
+		} else if (b[8] == 0x01 && b[9] == 0x07 &&
+			   (b[10] == 3 || b[10] == 2)) {
 			*state = b[11];
 			*state_pos = n;
 		} else if (b[8] == 0x80 && b[9] == 0x01 && b[7] == LPM_MSEQ &&
@@ -991,11 +999,28 @@ static int cp_send_lpm(struct cp_dev *cp)
 	return 0;
 }
 
-/* Called with cp->lock held, right after ONLINE. Fails closed. */
+static void cp_ul_ptrs(struct cp_dev *cp, u16 *rp, u16 *wp)
+{
+	*rp = readw(cp->ipc + SBD_RP(SBD_IPC0_ID, SBD_UL));
+	*wp = readw(cp->ipc + SBD_WP(SBD_IPC0_ID, SBD_UL));
+}
+
+/*
+ * Called with cp->lock held, right after ONLINE (INIT_END already sent).
+ * Stock never writes IPC before INIT_END is done and waits 150 ms after a
+ * new one (ipc_io_device.c INIT_END_WAIT_MS); the RIL's first messages go
+ * out once the CP's IPC is up. So: wait for cp_active and for the CP's
+ * first power message (PWR_PHONE_PWR_UP, or a radio-state report), then
+ * send LPM, then require a radio-state report that is not "on".
+ * Every failure resets the CP.
+ */
 static int cp_radio_off(struct cp_dev *cp)
 {
+	u32 qlen = cp_sbd_links[SBD_IPC0_ID][3];
 	int state, pos, gen = -1;
-	unsigned int n, waited;
+	unsigned int n = 0, t;
+	u16 ul_rp, ul_wp, sent_wp;
+	bool pwr_up = false, active = false, consumed = false;
 	int err;
 
 	if (!init_end) {
@@ -1003,30 +1028,62 @@ static int cp_radio_off(struct cp_dev *cp)
 		cp_power_off(cp, "radio off impossible without INIT_END");
 		return -EINVAL;
 	}
-	n = cp_ipc0_scan(cp, &state, &pos, &gen);
-	cp->radio_state = state;
-	dev_info(cp->dev, "IPC ring 235: %u messages queued, radio state %d before the request\n",
-		 n, state);
-	if (n + 1 >= cp_sbd_links[SBD_IPC0_ID][3]) {
-		dev_err(cp->dev, "RADIO: IPC ring 235 already full, the answer would not be seen: resetting the CP\n");
+	msleep(150);
+
+	/* 1. the CP's IPC is up */
+	for (t = 0; t < lpm_ready_timeout * 10; t++) {
+		if (cp->stage != CP_ONLINE)
+			return -EIO;
+		active = FIELD_GET(SBI_LTE_ACTIVE, ipc_rd(cp, IPC_CP2AP_STATUS));
+		n = cp_ipc0_scan(cp, &state, &pos, &gen, &pwr_up);
+		cp->radio_state = state;
+		if (active && (pwr_up || state >= 0))
+			break;
+		if (n + 2 >= qlen)
+			break;
+		msleep(100);
+	}
+	dev_info(cp->dev, "IPC ring 235 after %u ms: %u messages, cp_active %d, PWR_UP %d, radio state %d\n",
+		 150 + t * 100, n, active, pwr_up, state);
+	if (!active || !(pwr_up || state >= 0)) {
+		dev_err(cp->dev, "RADIO: the CP's IPC did not come up within %u s: resetting the CP\n",
+			lpm_ready_timeout);
+		cp_power_off(cp, "CP IPC not up");
+		return -ETIMEDOUT;
+	}
+	if (n + 2 >= qlen) {
+		dev_err(cp->dev, "RADIO: IPC ring 235 nearly full, the answer would not be seen: resetting the CP\n");
 		cp_power_off(cp, "radio state not observable");
 		return -EIO;
 	}
+
+	/* 2. the request */
 	cp->lpm_idx = n;
+	cp_ul_ptrs(cp, &ul_rp, &ul_wp);
 	err = cp_send_lpm(cp);
 	if (err) {
-		dev_err(cp->dev, "RADIO: LPM request not sent (%d): resetting the CP\n", err);
+		dev_err(cp->dev, "RADIO: LPM request not sent (%d, UL rp %u wp %u): resetting the CP\n",
+			err, ul_rp, ul_wp);
 		cp_power_off(cp, "LPM request not sent");
 		return err;
 	}
 	cp->lpm_sent = true;
-	dev_info(cp->dev, "PWR_PHONE_STATE LPM -> CP\n");
+	sent_wp = (ul_wp + 1) % cp_sbd_links[SBD_IPC0_ID][1];
+	dev_info(cp->dev, "PWR_PHONE_STATE LPM -> CP (UL rp %u wp %u -> %u)\n",
+		 ul_rp, ul_wp, sent_wp);
 
-	for (waited = 0; waited < lpm_timeout * 10; waited++) {
+	/* 3. the CP takes the frame and reports LPM */
+	for (t = 0; t < lpm_timeout * 10; t++) {
 		msleep(100);
 		if (cp->stage != CP_ONLINE)
 			return -EIO;
-		n = cp_ipc0_scan(cp, &state, &pos, &gen);
+		cp_ul_ptrs(cp, &ul_rp, &ul_wp);
+		if (!consumed && ul_rp == sent_wp) {
+			consumed = true;
+			dev_info(cp->dev, "LPM frame taken by the CP after %u ms (UL rp %u)\n",
+				 (t + 1) * 100, ul_rp);
+		}
+		n = cp_ipc0_scan(cp, &state, &pos, &gen, &pwr_up);
 		cp->lpm_gen_code = gen;
 		if (pos >= cp->lpm_idx) {
 			cp->radio_state = state;
@@ -1034,15 +1091,16 @@ static int cp_radio_off(struct cp_dev *cp)
 				cp->lpm_ok = true;
 				cp->lpm_ok_idx = pos;
 				dev_info(cp->dev, "radio_state LPM confirmed by the CP (state %#x, %u ms, answer %#x)\n",
-					 state, (waited + 1) * 100, gen);
+					 state, (t + 1) * 100, gen);
 				return 0;
 			}
 		}
-		if (n + 1 >= cp_sbd_links[SBD_IPC0_ID][3])
+		if (n + 1 >= qlen)
 			break;
 	}
-	dev_err(cp->dev, "RADIO: LPM not confirmed within %u s (last state %d, answer %#x, %u messages): resetting the CP\n",
-		lpm_timeout, cp->radio_state, gen, n);
+	dev_err(cp->dev, "RADIO: LPM not confirmed within %u s (last state %d, answer %#x, %u messages, UL rp %u wp %u, frame %s): resetting the CP\n",
+		lpm_timeout, cp->radio_state, gen, n, ul_rp, ul_wp,
+		consumed ? "taken" : "NOT taken");
 	cp_power_off(cp, "LPM not confirmed");
 	return -ETIMEDOUT;
 }
@@ -1058,7 +1116,8 @@ static void cp_guard_work(struct work_struct *work)
 		return;
 	if (cp->lpm_ok) {
 		int state, pos, gen = -1;
-		unsigned int n = cp_ipc0_scan(cp, &state, &pos, &gen);
+		bool pwr_up;
+		unsigned int n = cp_ipc0_scan(cp, &state, &pos, &gen, &pwr_up);
 
 		if (pos > cp->lpm_ok_idx && state != cp->radio_state) {
 			cp->radio_state = state;
