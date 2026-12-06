@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/backlight/samsung,r0s-s6e3fac-backlight.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung S6E3FAC panel brightness on a bootloader-initialised Galaxy S22 display
+
+maintainers:
+  - Jelle Spijker <spijker.jelle@gmail.com>
+
+description: |
+  On the Samsung Galaxy S22 (SM-S901B, r0s, Exynos 2200) the bootloader
+  leaves DECON0 and DSIM0 running in command mode with DSC, and the kernel
+  shows its framebuffer through simple-framebuffer. This node gives one
+  driver the DSIM0 command path to the S6E3FAC panel: it sends DCS
+  brightness, display off/on and refresh-rate commands while DECON0's
+  hardware trigger is paused, and exposes them as a backlight device. The
+  two register ranges are claimed, so no other driver may use DECON0's main
+  block or DSIM0's link block while it is bound. Not for a display a
+  DECON/DSIM driver initialises itself.
+
+properties:
+  compatible:
+    const: samsung,r0s-s6e3fac-backlight
+
+  reg:
+    items:
+      - description: DECON0 main block
+      - description: DSIM0 link block
+
+  reg-names:
+    items:
+      - const: decon
+      - const: dsim
+
+required:
+  - compatible
+  - reg
+  - reg-names
+
+additionalProperties: false
+
+examples:
+  - |
+    backlight@19f00000 {
+        compatible = "samsung,r0s-s6e3fac-backlight";
+        reg = <0x19f00000 0x10000>, <0x19eb0000 0x300>;
+        reg-names = "decon", "dsim";
+    };
