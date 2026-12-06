@@ -264,7 +264,25 @@ struct gs201_pcie_soc_data {
 	u8 aux_clk_freq;
 	u8 cpl_timeout;
 	u16 device_id;
+	/* keep the root port in D0 through system and runtime PM */
+	bool root_port_no_d3;
 };
+
+/*
+ * On arm64 every PCIe root port counts as D3-capable
+ * (pci_bridge_d3_possible()), so the PCI core puts the root port into D3hot
+ * in the noirq phase of a system suspend (pci_pm_suspend_noirq() ->
+ * pci_prepare_to_sleep()), also when the Wi-Fi function below it has no
+ * driver and stays in D0. Nothing in this wrapper is set up for that: no
+ * PME_Turn_Off, no L2 handling, and the vendor driver never lets the core
+ * do it (its own suspend_noirq). On Exynos 2200 the first system sleep that
+ * reached the noirq phase (pm_test=platform) hung. Keep the root port in
+ * D0; the link stays up through suspend-to-idle, as the power domain does.
+ */
+static bool root_port_d3;
+module_param(root_port_d3, bool, 0444);
+MODULE_PARM_DESC(root_port_d3,
+		 "Let the PCI core put the root port into D3hot (system sleep, runtime PM); default off on Exynos 2200");
 
 struct gs201_pcie {
 	struct dw_pcie pci;
@@ -1724,6 +1742,18 @@ static int gs201_pcie_probe(struct platform_device *pdev)
 
 	gs201_pcie_check_iocc(gp, "after enumeration");
 
+	if (gp->data->root_port_no_d3 && !root_port_d3 && pci->pp.bridge) {
+		struct pci_dev *rp = pci_get_slot(pci->pp.bridge->bus,
+						  PCI_DEVFN(0, 0));
+
+		if (rp) {
+			rp->dev_flags |= PCI_DEV_FLAGS_NO_D3;
+			rp->bridge_d3 = false;
+			pci_info(rp, "kept in D0 (no D3hot for the root port)\n");
+			pci_dev_put(rp);
+		}
+	}
+
 	return 0;
 }
 
@@ -1859,6 +1889,7 @@ static const struct gs201_pcie_soc_data exynos2200_pcie_data = {
 	.aux_clk_freq = GS201_DBI_AUX_CLK_FREQ_E2200,
 	.cpl_timeout = 0x2,
 	.device_id = GS201_PCIE_DEVICE_ID_E2200,
+	.root_port_no_d3 = true,
 };
 
 static const struct of_device_id gs201_pcie_of_match[] = {
