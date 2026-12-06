@@ -23,6 +23,7 @@ properties:
           - sensortek,stk3310
           - sensortek,stk3311
           - sensortek,stk3335
+          - sensortek,stk33915
       - items:
           - enum:
               - sensortek,stk3013
@@ -35,6 +36,11 @@ properties:
     maxItems: 1
 
   proximity-near-level: true
+
+  vled-supply:
+    description:
+      Supply, or supply switch, of the IR LED that the proximity sensor
+      drives. Kept on while the device is bound.
 
 required:
   - compatible
