@@ -1562,12 +1562,21 @@ static irqreturn_t gs201_csis_link_irq(int irq, void *data)
 		unsigned long b0 = src0 & CSIS_INT0_ERRORS;
 		unsigned long b1 = src1 & CSIS_INT1_ERRORS;
 
-		csis->stats.link_errors++;
-		csis->stats.last_link_err = src0 | (src1 & CSIS_INT1_ERRORS) << 24;
+		/*
+		 * The source register latches every error, masked or not, and
+		 * comes along with the frame interrupts: per-bit counts for
+		 * all of them, link_errors only for those int0_mask enables
+		 * (not ERR_WRONG_CONFIG by default, which a sensor's data on a
+		 * virtual channel no link channel takes sets every frame).
+		 */
 		for_each_set_bit(bit, &b0, 32)
 			csis->stats.int0_bits[bit]++;
 		for_each_set_bit(bit, &b1, 8)
 			csis->stats.int1_bits[bit]++;
+		if ((b0 & int0_mask) || b1) {
+			csis->stats.link_errors++;
+			csis->stats.last_link_err = src0 | b1 << 24;
+		}
 		if (err_irq_limit && !csis->stats.errors_masked &&
 		    csis->stats.link_errors >= err_irq_limit) {
 			/* Storm guard: frame start and end only from now on */
