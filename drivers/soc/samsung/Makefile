@@ -14,5 +14,6 @@ obj-$(CONFIG_EXYNOS_PMU_ARM_DRIVERS)	+= exynos3250-pmu.o exynos4-pmu.o \
 obj-$(CONFIG_GS201_BCL)	+= gs201-bcl.o
 obj-$(CONFIG_EXYNOS2200_CPUPM)	+= exynos2200-cpupm.o
 obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
+obj-$(CONFIG_EXYNOS2200_GNSS)	+= exynos2200-gnss.o
 
 obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
