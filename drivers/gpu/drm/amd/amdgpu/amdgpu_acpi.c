@@ -34,6 +34,7 @@
 #include <acpi/actbl.h>
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "amdgpu_pm.h"
 #include "amdgpu_display.h"
 #include "amd_acpi.h"
@@ -725,6 +726,10 @@ int amdgpu_acpi_pcie_performance_request(struct amdgpu_device *adev,
 	size_t size;
 	u32 retry = 3;
 
+	/* ATCS addresses the GPU by its PCI bus/device/function */
+	if (!amdgpu_bus_is_pci(adev))
+		return -EINVAL;
+
 	if (amdgpu_acpi_pcie_notify_device_ready(adev))
 		return -EINVAL;
 
@@ -799,7 +804,8 @@ int amdgpu_acpi_power_shift_control(struct amdgpu_device *adev,
 	struct atcs_pwr_shift_input atcs_input;
 	struct acpi_buffer params;
 
-	if (!amdgpu_acpi_is_power_shift_control_supported())
+	if (!amdgpu_bus_is_pci(adev) ||
+	    !amdgpu_acpi_is_power_shift_control_supported())
 		return -EINVAL;
 
 	atcs_input.size = sizeof(struct atcs_pwr_shift_input);
@@ -1212,6 +1218,9 @@ int amdgpu_acpi_get_tmr_info(struct amdgpu_device *adev, u64 *tmr_offset,
 	if (!tmr_offset || !tmr_size)
 		return -EINVAL;
 
+	if (!amdgpu_bus_is_pci(adev))
+		return -ENOENT;
+
 	sbdf = (pci_domain_nr(adev->pdev->bus) << 16);
 	sbdf |= pci_dev_id(adev->pdev);
 	dev_info = amdgpu_acpi_get_dev(sbdf);
@@ -1233,6 +1242,9 @@ int amdgpu_acpi_get_mem_info(struct amdgpu_device *adev, int xcc_id,
 
 	if (!numa_info)
 		return -EINVAL;
+
+	if (!amdgpu_bus_is_pci(adev))
+		return -ENOENT;
 
 	sbdf = (pci_domain_nr(adev->pdev->bus) << 16);
 	sbdf |= pci_dev_id(adev->pdev);

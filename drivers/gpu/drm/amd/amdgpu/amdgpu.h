@@ -610,6 +610,7 @@ struct amdgpu_init_level {
 #define AMDGPU_MAX_DF_PERFMONS 4
 struct amdgpu_reset_domain;
 struct amdgpu_fru_info;
+struct amdgpu_bus_platform;
 
 enum amdgpu_enforce_isolation_mode {
 	AMDGPU_ENFORCE_ISOLATION_DISABLE = 0,
@@ -620,7 +621,10 @@ enum amdgpu_enforce_isolation_mode {
 
 struct amdgpu_device {
 	struct device			*dev;
+	/* NULL on a platform device: see amdgpu_bus.h before using it */
 	struct pci_dev			*pdev;
+	/* Set only on a platform device (amdgpu_platform.c) */
+	struct amdgpu_bus_platform	*plat;
 	/* The two ends of the physical PCIe link outside the device. */
 	struct pci_dev			*link_dev;
 	struct pci_dev			*link_partner;
@@ -1017,7 +1021,7 @@ size_t amdgpu_device_aper_access(struct amdgpu_device *adev, loff_t pos,
 void amdgpu_device_vram_access(struct amdgpu_device *adev, loff_t pos,
 			       void *buf, size_t size, bool write);
 u32 amdgpu_device_get_rev_id(struct amdgpu_device *adev);
-bool amdgpu_device_asic_has_dc_support(struct pci_dev *pdev,
+bool amdgpu_device_asic_has_dc_support(struct device *dev,
 				       enum amd_asic_type asic_type);
 bool amdgpu_device_has_dc_support(struct amdgpu_device *adev);
 
@@ -1330,6 +1334,10 @@ static inline int amdgpu_device_bus_status_check(struct amdgpu_device *adev)
 {
        u32 status;
        int r;
+
+	/* A platform device cannot fall off its bus */
+	if (!adev->pdev)
+		return 0;
 
        r = pci_read_config_dword(adev->pdev, PCI_COMMAND, &status);
        if (r || PCI_POSSIBLE_ERROR(status)) {

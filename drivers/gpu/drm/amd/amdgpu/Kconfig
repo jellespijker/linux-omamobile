@@ -38,6 +38,16 @@ config DRM_AMDGPU
 
 	  If M is selected, the module will be called amdgpu.
 
+config DRM_AMDGPU_PLATFORM
+	bool "Enable amdgpu support for GPUs on a platform bus"
+	depends on DRM_AMDGPU && OF
+	help
+	  Choose this option to let amdgpu drive GPUs that are described by
+	  the device tree instead of found on PCI, such as the Xclipse 920
+	  of the Samsung Exynos 2200.
+
+	  If unsure, say N.
+
 config DRM_AMDGPU_SI
 	bool "Enable amdgpu support for SI parts"
 	depends on DRM_AMDGPU

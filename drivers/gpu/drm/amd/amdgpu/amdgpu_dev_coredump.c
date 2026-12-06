@@ -26,6 +26,7 @@
 #include <linux/utsname.h>
 #include <drm/drm_exec.h>
 #include "amdgpu_dev_coredump.h"
+#include "amdgpu_bus.h"
 #include "atom.h"
 
 #ifndef CONFIG_DEV_COREDUMP
@@ -371,8 +372,8 @@ amdgpu_devcoredump_format(char *buffer, size_t count, struct amdgpu_coredump_inf
 
 	/* SOC Information */
 	drm_printf(&p, "\nSOC Information\n");
-	drm_printf(&p, "SOC Device id: %d\n", coredump->adev->pdev->device);
-	drm_printf(&p, "SOC PCI Revision id: %d\n", coredump->adev->pdev->revision);
+	drm_printf(&p, "SOC Device id: %d\n", amdgpu_bus_device_id(coredump->adev));
+	drm_printf(&p, "SOC PCI Revision id: %d\n", amdgpu_bus_revision(coredump->adev));
 	drm_printf(&p, "SOC Family: %d\n", coredump->adev->family);
 	drm_printf(&p, "SOC Revision id: %d\n", coredump->adev->rev_id);
 	drm_printf(&p, "SOC External Revision id: %d\n", coredump->adev->external_rev_id);

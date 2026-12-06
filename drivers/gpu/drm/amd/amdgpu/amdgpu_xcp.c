@@ -390,8 +390,7 @@ int amdgpu_xcp_get_inst_details(struct amdgpu_xcp *xcp,
 	return 0;
 }
 
-int amdgpu_xcp_dev_register(struct amdgpu_device *adev,
-			const struct pci_device_id *ent)
+int amdgpu_xcp_dev_register(struct amdgpu_device *adev, unsigned long flags)
 {
 	int i, ret;
 
@@ -402,7 +401,7 @@ int amdgpu_xcp_dev_register(struct amdgpu_device *adev,
 		if (!adev->xcp_mgr->xcp[i].ddev)
 			break;
 
-		ret = drm_dev_register(adev->xcp_mgr->xcp[i].ddev, ent->driver_data);
+		ret = drm_dev_register(adev->xcp_mgr->xcp[i].ddev, flags);
 		if (ret)
 			return ret;
 	}

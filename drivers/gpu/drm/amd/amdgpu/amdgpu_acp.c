@@ -459,7 +459,7 @@ static int acp_hw_init(struct amdgpu_ip_block *ip_block)
 		    (val & ACP_SOFT_RESET__SoftResetAudDone_MASK))
 			break;
 		if (--count == 0) {
-			dev_err(&adev->pdev->dev, "Failed to reset ACP\n");
+			dev_err(adev->dev, "Failed to reset ACP\n");
 			r = -ETIMEDOUT;
 			goto failure_remove_mfd;
 		}
@@ -477,7 +477,7 @@ static int acp_hw_init(struct amdgpu_ip_block *ip_block)
 		if (val & (u32) 0x1)
 			break;
 		if (--count == 0) {
-			dev_err(&adev->pdev->dev, "Failed to reset ACP\n");
+			dev_err(adev->dev, "Failed to reset ACP\n");
 			r = -ETIMEDOUT;
 			goto failure_remove_mfd;
 		}
@@ -534,7 +534,7 @@ static int acp_hw_fini(struct amdgpu_ip_block *ip_block)
 		    (val & ACP_SOFT_RESET__SoftResetAudDone_MASK))
 			break;
 		if (--count == 0) {
-			dev_err(&adev->pdev->dev, "Failed to reset ACP\n");
+			dev_err(adev->dev, "Failed to reset ACP\n");
 			ret = -ETIMEDOUT;
 			goto out;
 		}
@@ -552,7 +552,7 @@ static int acp_hw_fini(struct amdgpu_ip_block *ip_block)
 		if (val & (u32) 0x1)
 			break;
 		if (--count == 0) {
-			dev_err(&adev->pdev->dev, "Failed to reset ACP\n");
+			dev_err(adev->dev, "Failed to reset ACP\n");
 			ret = -ETIMEDOUT;
 			goto out;
 		}

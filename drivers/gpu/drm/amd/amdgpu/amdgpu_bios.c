@@ -27,6 +27,7 @@
  */
 
 #include "amdgpu.h"
+#include "amdgpu_bus.h"
 #include "atom.h"
 
 #include <linux/device.h>
@@ -158,6 +159,9 @@ bool amdgpu_read_bios(struct amdgpu_device *adev)
 	size_t size;
 
 	adev->bios = NULL;
+	if (!amdgpu_bus_is_pci(adev))
+		return false;
+
 	/* XXX: some cards may return 0 for rom size? ddx has a workaround */
 	bios = pci_map_rom(adev->pdev, &size);
 	if (!bios)
@@ -579,6 +583,13 @@ success:
 bool amdgpu_get_bios(struct amdgpu_device *adev)
 {
 	bool found;
+
+	/*
+	 * Every source below is a PCI one (ROM BAR, VRAM BAR, ATRM/VFCT for
+	 * the PCI function); a platform GPU has no VBIOS.
+	 */
+	if (!amdgpu_bus_is_pci(adev))
+		return false;
 
 	if (adev->flags & AMD_IS_APU)
 		found = amdgpu_get_bios_apu(adev);
