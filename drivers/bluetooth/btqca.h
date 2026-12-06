@@ -160,6 +160,17 @@ enum qca_btsoc_type {
 	QCA_WCN7850,
 };
 
+/*
+ * Bring-up (r0s), defined in btqca.c: hci_qca logs the events received
+ * while qca_r0s_watch_events is set, and sets qca_r0s_vse_seen on a
+ * vendor event. hci_qca is built only with CONFIG_BT_QCA.
+ */
+extern bool qca_r0s_watch_events;
+extern bool qca_r0s_vse_seen;
+/* Set by hci_qca: switch the host UART only; returns the speed set */
+extern unsigned int (*qca_r0s_host_baud)(struct hci_dev *hdev,
+					 unsigned int speed);
+
 #if IS_ENABLED(CONFIG_BT_QCA)
 
 int qca_set_bdaddr_rome(struct hci_dev *hdev, const bdaddr_t *bdaddr);

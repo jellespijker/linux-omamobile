@@ -63,6 +63,106 @@
 /* max retry count when init fails */
 #define MAX_INIT_RETRIES 3
 
+/*
+ * Bring-up: the controller is given 1 to 10 ms after the command that
+ * changes its baud rate, and the firmware download starts right after. This
+ * adds a wait before the download, to tell whether a controller needs more.
+ */
+static unsigned int baud_change_delay_ms;
+module_param(baud_change_delay_ms, uint, 0644);
+MODULE_PARM_DESC(baud_change_delay_ms,
+		 "Extra wait after the change to the operating baud rate, in ms (bring-up)");
+
+/*
+ * Bring-up (Galaxy S22): switch the controller off through its power
+ * sequencer before the first power-on of a setup and keep it off for this
+ * long, so the version query and the first patch segment reach a
+ * controller that has just come out of a cold start. With the Wi-Fi half
+ * off too, the sequencer also drops the chip's one supply switch
+ * (vreg_wlan); with Wi-Fi up only BT_EN goes low. 0 leaves it out.
+ */
+static unsigned int cold_cycle_ms;
+module_param(cold_cycle_ms, uint, 0644);
+MODULE_PARM_DESC(cold_cycle_ms,
+		 "Power the controller off for this long before the first power-on of a setup, in ms (bring-up)");
+
+/*
+ * Bring-up: during that off time, send the version query once with a short
+ * timeout. A controller that answers was not switched off: the power
+ * control does not reach it.
+ */
+static bool cold_cycle_probe;
+module_param(cold_cycle_probe, bool, 0644);
+MODULE_PARM_DESC(cold_cycle_probe,
+		 "Send one version query while the controller is off and report whether it answers, about 2 s (bring-up)");
+
+/*
+ * Bring-up: run the cold cycle before every retry of a failed setup too,
+ * not only before the first power-on. The driver's own retry holds BT_EN
+ * low for 150 ms (the sequencer's minimum) and, with Wi-Fi up, leaves the
+ * supplies on.
+ */
+static bool cold_cycle_retries;
+module_param(cold_cycle_retries, bool, 0644);
+MODULE_PARM_DESC(cold_cycle_retries,
+		 "Also run the cold cycle before each setup retry (bring-up)");
+
+/*
+ * Bring-up: keep in-band sleep off on the host after setup (stock r0s
+ * uses the BT_WAKE/HOST_WAKE GPIOs instead; pair with btqca nvm_ibs=0 so
+ * the controller does not expect it either). Suspend then waits for the
+ * flag and fails: bring-up only.
+ */
+static bool ibs_off;
+module_param(ibs_off, bool, 0644);
+MODULE_PARM_DESC(ibs_off, "Do not enable in-band sleep after setup (bring-up)");
+
+/*
+ * Bring-up: operating speed instead of the board's max-speed (115200 on
+ * r0s). Stock runs at 3.2 Mbaud; the Exynos UART stops at 3000000.
+ */
+static unsigned int oper_speed;
+module_param(oper_speed, uint, 0644);
+MODULE_PARM_DESC(oper_speed, "Operating UART speed instead of the board's, 0 for the board's (bring-up)");
+
+/*
+ * Bring-up (r0s): the controller's BT_WAKE input (chip GPIO 9) and HOST_WAKE
+ * output (chip GPIO 8) are wired to gpc8-1 and gpa0-3 (stock bt_qca6490
+ * "gpios" 1 and 2); the board gives them as r0s,bt-wake-gpios and
+ * r0s,host-wake-gpios. Stock (drivers/bluetooth/btpower.c, BT_LPM) starts
+ * BT_WAKE low, raises it from the serial driver before every transmit
+ * (s3c2410_serial_wake_peer) and lowers it 1 s after the last one; both
+ * lines are active high (ACTIVE_LOW_WAKE_HOST_GPIO is not defined).
+ *
+ * bt_wake: -1 leave the board's pin state (high), 0 drive low, 1 drive
+ * high, 2 as stock: low, high before each transmit, low 1 s after.
+ * log_host_wake: log HOST_WAKE edges (both directions).
+ */
+static int bt_wake = -1;
+module_param(bt_wake, int, 0644);
+MODULE_PARM_DESC(bt_wake, "BT_WAKE: -1 leave, 0 low, 1 high, 2 stock toggling (bring-up)");
+
+static bool log_host_wake;
+module_param(log_host_wake, bool, 0644);
+MODULE_PARM_DESC(log_host_wake, "Log HOST_WAKE edges (bring-up)");
+
+/*
+ * Bring-up: after the operating speed change, do what the stock HAL's
+ * SetBaudRateReq does next: wait 20 ms with flow control back on, then
+ * wait for the controller's vendor event at the new speed (the HAL reads
+ * one; for this SoC it skips the Command Complete, persist.vendor.bt_uart.
+ * skipcc defaults to 1). Logs what arrives.
+ */
+static unsigned int stock_baud_switch;
+module_param(stock_baud_switch, uint, 0644);
+MODULE_PARM_DESC(stock_baud_switch,
+		 "1: after the speed change wait for the vendor event; 2: also do the change itself as stock; 3: as 2 with stock's 20 ms before flow control on (bring-up)");
+
+/* Bring-up: log every in-band sleep byte received from the controller */
+static bool log_ibs;
+module_param(log_ibs, bool, 0644);
+MODULE_PARM_DESC(log_ibs, "Log in-band sleep bytes from the controller (bring-up)");
+
 /* Controller dump header */
 #define QCA_SSR_DUMP_HANDLE		0x0108
 #define QCA_DUMP_PACKET_SIZE		255
@@ -230,6 +330,11 @@ struct qca_serdev {
 	bool bdaddr_property_broken;
 	bool support_hfp_hw_offload;
 	const char *firmware_name[2];
+	/* Bring-up (r0s): stock BT_WAKE (gpc8-1) and HOST_WAKE (gpa0-3) */
+	struct gpio_desc *r0s_bt_wake;
+	struct gpio_desc *r0s_host_wake;
+	struct delayed_work r0s_bt_wake_off;
+	unsigned int r0s_host_wake_edges;
 };
 
 static int qca_regulator_enable(struct qca_serdev *qcadev);
@@ -237,6 +342,88 @@ static void qca_regulator_disable(struct qca_serdev *qcadev);
 static void qca_power_off(struct hci_uart *hu);
 static void qca_controller_memdump(struct work_struct *work);
 static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb);
+
+static void qca_r0s_bt_wake_off_work(struct work_struct *work)
+{
+	struct qca_serdev *qcadev = container_of(to_delayed_work(work),
+						 struct qca_serdev,
+						 r0s_bt_wake_off);
+
+	if (bt_wake == 2)
+		gpiod_set_value_cansleep(qcadev->r0s_bt_wake, 0);
+}
+
+static irqreturn_t qca_r0s_host_wake_irq(int irq, void *data)
+{
+	struct qca_serdev *qcadev = data;
+	int level = gpiod_get_value_cansleep(qcadev->r0s_host_wake);
+
+	qcadev->r0s_host_wake_edges++;
+	if (qcadev->r0s_host_wake_edges <= 50)
+		dev_info(&qcadev->serdev_hu.serdev->dev,
+			 "r0s: HOST_WAKE %d (edge %u)\n", level,
+			 qcadev->r0s_host_wake_edges);
+	return IRQ_HANDLED;
+}
+
+static void qca_r0s_wake_init(struct serdev_device *serdev,
+			      struct qca_serdev *qcadev)
+{
+	struct device *dev = &serdev->dev;
+	int irq, ret;
+
+	INIT_DELAYED_WORK(&qcadev->r0s_bt_wake_off, qca_r0s_bt_wake_off_work);
+
+	if (bt_wake >= 0) {
+		qcadev->r0s_bt_wake = devm_gpiod_get_optional(dev, "r0s,bt-wake",
+							      GPIOD_ASIS);
+		if (IS_ERR(qcadev->r0s_bt_wake)) {
+			dev_warn(dev, "r0s: no BT_WAKE (%ld)\n",
+				 PTR_ERR(qcadev->r0s_bt_wake));
+			qcadev->r0s_bt_wake = NULL;
+		}
+	}
+	if (qcadev->r0s_bt_wake) {
+		gpiod_direction_output(qcadev->r0s_bt_wake, bt_wake == 1);
+		dev_info(dev, "r0s: BT_WAKE driven %d (bt_wake=%d)\n",
+			 bt_wake == 1, bt_wake);
+	}
+
+	if (!log_host_wake)
+		return;
+	qcadev->r0s_host_wake = devm_gpiod_get_optional(dev, "r0s,host-wake",
+							GPIOD_IN);
+	if (IS_ERR_OR_NULL(qcadev->r0s_host_wake)) {
+		dev_warn(dev, "r0s: no HOST_WAKE\n");
+		qcadev->r0s_host_wake = NULL;
+		return;
+	}
+	irq = gpiod_to_irq(qcadev->r0s_host_wake);
+	ret = irq < 0 ? irq :
+	      devm_request_threaded_irq(dev, irq, NULL, qca_r0s_host_wake_irq,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+					IRQF_ONESHOT, "r0s-bt-host-wake", qcadev);
+	dev_info(dev, "r0s: HOST_WAKE %d, edge logging %s (%d)\n",
+		 gpiod_get_value_cansleep(qcadev->r0s_host_wake),
+		 ret ? "off" : "on", ret);
+}
+
+static void qca_r0s_wake_log(struct hci_uart *hu, const char *when)
+{
+	struct qca_serdev *qcadev;
+
+	if (!hu->serdev)
+		return;
+	qcadev = serdev_device_get_drvdata(hu->serdev);
+	if (!qcadev->r0s_bt_wake && !qcadev->r0s_host_wake)
+		return;
+	bt_dev_info(hu->hdev, "r0s: %s: BT_WAKE %d, HOST_WAKE %d (%u edges)", when,
+		    qcadev->r0s_bt_wake ?
+		    gpiod_get_value_cansleep(qcadev->r0s_bt_wake) : -1,
+		    qcadev->r0s_host_wake ?
+		    gpiod_get_value_cansleep(qcadev->r0s_host_wake) : -1,
+		    qcadev->r0s_host_wake_edges);
+}
 
 static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
 {
@@ -637,6 +824,12 @@ static int qca_open(struct hci_uart *hu)
 
 		if (qcadev->oper_speed)
 			hu->oper_speed = qcadev->oper_speed;
+		if (oper_speed) {
+			if (hu->serdev)
+				dev_info(&hu->serdev->dev, "r0s: operating speed %u (oper_speed)\n",
+					 oper_speed);
+			hu->oper_speed = oper_speed;
+		}
 	}
 
 	timer_setup(&qca->wake_retrans_timer, hci_ibs_wake_retrans_timeout, 0);
@@ -900,6 +1093,15 @@ static int qca_enqueue(struct hci_uart *hu, struct sk_buff *skb)
 	BT_DBG("hu %p qca enq skb %p tx_ibs_state %d", hu, skb,
 	       qca->tx_ibs_state);
 
+	if (bt_wake == 2 && hu->serdev) {
+		struct qca_serdev *qsd = serdev_device_get_drvdata(hu->serdev);
+
+		if (qsd->r0s_bt_wake) {
+			gpiod_set_value(qsd->r0s_bt_wake, 1);
+			mod_delayed_work(system_wq, &qsd->r0s_bt_wake_off, HZ);
+		}
+	}
+
 	if (test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
 		/* As SSR is in progress, ignore the packets */
 		bt_dev_dbg(hu->hdev, "SSR is in progress");
@@ -965,6 +1167,8 @@ static int qca_ibs_sleep_ind(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_SLEEP_IND);
+	if (log_ibs || READ_ONCE(qca_r0s_watch_events))
+		bt_dev_info(hdev, "r0s: controller sent in-band SLEEP_IND (0xfe)");
 
 	device_want_to_sleep(hu);
 
@@ -977,6 +1181,8 @@ static int qca_ibs_wake_ind(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_WAKE_IND);
+	if (log_ibs || READ_ONCE(qca_r0s_watch_events))
+		bt_dev_info(hdev, "r0s: controller sent in-band WAKE_IND (0xfd)");
 
 	device_want_to_wakeup(hu);
 
@@ -989,6 +1195,8 @@ static int qca_ibs_wake_ack(struct hci_dev *hdev, struct sk_buff *skb)
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 
 	BT_DBG("hu %p recv hci ibs cmd 0x%x", hu, HCI_IBS_WAKE_ACK);
+	if (log_ibs || READ_ONCE(qca_r0s_watch_events))
+		bt_dev_info(hdev, "r0s: controller sent in-band WAKE_ACK (0xfc)");
 
 	device_woke_up(hu);
 
@@ -1213,6 +1421,14 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct qca_data *qca = hu->priv;
+
+	if (READ_ONCE(qca_r0s_watch_events)) {
+		bt_dev_info(hdev, "QCA r0s: event while watching (%u bytes): %*ph",
+			    skb->len, (int)min_t(unsigned int, skb->len, 24),
+			    skb->data);
+		if (skb->len && skb->data[0] == HCI_EV_VENDOR)
+			WRITE_ONCE(qca_r0s_vse_seen, true);
+	}
 
 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
 		struct hci_event_hdr *hdr = (void *)skb->data;
@@ -1484,6 +1700,81 @@ static int qca_check_speeds(struct hci_uart *hu)
 	return 0;
 }
 
+/*
+ * stock_baud_switch=2: the speed change exactly as the stock HAL's
+ * SetBaudRateReq. With runs stockseq-1/2 (2026-12-05) the driver's own
+ * sequence left the controller silent with its RTS off: it clears the
+ * host's RTS and turns flow control off before 0xfc48, waits 1-10 ms
+ * after the command has left, and only then switches the host, so the
+ * controller's vendor event, sent at the new speed at once, met a host
+ * still at 115200 (one stray byte per attempt in the rx counter, no
+ * framing error). Stock only clears CRTSCTS (RTS stays asserted), writes
+ * the command, drains, switches the host at once, sets CRTSCTS again,
+ * sleeps 20 ms and reads the vendor event.
+ */
+static int qca_r0s_stock_set_speed(struct hci_uart *hu, unsigned int speed)
+{
+	struct qca_data *qca = hu->priv;
+	u8 code = qca_get_baudrate_value(speed);
+	u8 cmd[] = { 0x01, 0x48, 0xfc, 0x01, code };
+	struct qca_serdev *qcadev = serdev_device_get_drvdata(hu->serdev);
+	struct sk_buff *skb;
+	unsigned long end;
+	bool cts_before;
+
+	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, cmd, sizeof(cmd));
+	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
+
+	/* BT_WAKE up for the command, as stock's serial wake hook does */
+	if (bt_wake == 2 && qcadev->r0s_bt_wake) {
+		gpiod_set_value_cansleep(qcadev->r0s_bt_wake, 1);
+		mod_delayed_work(system_wq, &qcadev->r0s_bt_wake_off, HZ);
+	}
+
+	cts_before = serdev_device_get_cts(hu->serdev);
+	/* Watch from before the command, to see an answer at either speed */
+	WRITE_ONCE(qca_r0s_vse_seen, false);
+	WRITE_ONCE(qca_r0s_watch_events, true);
+	serdev_device_set_flow_control(hu->serdev, false);
+
+	skb_queue_tail(&qca->txq, skb);
+	hci_uart_tx_wakeup(hu);
+	while (!skb_queue_empty(&qca->txq))
+		usleep_range(100, 200);
+	serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
+
+	host_set_baudrate(hu, speed);
+	/*
+	 * 3: as the stock HAL in order and timing (stock kernel log: the
+	 * rate change 11 ms after flow control off, flow control on 20 ms
+	 * after the rate change): CRTSCTS stays off for 20 ms after the
+	 * switch. 2: CRTSCTS on at once.
+	 */
+	if (stock_baud_switch == 3)
+		msleep(20);
+	serdev_device_set_flow_control(hu->serdev, true);
+
+	bt_dev_info(hu->hdev, "r0s: stock speed change to %u (code 0x%02x): CTS %d before, %d after the switch",
+		    speed, code, cts_before, serdev_device_get_cts(hu->serdev));
+
+	if (stock_baud_switch != 3)
+		msleep(20);
+	end = jiffies + msecs_to_jiffies(500);
+	while (time_before(jiffies, end) && !READ_ONCE(qca_r0s_vse_seen))
+		usleep_range(5000, 10000);
+	WRITE_ONCE(qca_r0s_watch_events, false);
+
+	bt_dev_info(hu->hdev, "r0s: stock speed change: %s; CTS %d",
+		    READ_ONCE(qca_r0s_vse_seen) ?
+		    "vendor event seen at the new speed" :
+		    "no vendor event within 520 ms",
+		    serdev_device_get_cts(hu->serdev));
+	return 0;
+}
+
 static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 {
 	unsigned int speed, qca_baudrate;
@@ -1500,6 +1791,9 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
 		speed = qca_get_speed(hu, QCA_OPER_SPEED);
 		if (!speed)
 			return 0;
+
+		if (stock_baud_switch >= 2 && hu->serdev)
+			return qca_r0s_stock_set_speed(hu, speed);
 
 		/* Disable flow control for wcn3990 to deassert RTS while
 		 * changing the baudrate of chip and host.
@@ -1553,6 +1847,31 @@ error:
 
 		default:
 			break;
+		}
+
+		if (baud_change_delay_ms) {
+			bt_dev_info(hu->hdev, "waiting %u ms after the baud rate change",
+				    baud_change_delay_ms);
+			msleep(baud_change_delay_ms);
+		}
+
+		if (stock_baud_switch) {
+			unsigned long end;
+
+			bt_dev_info(hu->hdev, "r0s: speed %u (code 0x%02x) sent, host switched; waiting for the vendor event",
+				    speed, qca_baudrate);
+			WRITE_ONCE(qca_r0s_vse_seen, false);
+			WRITE_ONCE(qca_r0s_watch_events, true);
+			msleep(20);
+			end = jiffies + msecs_to_jiffies(500);
+			while (time_before(jiffies, end) &&
+			       !READ_ONCE(qca_r0s_vse_seen))
+				msleep(10);
+			WRITE_ONCE(qca_r0s_watch_events, false);
+			bt_dev_info(hu->hdev, "r0s: speed change: %s",
+				    READ_ONCE(qca_r0s_vse_seen) ?
+				    "vendor event seen at the new speed" :
+				    "no vendor event within 520 ms");
 		}
 
 		switch (soc_type) {
@@ -1908,6 +2227,62 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	return 0;
 }
 
+static void qca_cold_cycle(struct hci_uart *hu, struct qca_serdev *qcadev)
+{
+	struct hci_dev *hdev = hu->hdev;
+	struct qca_data *qca = hu->priv;
+	struct pwrseq_desc *pwrseq = qcadev->bt_power->pwrseq;
+	int ret;
+
+	bt_dev_info(hdev, "r0s cold cycle: CTS %d before, powering off for %u ms",
+		    serdev_device_get_cts(hu->serdev), cold_cycle_ms);
+
+	ret = pwrseq_disable(pwrseq);
+	if (ret)
+		bt_dev_warn(hdev, "r0s cold cycle: power off failed (%d)", ret);
+	set_bit(QCA_BT_OFF, &qca->flags);
+
+	if (cold_cycle_probe) {
+		const u8 cmd = EDL_PATCH_VER_REQ_CMD;
+		struct sk_buff *skb;
+
+		msleep(min(cold_cycle_ms, 100U));
+		/*
+		 * The core's command timer (2 s) ends an unanswered query
+		 * and logs "command 0xfc00 tx timeout"; a shorter wait here
+		 * would leave that timer to cancel the next command instead.
+		 */
+		skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, 1, &cmd, 0,
+					HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			bt_dev_info(hdev, "r0s cold cycle: no answer while off (%ld): the power control reaches the controller",
+				    PTR_ERR(skb));
+		} else {
+			bt_dev_err(hdev, "r0s cold cycle: the controller answered while off (%u bytes: %*ph): it was not switched off",
+				   skb->len, (int)min_t(unsigned int, skb->len, 8),
+				   skb->data);
+			kfree_skb(skb);
+		}
+		/* The query must not reach the controller once it is on */
+		serdev_device_write_flush(hu->serdev);
+	}
+
+	msleep(cold_cycle_ms);
+	bt_dev_info(hdev, "r0s cold cycle: CTS %d after %u ms off, powering on",
+		    serdev_device_get_cts(hu->serdev), cold_cycle_ms);
+}
+
+static unsigned int qca_r0s_host_baud_fn(struct hci_dev *hdev,
+					 unsigned int speed)
+{
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+
+	if (!hu->serdev)
+		return 0;
+	serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(100));
+	return serdev_device_set_baudrate(hu->serdev, speed);
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -1928,6 +2303,8 @@ static int qca_setup(struct hci_uart *hu)
 	ret = qca_check_speeds(hu);
 	if (ret)
 		return ret;
+
+	qca_r0s_host_baud = qca_r0s_host_baud_fn;
 
 	clear_bit(QCA_ROM_FW, &qca->flags);
 	/* Patch downloading has to be done without IBS mode */
@@ -1971,9 +2348,22 @@ static int qca_setup(struct hci_uart *hu)
 	qca->memdump_state = QCA_MEMDUMP_IDLE;
 
 retry:
+	if (cold_cycle_ms && (!retries || cold_cycle_retries) && qcadev &&
+	    qcadev->bt_power && qcadev->bt_power->pwrseq) {
+		if (retries)
+			bt_dev_info(hdev, "r0s cold cycle before retry %u", retries);
+		qca_cold_cycle(hu, qcadev);
+	}
+
 	ret = qca_power_on(hdev);
 	if (ret)
 		goto out;
+
+	qca_r0s_wake_log(hu, "after power-on");
+
+	if (cold_cycle_ms && (!retries || cold_cycle_retries) && hu->serdev)
+		bt_dev_info(hdev, "r0s cold cycle: CTS %d after power-on",
+			    serdev_device_get_cts(hu->serdev));
 
 	clear_bit(QCA_SSR_TRIGGERED, &qca->flags);
 
@@ -2032,7 +2422,10 @@ retry:
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name);
 	if (!ret) {
-		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		if (ibs_off)
+			bt_dev_info(hdev, "r0s: in-band sleep stays off (ibs_off)");
+		else
+			clear_bit(QCA_IBS_DISABLED, &qca->flags);
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
 		hu->hdev->reset = qca_reset;
@@ -2054,12 +2447,20 @@ retry:
 	}
 
 out:
+	if (ret)
+		qca_r0s_wake_log(hu, "setup failed");
 	if (ret) {
 		qca_power_off(hu);
 
 		if (retries < MAX_INIT_RETRIES) {
 			bt_dev_warn(hdev, "Retry BT power ON:%d", retries);
 			if (hu->serdev) {
+				/*
+				 * What the controller did not take before it
+				 * was switched off must not reach it after
+				 * it is switched on again.
+				 */
+				serdev_device_write_flush(hu->serdev);
 				serdev_device_close(hu->serdev);
 				ret = serdev_device_open(hu->serdev);
 				if (ret) {
@@ -2410,6 +2811,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	qcadev->serdev_hu.serdev = serdev;
 	data = device_get_match_data(&serdev->dev);
 	serdev_device_set_drvdata(serdev, qcadev);
+	qca_r0s_wake_init(serdev, qcadev);
 	device_property_read_string_array(&serdev->dev, "firmware-name",
 					 qcadev->firmware_name, ARRAY_SIZE(qcadev->firmware_name));
 	device_property_read_u32(&serdev->dev, "max-speed",
@@ -2580,6 +2982,8 @@ static void qca_serdev_remove(struct serdev_device *serdev)
 {
 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
 	struct qca_power *power = qcadev->bt_power;
+
+	cancel_delayed_work_sync(&qcadev->r0s_bt_wake_off);
 
 	switch (qcadev->btsoc_type) {
 	case QCA_WCN3988:
