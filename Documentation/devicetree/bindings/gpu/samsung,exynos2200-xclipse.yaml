@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpu/samsung,exynos2200-xclipse.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Xclipse 920 GPU of the Exynos 2200
+
+maintainers:
+  - Jelle Spijker <spijker.jelle@gmail.com>
+
+description: |
+  The Xclipse 920 is an AMD RDNA2 graphics core (GC 10.3) in the Exynos 2200
+  SoC, handled by the amdgpu driver as a platform device. It has no PCI
+  configuration space and no IP discovery table: its register windows come
+  from this node.
+
+  The GPU has its own page tables and reaches system memory directly,
+  coherently with the CPU caches. Its microcontrollers run one signed
+  firmware image that is placed in a fixed reserved memory region and
+  handed to the secure world before the RLC boots it.
+
+properties:
+  compatible:
+    const: samsung,exynos2200-xclipse920
+
+  reg:
+    items:
+      - description: GC register aperture (the SMN target)
+      - description: doorbell aperture
+      - description: debug registers
+      - description: G3D power controller (BG3D_PWRCTL)
+      - description: G3D system registers
+
+  reg-names:
+    items:
+      - const: smn
+      - const: doorbell
+      - const: debug
+      - const: pm
+      - const: sysreg
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: The G3D DVFS domain of the ACPM firmware.
+
+  power-domains:
+    maxItems: 1
+
+  memory-region:
+    maxItems: 1
+    description:
+      Reserved memory the unified firmware image is copied into. Its
+      address and size are fixed by the secure world.
+
+  dma-coherent: true
+
+  "#cooling-cells":
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - power-domains
+  - memory-region
+  - dma-coherent
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/samsung,exynos2200-acpm.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    gpu@16e00000 {
+        compatible = "samsung,exynos2200-xclipse920";
+        reg = <0x16e00000 0x100000>,
+              <0x16f00000 0x100000>,
+              <0x16dc0000 0x40000>,
+              <0x16cd0000 0x10000>,
+              <0x16c00000 0x2000>;
+        reg-names = "smn", "doorbell", "debug", "pm", "sysreg";
+        interrupts = <GIC_SPI 467 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&acpm_ipc EXYNOS2200_CLK_ACPM_DVFS_G3D>;
+        power-domains = <&pd_g3dcore>;
+        memory-region = <&sgpu_rmem>;
+        dma-coherent;
+        #cooling-cells = <2>;
+    };
