@@ -91,6 +91,23 @@ static const struct ak73xx_chipdef ak7377_cdef = {
 	.reg_product_id	= 0xf3,
 };
 
+/*
+ * Bring-up for the AK7377: log the supplies and every access of the
+ * power-up, and stay in standby (no coil current) if asked, to tell a part
+ * that does not answer from one that stops answering once it drives the
+ * coil.
+ */
+#define AK7377_ACTIVE_POLL_MS	5
+#define AK7377_ACTIVE_WAIT_MS	200
+
+static bool vcm_debug = true;
+module_param(vcm_debug, bool, 0644);
+MODULE_PARM_DESC(vcm_debug, "AK7377: log the supplies and the I2C results at each power-up");
+
+static bool stay_standby;
+module_param(stay_standby, bool, 0644);
+MODULE_PARM_DESC(stay_standby, "AK7377: do not enter active mode at power-up (diagnosis)");
+
 /* about 250 ms in all: a camera PMIC's first enable after probe is slow */
 #define AK7375_RESUME_TRIES	12
 #define AK7375_RESUME_RETRY_US	20000
@@ -148,6 +165,91 @@ static int ak7375_i2c_write(struct ak7375_device *ak7375,
 	return 0;
 }
 
+static void ak7375_log_supply(struct ak7375_device *ak7375, const char *name,
+			      struct regulator *reg)
+{
+	if (!reg)
+		return;
+	dev_info(ak7375->sd.dev, "supply %s: %s, %d uV\n", name,
+		 regulator_is_enabled(reg) > 0 ? "on" : "off",
+		 regulator_get_voltage(reg));
+}
+
+/*
+ * The AK7377 (and AK7374) power-up in the order of Samsung's
+ * is-actuator-ak737x.c: standby, the product ID, the position while in
+ * standby, then active. Returns 0 if the part answered throughout.
+ */
+static int ak7377_power_up(struct ak7375_device *ak7375)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&ak7375->sd);
+	const struct ak73xx_chipdef *cdef = ak7375->cdef;
+	struct device *dev = ak7375->sd.dev;
+	int ret, id, cont, pos_hi;
+	unsigned int i, tries;
+
+	if (vcm_debug) {
+		for (i = 0; i < ARRAY_SIZE(ak7375_supply_names); i++)
+			ak7375_log_supply(ak7375, ak7375->supplies[i].supply,
+					  ak7375->supplies[i].consumer);
+		ak7375_log_supply(ak7375, "vdd2", ak7375->vdd2);
+	}
+
+	for (tries = 0; tries < AK7375_RESUME_TRIES; tries++) {
+		if (tries)
+			usleep_range(AK7375_RESUME_RETRY_US, AK7375_RESUME_RETRY_US + 500);
+		else
+			usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
+		ret = ak7375_i2c_write(ak7375, cdef->reg_cont, cdef->mode_standby, 1);
+		if (!ret)
+			break;
+	}
+	id = i2c_smbus_read_byte_data(client, cdef->reg_product_id);
+	if (vcm_debug || !ak7375->id_logged)
+		dev_info(dev, "standby: %d after %u retries; product ID 0x%02x (%d)\n",
+			 ret, tries, id < 0 ? 0 : id, id < 0 ? id : 0);
+	ak7375->id_logged = true;
+	if (ret)
+		return ret;
+
+	ret = ak7375_i2c_write(ak7375, cdef->reg_position,
+			       ak7375->focus->val << cdef->shift_pos, 2);
+	if (vcm_debug)
+		dev_info(dev, "position %d in standby: %d\n",
+			 ak7375->focus->val, ret);
+	if (ret)
+		return ret;
+	if (stay_standby) {
+		dev_info(dev, "staying in standby as asked\n");
+		return 0;
+	}
+
+	ret = ak7375_i2c_write(ak7375, cdef->reg_cont, cdef->mode_active, 1);
+	if (ret) {
+		dev_warn(dev, "active: %d\n", ret);
+		return ret;
+	}
+
+	/*
+	 * The first runs saw the part NACK for about 60 ms after it went
+	 * active (and answer again afterwards): wait for it, up to
+	 * AK7377_ACTIVE_WAIT_MS, and say how long it took. Not an error.
+	 */
+	for (i = 0; i <= AK7377_ACTIVE_WAIT_MS / AK7377_ACTIVE_POLL_MS; i++) {
+		usleep_range(AK7377_ACTIVE_POLL_MS * 1000,
+			     AK7377_ACTIVE_POLL_MS * 1000 + 100);
+		cont = i2c_smbus_read_byte_data(client, cdef->reg_cont);
+		if (cont >= 0)
+			break;
+	}
+	pos_hi = i2c_smbus_read_byte_data(client, cdef->reg_position);
+	if (vcm_debug || cont < 0)
+		dev_info(dev, "active: answers after %u ms (control %d, position high %d)\n",
+			 (i + 1) * AK7377_ACTIVE_POLL_MS, cont, pos_hi);
+
+	return 0;
+}
+
 static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
@@ -163,9 +265,13 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 		dev_vcm->ready = true;
 	}
 
-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
-		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
-					ctrl->val << cdef->shift_pos, 2);
+	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
+		ret = ak7375_i2c_write(dev_vcm, cdef->reg_position,
+				       ctrl->val << cdef->shift_pos, 2);
+		if (vcm_debug && cdef->reg_product_id)
+			dev_info(dev_vcm->sd.dev, "focus %d: %d\n", ctrl->val, ret);
+		return ret;
+	}
 
 	return -EINVAL;
 }
@@ -370,6 +476,16 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 		return ret;
 	}
 
+	if (cdef->reg_product_id) {
+		ret = ak7377_power_up(ak7375_dev);
+		ak7375_dev->active = true;
+		ak7375_dev->ready = !ret && !stay_standby;
+		if (ret)
+			dev_warn(dev, "VCM not answering (%d): set up at the first move\n",
+				 ret);
+		return 0;
+	}
+
 	/*
 	 * Wait for vcm to become ready. A VCM whose supply comes from a
 	 * camera PMIC can take much longer than the nominal delay to answer
@@ -396,14 +512,6 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	}
 	if (tries)
 		dev_info(dev, "answered after %u retries\n", tries);
-	if (cdef->reg_product_id && !ak7375_dev->id_logged) {
-		struct i2c_client *client = v4l2_get_subdevdata(sd);
-		int id = i2c_smbus_read_byte_data(client, cdef->reg_product_id);
-
-		dev_info(dev, "product ID 0x%02x (register 0x%02x)\n", id,
-			 cdef->reg_product_id);
-		ak7375_dev->id_logged = true;
-	}
 
 	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
 	     val <= ak7375_dev->focus->val;
