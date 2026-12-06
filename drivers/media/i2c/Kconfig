@@ -817,6 +817,19 @@ config VIDEO_S5C73M3
 	  This is a V4L2 sensor driver for Samsung S5C73M3
 	  8 Mpixel camera.
 
+config VIDEO_S5K2LA
+	tristate "Samsung S5K2LA sensor support"
+	depends on OF
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Samsung S5K2LA
+	  camera, the ultrawide camera of the Samsung Galaxy S22. One
+	  binned RAW10 mode, 2016x1512 at 30 fps, over a 3-trio MIPI C-PHY
+	  link.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k2la.
+
 config VIDEO_S5K3K1
 	tristate "Samsung S5K3K1 sensor support"
 	depends on OF
