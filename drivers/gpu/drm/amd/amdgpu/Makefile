@@ -353,5 +353,6 @@ amdgpu-y += $(AMD_GPU_RAS_FILES)
 # Samsung Xclipse 920
 amdgpu-y += xclipse.o xclipse_ih.o amdgpu_xclipse_pm.o
 amdgpu-$(CONFIG_DRM_AMDGPU_XCLIPSE_FW) += xclipse_fw.o
+obj-$(CONFIG_DRM_XCLIPSE_FWTEST) += xclipse_fwtest.o
 
 obj-$(CONFIG_DRM_AMDGPU)+= amdgpu.o
