@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): the focus actuators of the rear wide
+ * (S5KGN3) and tele (S5K3K1) cameras, as V4L2 lens subdevices linked to
+ * their sensors (lens-focus), for libcamera's autofocus.
+ *
+ * Values from the stock device tree of the phone (dtbo7.dts, the overlay
+ * of this board revision, and base0.dts in ~/android/factory/r0s/ap/dts):
+ *
+ *  - actuators: AKM AK737x (compatible "samsung,exynos-is-actuator-ak737x",
+ *    vendor_product_id register 0xf3 = 0x0e AK7374 or 0x13 AK7377),
+ *    is-actuator@0C on hsi2c_14 for the wide (fragment@97, next to its
+ *    EEPROM at 0x50) and is-actuator@0F on hsi2c_6 for the tele
+ *    (fragment@93, EEPROM at 0x52). The phone's camera configuration
+ *    (CONFIG_CAMERA_RSV_V01) does not define USE_TELE_OIS_AF_COMMON_
+ *    INTERFACE, so the AP drives both over I2C; the OIS MCU's
+ *    mcu_ctrl_actuator list is not used, and the OIS stays off.
+ *  - supplies, from both modules' power_seq scenario_normal_on (the
+ *    voltages the same in dtbo4-7):
+ *      VDDAF_3.2V_CAM  S2MPB02 LDO13, 3.2 V (then 10 ms,
+ *                      actuator_i2c_delay, before the first access)
+ *      VDDAF_2.8V_SUB  S2MPS26 LDO18, 2.8 V, behind the ACPM firmware
+ *    both shared by the two modules (stock SHARED_PIN4/5), and the bus
+ *    pull-ups: the wide's hsi2c_14 EEPROM is read with VDDIO_1.8V_CAM,
+ *    the tele's hsi2c_6 EEPROM with VDDIO_1.8V_SUB (scenario_read_rom_on),
+ *    the rails the sensors already hold. No GPIO enable.
+ *  - buses: hsi2c_14 (USI07 in PERIC1, stock hsi2c@10900000, SPI 0x2a8)
+ *    and hsi2c_6 (USI03 of PERIC2, stock hsi2c@11D60000, SPI 0x2c6), at
+ *    400 kHz instead of stock's 1 MHz fast-plus. Stock switches their pads
+ *    between inputs without pull (hsi2c14/6_bus_in) and the I2C function
+ *    together with the sensor (on_i2c also covers the module's actuator
+ *    bus). Here they stay in the I2C function: the pads are open drain and
+ *    the pull-ups are on the module's IO rails, so an unpowered module is
+ *    not driven, and the lens driver powers the pull-ups (vio) itself.
+ *
+ * The EEPROMs (AF calibration at 0x2d34-0x2d40) are not described.
+ */
+
+&s2mpb02 {
+	regulators {
+		s2mpb02_ldo13: ldo13 {
+			regulator-name = "VDDAF_3.2V_CAM";
+			regulator-min-microvolt = <3200000>;
+			regulator-max-microvolt = <3200000>;
+		};
+	};
+};
+
+&acpm_ipc {
+	pmic-2 {
+		regulators {
+			/* Stock s_l18_reg */
+			s2mps26_ldo18: ldo18 {
+				regulator-name = "VDDAF_2.8V_SUB";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+		};
+	};
+};
+
+&usi7 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "okay";
+};
+
+&hsi2c_14 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* The wide camera's focus actuator (stock is-actuator@0C) */
+	lens_wide: camera-lens@c {
+		compatible = "asahi-kasei,ak7377";
+		reg = <0x0c>;
+		vdd-supply = <&s2mps26_ldo18>;
+		vdd2-supply = <&s2mpb02_ldo13>;
+		vio-supply = <&s2mpb02_ldo7>;
+	};
+};
+
+&usi3 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "okay";
+};
+
+&hsi2c_6 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* The tele camera's focus actuator (stock is-actuator@0F) */
+	lens_tele: camera-lens@f {
+		compatible = "asahi-kasei,ak7377";
+		reg = <0x0f>;
+		vdd-supply = <&s2mps26_ldo18>;
+		vdd2-supply = <&s2mpb02_ldo13>;
+		vio-supply = <&s2mpb02_ldo6>;
+	};
+};
+
+&s5kgn3 {
+	lens-focus = <&lens_wide>;
+};
+
+&s5k3k1 {
+	lens-focus = <&lens_tele>;
+};

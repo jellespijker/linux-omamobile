@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): exynos2200-r0s-modem.dts (the daily
+ * board: the four cameras, s2idle, the modem) plus the rear wide and tele
+ * cameras' focus actuators (exynos2200-r0s-camera-af.dtsi). Nothing else
+ * differs.
+ */
+
+#include "exynos2200-r0s-modem.dts"
+#include "exynos2200-r0s-camera-af.dtsi"
