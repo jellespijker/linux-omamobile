@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 (r0s/SM-S901B): the motion and environment sensors,
+ * driven from the AP with the sensor hub's (CHUB's) own CPU held in reset.
+ * Included by exynos2200-r0s.dts.
+ *
+ * The CHUB power domain, CHUB's pin controller, the sensors' supplies and
+ * bit-banged I2C buses on CHUB's pads, and the sensors on them: LSM6DSO
+ * (accelerometer and gyroscope), AK09918C (magnetometer), LPS22HH
+ * (barometer). Brought up with omamobile device/r0s/tests/sensors-s1.sh
+ * (stages S1, S2: the chips answered once S2MPS25 LDO29M was on).
+ *
+ * Where the sensors are. Not on CMGP: the stock sensor-hub firmware
+ * (vendor sensorhub/shub_pamir_rainbow.bin, read as data; "fw" below) has
+ * a USI table of 22 channels (RW data at hub address 0x126490, 28 bytes
+ * each: base, its SYSREG USI-mode register, ...) and an I2C table
+ * (0x124ad8, 0x34 bytes each: SCL pin, SDA pin, ..., base). Channels 0-6
+ * are CHUB's own (hub 0x402x0000, mode registers in SYSREG_CHUB), 7-21
+ * CMGP's (hub 0x407x0000 = AP 0x14fx0000; mode registers 0x40622000+ =
+ * AP 0x14e22000+, the same order and offsets as the CMGP USI nodes of
+ * exynos2200.dtsi). The SSP sensor layer calls:
+ *
+ *  - accelerometer/gyroscope (SSP types 0/1): I3C channel 0, I3C_CHUB,
+ *    register 0x0f read (WHO_AM_I), the LSM6DSO driver around fw 0x2c670
+ *    ("Accel_LSM6DSO_Register_RW"); I3C_CHUB's pads are CHUB pins 16/17
+ *    (fw sensor-LDO routine at 0x3ef8 sets them to function 2, pull-up);
+ *  - magnetometer (type 2) and barometer (type 5): I2C channel 3, at 400
+ *    kHz, 8-bit addresses 0x18 (AK09918C, 7-bit 0x0c) and 0xba (LPS22HH,
+ *    7-bit 0x5d); channel 3 is hub 0x40280000 = AP 0x14980000, mode
+ *    register SYSREG_CHUB + 0x2014, SCL pin 6, SDA pin 7;
+ *  - light/proximity (types 9/7): I2C channel 6, 8-bit 0x90 (STK33915,
+ *    7-bit 0x48); hub 0x40290000 = AP 0x14990000, SYSREG_CHUB + 0x2040,
+ *    SCL pin 18, SDA pin 19.
+ *
+ * (The SDA/SCL order is the hub's I2C bus-recovery print, fw 0xd4c2:
+ * "busId %lu SDA line:%d, SCL line:%d" with the table's second pin as SDA.)
+ *
+ * CHUB pins 0-24 are GPIO_CHUB at AP 0x149d0000 in six banks (here gph0-
+ * gph5: pins 6/7 = gph1-2/gph1-3, 16/17 = gph4-0/gph4-1, 18/19 =
+ * gph4-2/gph4-3, 24 = gph5-4). The hub's board pin table (fw 0x16978)
+ * sets 6/7 to function 3 and 18/19 to function 2 (their USI's I2C), 20,
+ * 21 and 23 to EINT (sensor interrupts, wired to the hub's CPU, not
+ * described here), and 24 as an output that its sensor-LDO routine (fw
+ * 0x3ef8, "LDO_Toggle_Start") drives low, waits 150 ms and drives high:
+ * the sensors' supply switch. The stock tree names no sensor regulator.
+ *
+ * Why I2C by GPIO here: it needs nothing of CHUB but the domain and its
+ * pads (no CHUB clock driver, no Exynos I3C driver, and the CHUB serial
+ * blocks' GIC lines are only inferred), and LSM6DSO answers plain I2C on
+ * its I3C pads until an I3C master gives it a dynamic address (its
+ * CTRL4_C I2C_disable bit is 0 at reset), as the CS40L26A on i3c_9 in the
+ * board file. The hardware I2C blocks for channels 3 and 6 are described
+ * below, disabled, for the next stage.
+ *
+ * pinctrl_chub is pd_chub's first consumer, so the domain goes on when it
+ * probes, and everything else waits for pinctrl_chub's GPIOs.
+ * exynos_pm_domains.chub_on_allowed=0 on the command line keeps CHUB off.
+ *
+ * Supplies. With CHUB's sensor switches (gph5-4, gph5-2) high the buses
+ * stayed unpulled until S2MPS25 LDO29M was switched on (S2, 2026-12-05,
+ * after LDO19S, LDO22M and LDO27M had been switched on without effect):
+ * LDO29M feeds the sensors' side. Stock keeps all four on with no
+ * consumer in its tree; the bootloader leaves them off and stock's
+ * regulator core switches them on, so they are described here as stock
+ * has them (exynos2200-r0s.dts, acpm_ipc). How LDO29M, the gph5-4 switch
+ * and the gph5-2 enable chain is not known: the sensors take the gph5-4
+ * switch as VDD and the gph5-2 enable as VDDIO, both fed from LDO29M.
+ */
+
+/ {
+	aliases {
+		pinctrl9 = &pinctrl_chub;
+	};
+
+	soc@0 {
+		/*
+		 * CMU_CHUB (V cmucal-sfr.c SFR_BLOCK CMU_CHUB 0x14800000,
+		 * 0x8000): only the CHUB domain's power-on sequence writes it
+		 */
+		cmu_chub: syscon@14800000 {
+			compatible = "samsung,exynos2200-cmu-chub", "syscon";
+			reg = <0x14800000 0x8000>;
+		};
+
+		/*
+		 * SPI_I2C_CHUB1 [inferred name, from its SYSREG offset 0x2014
+		 * next to USI_CHUB1's 0x2010, as CMGP pairs them], the hub's
+		 * I2C channel 3: AK09918C and LPS22HH. GIC SPI 161 =
+		 * INTREQ__SPI_I2C_CHUB1 (V dt-bindings/interrupt-controller/
+		 * s5e9925.h); which block raises it is inferred too. Clocks:
+		 * the CMU_ALIVE dividers the stock contexthub node takes
+		 * (DT:16661-16662); with chub_cmu_init its USI divider is 1.
+		 */
+		usi_chub_spi_i2c1: usi@149800c0 {
+			compatible = "samsung,exynos2200-usi", "samsung,exynos850-usi";
+			reg = <0x149800c0 0x20>;
+			ranges;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			clocks = <&cmu_alive CLK_DOUT_ALIVE_CHUBVTS_NOC>,
+				 <&cmu_alive CLK_DOUT_ALIVE_CHUB_PERI>;
+			clock-names = "pclk", "ipclk";
+			samsung,sysreg = <&syscon_chub 0x2014>;
+			samsung,mode = <USI_MODE_I2C>;
+			power-domains = <&pd_chub>;
+			status = "disabled";
+
+			hsi2c_chub3: i2c@14980000 {
+				compatible = "samsung,exynos2200-hsi2c",
+					     "samsung,exynosautov9-hsi2c";
+				reg = <0x14980000 0xc0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&cmu_alive CLK_DOUT_ALIVE_CHUB_PERI>,
+					 <&cmu_alive CLK_DOUT_ALIVE_CHUBVTS_NOC>;
+				clock-names = "hsi2c", "hsi2c_pclk";
+				interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_HIGH 0>;
+				clock-frequency = <400000>;
+				pinctrl-0 = <&chub_i2c3_bus>;
+				pinctrl-names = "default";
+				status = "disabled";
+			};
+		};
+
+		/*
+		 * I2C_CHUB [inferred, SYSREG offset 0x2040], the hub's I2C
+		 * channel 6: STK33915 (no mainline driver). GIC SPI 124 =
+		 * INTREQ__I2C_CHUB (inferred match).
+		 */
+		usi_chub_i2c: usi@149900c0 {
+			compatible = "samsung,exynos2200-usi", "samsung,exynos850-usi";
+			reg = <0x149900c0 0x20>;
+			ranges;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			clocks = <&cmu_alive CLK_DOUT_ALIVE_CHUBVTS_NOC>,
+				 <&cmu_alive CLK_DOUT_ALIVE_CHUB_PERI>;
+			clock-names = "pclk", "ipclk";
+			samsung,sysreg = <&syscon_chub 0x2040>;
+			samsung,mode = <USI_MODE_I2C>;
+			power-domains = <&pd_chub>;
+			status = "disabled";
+
+			hsi2c_chub6: i2c@14990000 {
+				compatible = "samsung,exynos2200-hsi2c",
+					     "samsung,exynosautov9-hsi2c";
+				reg = <0x14990000 0xc0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&cmu_alive CLK_DOUT_ALIVE_CHUB_PERI>,
+					 <&cmu_alive CLK_DOUT_ALIVE_CHUBVTS_NOC>;
+				clock-names = "hsi2c", "hsi2c_pclk";
+				interrupts = <GIC_SPI 124 IRQ_TYPE_LEVEL_HIGH 0>;
+				clock-frequency = <400000>;
+				pinctrl-0 = <&chub_i2c6_bus>;
+				pinctrl-names = "default";
+				status = "disabled";
+			};
+		};
+
+		/*
+		 * GPIO_CHUB (hub 0x402d0000; see pinctrl-exynos-arm64.c
+		 * exynos2200_pin_banks9). In pd_chub: its probe defers until
+		 * the domain may switch on, and every consumer waits for it.
+		 */
+		pinctrl_chub: pinctrl@149d0000 {
+			compatible = "samsung,exynos2200-pinctrl";
+			reg = <0x149d0000 0x1000>;
+			power-domains = <&pd_chub>;
+
+			gph0: gph0-gpio-bank {
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			gph1: gph1-gpio-bank {
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			gph2: gph2-gpio-bank {
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			gph3: gph3-gpio-bank {
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			gph4: gph4-gpio-bank {
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			gph5: gph5-gpio-bank {
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			/* I3C_CHUB's pads, as GPIOs: the hub pulls them up */
+			chub_imu_gpio_bus: chub-imu-gpio-bus-pins {
+				samsung,pins = "gph4-0", "gph4-1";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+			};
+
+			/*
+			 * The two I2C channels' pads, as GPIOs. The hub's table
+			 * sets pull 1 (down); the internal pull-up is weak
+			 * next to the external ones the hardware I2C needs.
+			 */
+			chub_magbaro_gpio_bus: chub-magbaro-gpio-bus-pins {
+				samsung,pins = "gph1-2", "gph1-3";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+			};
+
+			chub_light_gpio_bus: chub-light-gpio-bus-pins {
+				samsung,pins = "gph4-2", "gph4-3";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+			};
+
+			/* gph5-2, the second sensor enable: pull-up 3 as the hub */
+			chub_sensor_io_en: chub-sensor-io-en-pins {
+				samsung,pins = "gph5-2";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+			};
+
+			/*
+			 * gph3-1 (CHUB pin 13): output low in the hub's board
+			 * pin table (fw 0x16978), no pull
+			 */
+			chub_prox_led_en: chub-prox-led-en-pins {
+				samsung,pins = "gph3-1";
+				samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+			};
+
+			/* The same pads in the hub's I2C functions (fw 0x16978) */
+			chub_i2c3_bus: chub-i2c3-bus-pins {
+				samsung,pins = "gph1-2", "gph1-3";
+				samsung,pin-function = <EXYNOS_PIN_FUNC_3>;
+				samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+			};
+
+			chub_i2c6_bus: chub-i2c6-bus-pins {
+				samsung,pins = "gph4-2", "gph4-3";
+				samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+				samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+			};
+		};
+
+		/* SYSREG_CHUB (hub 0x402e0000): USI modes at 0x2000-0x2040 */
+		syscon_chub: syscon@149e0000 {
+			compatible = "samsung,exynos2200-chub-sysreg", "syscon";
+			reg = <0x149e0000 0x10000>;
+		};
+	};
+
+	/*
+	 * CHUB pin 24 (gph5-4), the hub's sensor-LDO switch. Requested low
+	 * (always-on without boot-on), then raised: the same low-then-high
+	 * the hub's toggle routine does. Voltage not known.
+	 */
+	sensor_ldo: regulator-chub-sensors {
+		compatible = "regulator-fixed";
+		regulator-name = "chub_sensor_ldo";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gph5 4 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&ldo29m_reg>;
+		startup-delay-us = <20000>;
+		off-on-delay-us = <150000>;
+		regulator-always-on;
+	};
+
+	/*
+	 * CHUB pin 22 (gph5-2): output low in the hub's board pin table (fw
+	 * 0x16978 entry 13), driven high with pull-up 3 by its sensor power
+	 * routine (fw 0x3f6e/0x3f76) right after pin 24 went high and the
+	 * bus pads were set up; then the routine waits 150 ms (fw 0x3fba)
+	 * before its I3C init (fw 0xc8a6) and first sensor access. Nothing
+	 * drives it low again (the power-off routine at fw 0x441a only parks
+	 * pins 8-11), so: an enable after the supply (a load switch, level
+	 * shifter or the sensors' VDDIO) [inferred]. S1 left it an input and
+	 * every chip NACKed. Same low-then-high as pin 24.
+	 */
+	sensor_io: regulator-chub-sensors-io {
+		compatible = "regulator-fixed";
+		regulator-name = "chub_sensor_io";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gph5 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&sensor_ldo>;
+		startup-delay-us = <150000>;
+		pinctrl-0 = <&chub_sensor_io_en>;
+		pinctrl-names = "default";
+		regulator-always-on;
+	};
+
+	/*
+	 * CHUB pin 13 (gph3-1): the proximity IR LED's power switch. The
+	 * hub's proximity enable (fw 0x11d1c) logs "SSP_p_Power On" and sets
+	 * its GPIO 13 high (fw 0x11bc4: gpio_set(13, 1); GPIO 13 = hub
+	 * 0x402d0060 bank, pin 1 = gph3-1, fw table 0x11f92c) before it
+	 * enables PS in STATE, and sets it low ("SSP_p_Power Off") after PS
+	 * is off. What it switches (a load switch for the LED anode, perhaps
+	 * from S2MPB02 LDO18 "VDD_PROXY_LED_3P3") is not known [inferred].
+	 */
+	prox_led: regulator-prox-led {
+		compatible = "regulator-fixed";
+		regulator-name = "prox_led";
+		gpio = <&gph3 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+		pinctrl-0 = <&chub_prox_led_en>;
+		pinctrl-names = "default";
+	};
+
+	/* I3C_CHUB's pads (the hub's I3C channel 0): LSM6DSO */
+	i2c_chub_imu: i2c-chub-imu {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gph4 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gph4 0 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		pinctrl-0 = <&chub_imu_gpio_bus>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * SA0 high: answered at 0x6b (S2). Mount matrix: lying flat
+		 * face up the chip reads z = -1 g, so its z axis points into
+		 * the screen; x and y follow stock's ssp-acc-position = <6>
+		 * (dtbo7.dts, contexthub) read as Samsung's position table
+		 * entry 6 (x and z flipped) [inferred]: check with
+		 * sensors-s1.sh STAGE=orient.
+		 */
+		imu@6b {
+			compatible = "st,lsm6dso";
+			reg = <0x6b>;
+			vdd-supply = <&sensor_ldo>;
+			vddio-supply = <&sensor_io>;
+			mount-matrix = "-1", "0", "0",
+				       "0", "1", "0",
+				       "0", "0", "-1";
+		};
+	};
+
+	/* The hub's I2C channel 3 pads: AK09918C and LPS22HH */
+	i2c_chub_magbaro: i2c-chub-magbaro {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gph1 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gph1 2 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		pinctrl-0 = <&chub_magbaro_gpio_bus>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * Mount matrix from stock's ssp-mag-position = <5> read as
+		 * Samsung's position table entry 5 (x and y swapped, z
+		 * flipped) [inferred]: check with STAGE=orient.
+		 */
+		magnetometer@c {
+			compatible = "asahi-kasei,ak09918";
+			reg = <0x0c>;
+			vdd-supply = <&sensor_ldo>;
+			vid-supply = <&sensor_io>;
+			mount-matrix = "0", "1", "0",
+				       "1", "0", "0",
+				       "0", "0", "-1";
+		};
+
+		pressure-sensor@5d {
+			compatible = "st,lps22hh";
+			reg = <0x5d>;
+			vdd-supply = <&sensor_ldo>;
+			vddio-supply = <&sensor_io>;
+		};
+	};
+
+	/* The hub's I2C channel 6 pads: STK33915 (front light and proximity) */
+	i2c_chub_light: i2c-chub-light {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gph4 3 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gph4 2 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		pinctrl-0 = <&chub_light_gpio_bus>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * Sensortek STK33915 (STK3A9x family, PDT_ID 0x65), 7-bit
+		 * 0x48 (the hub's 8-bit 0x90), on stk3310 with its own
+		 * compatible. The hub firmware's stk3a9x driver (read as
+		 * data) uses the STK3310 STATE bits (PS 0, ALS 1, WAIT 2),
+		 * PSCTRL 0x01, ALSCTRL 0x02 and PS data 0x11/0x12 (MSB
+		 * first), plus a software reset (0x80) and an init table in
+		 * the extended registers that the driver writes for this
+		 * compatible; see stk3310.c.
+		 *
+		 * No interrupt: stock routes the light/proximity interrupt to
+		 * the hub's own CPU (one of CHUB pins 20, 21, 23 = gph5-0,
+		 * gph5-1, gph5-3, set to EINT in the hub firmware's pin table,
+		 * which of them is not known), and GPIO_CHUB has no EINT path
+		 * to the AP (EINTN banks), so the driver polls.
+		 *
+		 * Supplies: the same always-on rails as the other hub sensors
+		 * (sensor_ldo, sensor_io, both from LDO29M); the IR LED's
+		 * switch is prox_led (gph3-1, above). S2MPB02 LDO18
+		 * "VDD_PROXY_LED_3P3" has no consumer in the stock tree; with
+		 * it on and gph3-1 low the PS reading stayed 0.
+		 *
+		 * Disabled here, enabled by exynos2200-r0s-audio.dts.
+		 */
+		stk33915: light-sensor@48 {
+			compatible = "sensortek,stk33915";
+			reg = <0x48>;
+			vled-supply = <&prox_led>;
+			status = "disabled";
+		};
+	};
+};
+
+&pmu_system_controller {
+	/*
+	 * CHUB: PMU CHUB_CONFIGURATION 0x1b00 / CHUB_STATUS 0x1b04 (V
+	 * flexpmu_cal_local_s5e9925.h chub_on/chub_off, pmucal_chub_s5e9925.h).
+	 * No dtzpc: its access controller is set by SMC_CMD_CONN_IF (see the
+	 * driver).
+	 */
+	pd_chub: power-domain@1b00 {
+		compatible = "samsung,exynos2200-chub-pd";
+		reg = <0x1b00 0x20>;
+		#power-domain-cells = <0>;
+		label = "chub";
+		samsung,cmu-syscon = <&cmu_chub>;
+		samsung,sysreg = <&syscon_chub>;
+	};
+};
+
+/*
+ * Rails stock keeps on with no consumer in its tree and the bootloader
+ * leaves off (S2MPS25/S2MPS26 LDO dump, 2026-12-05), as stock describes
+ * them (dtbo7.dts, s2mps25mfd@1f and s2mps26mfd@2f regulators): stock's
+ * regulator core puts them in their constraints and switches them on at
+ * registration, and so does this kernel. LDO29M is the sensors' (above);
+ * the other three are kept on because stock keeps them on and no test
+ * here has shown them unneeded.
+ *
+ *  - l22_reg "vdd_ldo22", l27_reg "vdd_ldo27": 1600000-1900000 uV,
+ *    initial-mode 3, always-on (left at 1.8 V by the bootloader);
+ *  - l29_reg "vdd_ldo29": 1800000 uV, initial-mode 1 (SEC_OPMODE_SUSPEND,
+ *    enable field 1), always-on;
+ *  - s_l19_reg "vdd_ldo19s": 2900000 uV, initial-mode 3, always-on,
+ *    boot-on. Left at 3.3 V (selector 0x3c) and off by the bootloader: the
+ *    driver writes the 2.9 V selector while the rail is off, reads it
+ *    back, and only then switches it on.
+ */
+&acpm_ipc {
+	pmic-1 {
+		regulators {
+			ldo22m_reg: ldo22 {
+				regulator-name = "vdd_ldo22";
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <1900000>;
+				regulator-always-on;
+			};
+
+			ldo27m_reg: ldo27 {
+				regulator-name = "vdd_ldo27";
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <1900000>;
+				regulator-always-on;
+			};
+
+			ldo29m_reg: ldo29 {
+				regulator-name = "vdd_ldo29";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+			};
+		};
+	};
+
+	pmic-2 {
+		regulators {
+			ldo19s_reg: ldo19 {
+				regulator-name = "vdd_ldo19s";
+				regulator-min-microvolt = <2900000>;
+				regulator-max-microvolt = <2900000>;
+				regulator-always-on;
+			};
+		};
+	};
+};
