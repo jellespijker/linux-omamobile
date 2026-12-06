@@ -10,8 +10,15 @@
  * controller/dwc-whi/pcie-exynos-rc.c (exynos_pcie_rc_resumed_phydown(),
  * exynos_pcie_rc_poweron() and exynos_pcie_rc_establish_link()).
  *
- * Only legacy INTx interrupts are supported, which is what the Pixel 7 Wi-Fi
- * uses on stock firmware too.
+ * Only legacy INTx interrupts are supported on the Google SoCs, which is what
+ * the Pixel 7 Wi-Fi uses on stock firmware too.
+ *
+ * The first controller of the Samsung Exynos 2200 (s5e9925) is the same
+ * wrapper around a newer core, and the Wi-Fi chip on it has no INTx mode.
+ * For that controller MSIs go through the core's iMSI-RX, whose summary the
+ * wrapper reports on the shared interrupt; see gs201_pcie_handle_msi(). What
+ * else differs is from the vendor kernel for that SoC (GPL-2.0),
+ * drivers/pci/controller/dwc/pcie-exynos-rc.c and pcie-exynos-rc.h.
  *
  * Bring-up runs in numbered stages, each touching one more part of the
  * hardware. The stop_after parameter ends probe after a given stage, and
@@ -23,6 +30,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -38,6 +46,7 @@
 #include <linux/pci.h>
 #include <linux/pci-pwrctrl.h>
 #include <linux/phy/phy.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -53,6 +62,7 @@
 #define GS201_ELBI_IRQ1			0x004
 #define GS201_ELBI_IRQ1_LINK_DOWN	BIT(10)
 #define GS201_ELBI_IRQ2			0x008
+#define GS201_ELBI_IRQ2_MSI_RISING	BIT(17)
 #define GS201_ELBI_IRQ2_CPL_TIMEOUT	BIT(24)
 #define GS201_ELBI_IRQ0_EN		0x010
 #define GS201_ELBI_IRQ1_EN		0x014
@@ -66,6 +76,7 @@
 #define GS201_ELBI_PM_DSTATE_MASK	GENMASK(1, 0)
 #define GS201_ELBI_IA_IRQ_SEL		0x388
 #define GS201_ELBI_IA_IRQ_LINK_UP	BIT(10)
+#define GS201_ELBI_IA_IRQ_L1SUB_ENTRY	BIT(11)
 #define GS201_ELBI_LINKDOWN_RST_SEL	0x3a0
 #define GS201_ELBI_LINKDOWN_RST_MANUAL	BIT(1)
 #define GS201_ELBI_SOFT_RESET		0x3a4
@@ -89,6 +100,8 @@
 #define GS201_HISTORY_LTSSM		GENMASK(21, 16)
 #define GS201_HISTORY_DSTATE		GENMASK(10, 8)
 #define GS201_HISTORY_L1SUB		GENMASK(2, 0)
+#define GS201_ELBI_TRAINING		0xd5c
+#define GS201_ELBI_TRAINING_ON		0x2
 #define GS201_ELBI_DBI_L1_EXIT_DISABLE	0x1078
 
 /* INTA..INTD are every other bit from 14 (the bits in between: deassert) */
@@ -97,6 +110,7 @@
 /* DBI port logic registers used by Samsung's setup */
 #define GS201_DBI_AUX_CLK_FREQ		0xb40
 #define GS201_DBI_AUX_CLK_FREQ_26MHZ	26
+#define GS201_DBI_AUX_CLK_FREQ_E2200	0x4c
 #define GS201_DBI_L1SUB_CONTROL		0xb44
 #define GS201_DBI_L1SUB_T_POWER_OFF	GENMASK(1, 0)
 #define GS201_DBI_L1SUB_T_L1_2		GENMASK(5, 2)
@@ -128,6 +142,28 @@
 /* Samsung's root port IDs */
 #define GS201_PCIE_VENDOR_ID		PCI_VENDOR_ID_SAMSUNG
 #define GS201_PCIE_DEVICE_ID		0xeced
+/* s5e9925: PCI_DEVICE_ID_EXYNOS plus the channel number, which is 0 */
+#define GS201_PCIE_DEVICE_ID_E2200	0xecec
+
+/*
+ * Exynos 2200 PMU registers. HSI1_STATUS has bit 0 set while the power
+ * domain of the controller and its PHY is on (the hsi1_on sequence of the
+ * vendor's flexpmu_cal_local_s5e9925.h). The other is the stock device
+ * tree's pmu-offset1 with PCIE_PHY_CONTROL_MASK1, "PHY power(CDR) gating"
+ * in L1.2, which the vendor's exynos_pcie_rc_establish_link() clears and
+ * sets before every link training.
+ */
+#define GS201_E2200_PMU_HSI1_STATUS	0x2584
+#define GS201_E2200_PMU_HSI1_ON		BIT(0)
+#define GS201_E2200_PMU_PHY_GATING	0x0ab0
+#define GS201_E2200_PMU_PHY_GATING_EN	BIT(5)
+
+/*
+ * The wrapper's summary of the core's iMSI-RX interrupt is one more
+ * interrupt of the INTx domain, after INTA..INTD.
+ */
+#define GS201_MSI_HWIRQ			PCI_NUM_INTX
+#define GS201_MSI_REPLAY_MAX		16
 
 /* Google waits 20 ms after releasing PERST# before link training */
 #define GS201_PERST_DELAY_US		20000
@@ -193,6 +229,20 @@ MODULE_PARM_DESC(cmu_acg_off,
  * @noncoherent_only: coherent DMA is not qualified for this controller
  * @skip_link_history: do not read unqualified history registers on failure
  * @link_tries: maximum link attempts, zero for the existing default
+ * @link_timeout_us: how long to poll for L0, zero for the existing default
+ * @imsi_rx: MSIs through the core's iMSI-RX, with its interrupt summarised
+ *	in ELBI IRQ2 on the shared line
+ * @phy_cal_split: the PHY's configuration is in two parts, power_on and
+ *	calibrate, and the controller reset of @ctrl_reset_before_phy goes
+ *	between them, without zuma's slave NAK write
+ * @e2200_link_steps: the steps of the s5e9925 vendor driver around link
+ *	training: ELBI 0xd5c, the PMU's PHY gating pulse and a 10 ms wait
+ *	before PERST# is released, and its I/A program for L1.2
+ * @pmu_domain_check: read the HSI1 power domain's status from the PMU and
+ *	refuse to touch the controller while the domain is off
+ * @aux_clk_freq: DBI AUX_CLK_FREQ, zero for 26
+ * @cpl_timeout: completion timeout encoding, zero for range B (0x5)
+ * @device_id: the root port's device ID, zero for 0xeced
  * @pwr_reset_before_phy_off: the power-down turns the LTSSM off and pulses
  *	the soft power reset before the PHY powers down, as Google's
  *	exynos_pcie_rc_poweroff() does for the zuma family. Only zumapro so
@@ -205,7 +255,15 @@ struct gs201_pcie_soc_data {
 	bool skip_cmu;
 	bool noncoherent_only;
 	bool skip_link_history;
+	bool imsi_rx;
+	bool phy_cal_split;
+	bool e2200_link_steps;
+	bool pmu_domain_check;
 	unsigned int link_tries;
+	unsigned int link_timeout_us;
+	u8 aux_clk_freq;
+	u8 cpl_timeout;
+	u16 device_id;
 };
 
 struct gs201_pcie {
@@ -217,6 +275,8 @@ struct gs201_pcie {
 	resource_size_t elbi_phys;
 	resource_size_t ia_phys;
 	resource_size_t pma_phys;
+	resource_size_t pcs_phys;
+	struct regmap *pmu;
 	struct regmap *sysreg;
 	u32 sysreg_offset;
 	struct clk_bulk_data *clks;
@@ -230,7 +290,13 @@ struct gs201_pcie {
 	bool phy_inited;
 	bool phy_on;
 	bool l1ss_reported;
+	bool elbi_live;
+	bool msi_unmasked;
 	int irq;
+	unsigned int msi_virq;
+	/* How often the shared interrupt and the MSI summary in it fired */
+	atomic_t irq_count;
+	atomic_t msi_count;
 	struct irq_domain *intx_domain;
 	raw_spinlock_t lock;
 };
@@ -312,12 +378,67 @@ static const struct { u16 off; u32 val; } gs201_ia_seq[] = {
 #define GS201_IA_PMA_BASE		0x034
 #define GS201_IA_IA_BASE		0x038
 
+/*
+ * The s5e9925 program for a 2.5 GT/s link, exynos_pcie_rc_use_ia() with
+ * max_link_speed 1 ("I/A for refclk common voltage off ver.9"): on L1.2
+ * entry it turns the PHY's PLL and bias off, and back on at the exit. It has
+ * four bases: the ELBI, the PMA, the PCS and the I/A itself.
+ *
+ * The vendor code first writes three PCS values to I/A 0x158, 0x15c and
+ * 0x154, which the last two steps of the sequence then overwrite; they are
+ * left out.
+ */
+static const struct { u16 off; u32 val; } gs201_e2200_ia_seq[] = {
+	{ 0x010, 0x0000ffff },	/* target count */
+	{ 0x040, 0x00c8012c },	/* 200 loops of 300 x 3.3 ns */
+	{ 0x100, 0x50000004 }, { 0x104, 0x00000004 },	/* SQ0 data mask */
+	{ 0x108, 0x10011418 }, { 0x10c, 0x00000004 },	/* SQ1 wait for keeper */
+	{ 0x110, 0x40010580 }, { 0x114, 0x0000000a },	/* SQ2 PMA 0x580 */
+	{ 0x118, 0x40020158 }, { 0x11c, 0x000640aa },	/* SQ3 PCS 0x158 off */
+	{ 0x120, 0x4002015c }, { 0x124, 0x000640aa },	/* SQ4 PCS 0x15c off */
+	{ 0x128, 0x40010580 }, { 0x12c, 0x00000002 },	/* SQ5 PMA 0x580 */
+	{ 0x130, 0x50000004 }, { 0x134, 0x00000004 },	/* SQ6 data mask */
+	{ 0x138, 0x20620188 }, { 0x13c, 0x00000004 },	/* SQ7 check pm_state */
+	{ 0x140, 0x40020158 }, { 0x144, 0x000640a5 },	/* SQ8 PCS 0x158 on */
+	{ 0x148, 0x4002015c }, { 0x14c, 0x000640a5 },	/* SQ9 PCS 0x15c on */
+	{ 0x150, 0x40000008 }, { 0x154, 0x00000800 },	/* SQ10 clear IRQ */
+	{ 0x158, 0x80000000 }, { 0x15c, 0x00000000 },	/* SQ11 back to idle */
+};
+
+#define GS201_E2200_IA_PCS_BASE		0x038
+#define GS201_E2200_IA_IA_BASE		0x03c
+
+static void gs201_pcie_e2200_ia_program(struct gs201_pcie *gp)
+{
+	unsigned int i;
+
+	gs201_trace(gp, "about to program and start the s5e9925 I/A (ELBI 0x388, I/A 0x000-0x15c)");
+	gs201_elbi_writel(gp, GS201_ELBI_IA_IRQ_SEL,
+			  GS201_ELBI_IA_IRQ_L1SUB_ENTRY);
+
+	writel(lower_32_bits(gp->elbi_phys), gp->ia + GS201_IA_ELBI_BASE);
+	writel(lower_32_bits(gp->pma_phys), gp->ia + GS201_IA_PMA_BASE);
+	writel(lower_32_bits(gp->pcs_phys), gp->ia + GS201_E2200_IA_PCS_BASE);
+	writel(lower_32_bits(gp->ia_phys), gp->ia + GS201_E2200_IA_IA_BASE);
+
+	for (i = 0; i < ARRAY_SIZE(gs201_e2200_ia_seq); i++)
+		writel(gs201_e2200_ia_seq[i].val,
+		       gp->ia + gs201_e2200_ia_seq[i].off);
+
+	writel(1, gp->ia + GS201_IA_EN);
+}
+
 static void gs201_pcie_ia_program(struct gs201_pcie *gp)
 {
 	unsigned int i;
 
 	if (!gp->ia || !use_ia)
 		return;
+
+	if (gp->data->e2200_link_steps) {
+		gs201_pcie_e2200_ia_program(gp);
+		return;
+	}
 
 	gs201_trace(gp, "about to program the I/A sequencer (ELBI 0x388, I/A 0x000-0x17c) and start it");
 	gs201_elbi_writel(gp, GS201_ELBI_IA_IRQ_SEL, GS201_ELBI_IA_IRQ_LINK_UP);
@@ -472,7 +593,8 @@ static void gs201_pcie_setup_dbi(struct gs201_pcie *gp)
 	dw_pcie_dbi_ro_wr_en(pci);
 
 	dw_pcie_writew_dbi(pci, PCI_VENDOR_ID, GS201_PCIE_VENDOR_ID);
-	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID, GS201_PCIE_DEVICE_ID);
+	dw_pcie_writew_dbi(pci, PCI_DEVICE_ID,
+			   gp->data->device_id ?: GS201_PCIE_DEVICE_ID);
 
 	/* Gen3 equalization off: the link is Gen2 at most on this board */
 	dw_pcie_writel_dbi(pci, GEN3_RELATED_OFF,
@@ -480,7 +602,7 @@ static void gs201_pcie_setup_dbi(struct gs201_pcie *gp)
 			   GEN3_RELATED_OFF_RXEQ_RGRDLESS_RXTS);
 
 	dw_pcie_writel_dbi(pci, GS201_DBI_AUX_CLK_FREQ,
-			   GS201_DBI_AUX_CLK_FREQ_26MHZ);
+			   gp->data->aux_clk_freq ?: GS201_DBI_AUX_CLK_FREQ_26MHZ);
 
 	if (cap) {
 		/* L1 exit latency 64 us or more, as stock */
@@ -489,10 +611,13 @@ static void gs201_pcie_setup_dbi(struct gs201_pcie *gp)
 		val |= FIELD_PREP(PCI_EXP_LNKCAP_L1EL, 7);
 		dw_pcie_writel_dbi(pci, cap + PCI_EXP_LNKCAP, val);
 
-		/* Completion timeout range B (16-55 ms), as stock */
+		/*
+		 * Completion timeout range B (16-55 ms), as stock; the
+		 * s5e9925 vendor driver has 1-10 ms (0x2) instead
+		 */
 		val = dw_pcie_readl_dbi(pci, cap + PCI_EXP_DEVCTL2);
 		val &= ~PCI_EXP_DEVCTL2_COMP_TIMEOUT;
-		val |= 0x5;
+		val |= gp->data->cpl_timeout ?: 0x5;
 		dw_pcie_writel_dbi(pci, cap + PCI_EXP_DEVCTL2, val);
 	} else {
 		dev_warn(pci->dev, "no PCIe capability in DBI\n");
@@ -534,7 +659,16 @@ static void gs201_pcie_enable_irqs(struct gs201_pcie *gp)
 			  gs201_elbi_readl(gp, GS201_ELBI_IRQ2));
 
 	gs201_elbi_rmw(gp, GS201_ELBI_IRQ1_EN, 0, GS201_ELBI_IRQ1_LINK_DOWN);
-	gs201_elbi_rmw(gp, GS201_ELBI_IRQ2_EN, 0, GS201_ELBI_IRQ2_CPL_TIMEOUT);
+
+	/*
+	 * The MSI summary's enable bit is the mask of that interrupt, which
+	 * the DWC core unmasked when it chained on it, before the link was
+	 * up; gs201_pcie_disable_irqs() has cleared the register since.
+	 */
+	scoped_guard(raw_spinlock_irqsave, &gp->lock)
+		gs201_elbi_rmw(gp, GS201_ELBI_IRQ2_EN, 0,
+			       GS201_ELBI_IRQ2_CPL_TIMEOUT |
+			       (gp->msi_unmasked ? GS201_ELBI_IRQ2_MSI_RISING : 0));
 }
 
 static void gs201_pcie_disable_irqs(struct gs201_pcie *gp)
@@ -666,6 +800,8 @@ static int gs201_pcie_stage_wake(struct gs201_pcie *gp)
 
 	gs201_trace(gp, "about to write ELBI 0x010-0x018 (first ELBI access: interrupt enables off)");
 	gs201_pcie_disable_irqs(gp);
+	scoped_guard(raw_spinlock_irqsave, &gp->lock)
+		gp->elbi_live = true;
 
 	gs201_trace(gp, "about to write ELBI 0x054 (LTSSM off)");
 	gs201_elbi_writel(gp, GS201_ELBI_LTSSM_EN, 0);
@@ -694,6 +830,10 @@ static void gs201_pcie_ctrl_reset_early(struct gs201_pcie *gp)
 	gs201_elbi_writel(gp, GS201_ELBI_SOFT_RESET, GS201_ELBI_SOFT_RESET_ALL);
 	fsleep(10);
 
+	/* Not in the s5e9925 CAL */
+	if (gp->data->phy_cal_split)
+		return;
+
 	gs201_trace(gp, "about to write ELBI 0x3d8 = 1 (slave pending NAK)");
 	gs201_elbi_writel(gp, GS201_ELBI_SLV_PEND_SEL_NAK, 1);
 }
@@ -703,7 +843,7 @@ static int gs201_pcie_stage_phy(struct gs201_pcie *gp)
 {
 	int ret;
 
-	if (gp->data->ctrl_reset_before_phy)
+	if (gp->data->ctrl_reset_before_phy && !gp->data->phy_cal_split)
 		gs201_pcie_ctrl_reset_early(gp);
 
 	gs201_trace(gp, "phy_power_on: power-down clear, CAL table, lock checks");
@@ -712,6 +852,23 @@ static int gs201_pcie_stage_phy(struct gs201_pcie *gp)
 		return ret;
 
 	gp->phy_on = true;
+
+	/*
+	 * The s5e9925 CAL has the controller reset between the PHY's clock
+	 * setup and its PMA resets and tables
+	 */
+	if (gp->data->phy_cal_split) {
+		gs201_pcie_ctrl_reset_early(gp);
+
+		gs201_trace(gp, "phy_calibrate: PMA resets, CAL tables, lock checks");
+		ret = phy_calibrate(gp->phy);
+		if (ret) {
+			phy_power_off(gp->phy);
+			gp->phy_on = false;
+			return ret;
+		}
+	}
+
 	gs201_pcie_ia_program(gp);
 
 	return 0;
@@ -726,6 +883,34 @@ static void gs201_pcie_phy_off(struct gs201_pcie *gp)
 	gs201_trace(gp, "phy_power_off: PHY power-down");
 	phy_power_off(gp->phy);
 	gp->phy_on = false;
+}
+
+/*
+ * exynos_pcie_rc_establish_link() of the s5e9925 vendor driver, between the
+ * PHY configuration with its I/A program and the release of PERST#: no
+ * Q-channel gating, ELBI 0xd5c = 2 (it is cleared once the link is up), and
+ * bit 5 of the PMU's PHY register cleared and set. The wait is the vendor's
+ * for a Qualcomm Wi-Fi endpoint.
+ */
+static void gs201_pcie_e2200_before_perst(struct gs201_pcie *gp)
+{
+	int ret;
+
+	gs201_trace(gp, "about to write ELBI 0x3a8 = 0 and 0xd5c = 2, and pulse PMU %#x bit 5",
+		    GS201_E2200_PMU_PHY_GATING);
+	gs201_elbi_writel(gp, GS201_ELBI_QCH_SEL, 0);
+	gs201_elbi_writel(gp, GS201_ELBI_TRAINING, GS201_ELBI_TRAINING_ON);
+
+	ret = regmap_update_bits(gp->pmu, GS201_E2200_PMU_PHY_GATING,
+				 GS201_E2200_PMU_PHY_GATING_EN, 0);
+	if (!ret)
+		ret = regmap_update_bits(gp->pmu, GS201_E2200_PMU_PHY_GATING,
+					 GS201_E2200_PMU_PHY_GATING_EN,
+					 GS201_E2200_PMU_PHY_GATING_EN);
+	if (ret)
+		dev_err(gp->pci.dev, "PMU write failed: %d\n", ret);
+
+	usleep_range(10000, 12000);
 }
 
 /*
@@ -767,6 +952,9 @@ static void gs201_pcie_stage_ctrl(struct gs201_pcie *gp, bool release_perst)
 			  val | GS201_ELBI_SOFT_NON_STICKY_RESET);
 
 perst:
+	if (gp->data->e2200_link_steps)
+		gs201_pcie_e2200_before_perst(gp);
+
 	if (release_perst) {
 		gs201_trace(gp, "about to release PERST# and wait 20 ms");
 		gpiod_set_value_cansleep(gp->perst, 0);
@@ -850,6 +1038,8 @@ static void gs201_pcie_pwr_reset_before_phy_off(struct gs201_pcie *gp)
 static void gs201_pcie_bringdown(struct gs201_pcie *gp)
 {
 	gs201_pcie_pwr_reset_before_phy_off(gp);
+	scoped_guard(raw_spinlock_irqsave, &gp->lock)
+		gp->elbi_live = false;
 	gs201_pcie_phy_off(gp);
 	if (gp->phy_inited) {
 		gs201_trace(gp, "phy_exit");
@@ -879,14 +1069,16 @@ static int gs201_pcie_start_link(struct dw_pcie *pci)
 	int ret;
 
 	for (try = 1; try <= tries; try++) {
-		gs201_trace(gp, "link try %u: about to write ELBI 0x054 = 1 and poll 0x2c8 for L0 (48 ms)",
-			    try);
+		gs201_trace(gp, "link try %u: about to write ELBI 0x054 = 1, poll 0x2c8 for L0 (%u ms)",
+			    try, (gp->data->link_timeout_us ?:
+				  GS201_LINK_TIMEOUT_US) / 1000);
 		gs201_elbi_writel(gp, GS201_ELBI_LTSSM_EN, 1);
 
 		ret = readl_poll_timeout(gp->elbi + GS201_ELBI_LTSSM_STATE, val,
 					 FIELD_GET(GS201_ELBI_LTSSM_STATE_MASK,
 						   val) == DW_PCIE_LTSSM_L0,
 					 GS201_LINK_POLL_US,
+					 gp->data->link_timeout_us ?:
 					 GS201_LINK_TIMEOUT_US);
 		if (!ret)
 			break;
@@ -926,6 +1118,8 @@ static int gs201_pcie_start_link(struct dw_pcie *pci)
 	 */
 	if (!ret) {
 		dev_info(dev, "link up on try %u\n", try);
+		if (gp->data->e2200_link_steps)
+			gs201_elbi_writel(gp, GS201_ELBI_TRAINING, 0);
 		gs201_pcie_enable_irqs(gp);
 		gs201_pcie_check_iocc(gp, "after link up");
 	}
@@ -1054,10 +1248,49 @@ static const struct dw_pcie_host_ops gs201_pcie_host_ops = {
 	.msi_init	= gs201_pcie_msi_init,
 };
 
+/*
+ * Without msi_init the DWC core sets up its iMSI-RX itself: the MSI domain,
+ * the controller's MSI registers (again after every reset of the root port)
+ * and a chained handler on pp->msi_irq[0], which gs201_pcie_init_irq() has
+ * pointed at GS201_MSI_HWIRQ of the INTx domain.
+ */
+static const struct dw_pcie_host_ops gs201_pcie_imsi_rx_host_ops = {
+	.init		= gs201_pcie_host_init,
+	.deinit		= gs201_pcie_host_deinit,
+};
+
+/*
+ * The MSI summary is masked by its enable bit in ELBI IRQ2. The DWC core
+ * masks and unmasks it outside the time the controller is powered (it
+ * unchains after a failed bring-up, for one), when an ELBI access is not
+ * safe; the wanted state is then only recorded, and
+ * gs201_pcie_enable_irqs() applies it.
+ */
+static void gs201_pcie_msi_summary_mask(struct gs201_pcie *gp, bool mask)
+{
+	guard(raw_spinlock_irqsave)(&gp->lock);
+
+	gp->msi_unmasked = !mask;
+	if (!gp->elbi_live)
+		return;
+
+	if (mask)
+		gs201_elbi_rmw(gp, GS201_ELBI_IRQ2_EN,
+			       GS201_ELBI_IRQ2_MSI_RISING, 0);
+	else
+		gs201_elbi_rmw(gp, GS201_ELBI_IRQ2_EN, 0,
+			       GS201_ELBI_IRQ2_MSI_RISING);
+}
+
 static void gs201_pcie_intx_mask(struct irq_data *d)
 {
 	struct gs201_pcie *gp = irq_data_get_irq_chip_data(d);
 	unsigned long flags;
+
+	if (irqd_to_hwirq(d) == GS201_MSI_HWIRQ) {
+		gs201_pcie_msi_summary_mask(gp, true);
+		return;
+	}
 
 	raw_spin_lock_irqsave(&gp->lock, flags);
 	gs201_elbi_rmw(gp, GS201_ELBI_IRQ0_EN,
@@ -1069,6 +1302,11 @@ static void gs201_pcie_intx_unmask(struct irq_data *d)
 {
 	struct gs201_pcie *gp = irq_data_get_irq_chip_data(d);
 	unsigned long flags;
+
+	if (irqd_to_hwirq(d) == GS201_MSI_HWIRQ) {
+		gs201_pcie_msi_summary_mask(gp, false);
+		return;
+	}
 
 	raw_spin_lock_irqsave(&gp->lock, flags);
 	gs201_elbi_rmw(gp, GS201_ELBI_IRQ0_EN, 0,
@@ -1096,6 +1334,41 @@ static const struct irq_domain_ops gs201_pcie_intx_domain_ops = {
 	.xlate	= pci_irqd_intx_xlate,
 };
 
+/*
+ * The wrapper latches a rising edge of the iMSI-RX interrupt, which is the
+ * OR of the unmasked MSI status bits: an MSI that arrives while another is
+ * still pending raises no new edge and would wait for one. So after the
+ * core's demultiplexer has run, it runs again for as long as unmasked status
+ * bits remain. An MSI that arrives after the last look finds the status
+ * clear and makes an edge of its own, which stays latched because ELBI IRQ2
+ * was acknowledged before any of this.
+ *
+ * Should the bits never clear, fall back on what the vendor driver does
+ * after every MSI interrupt for a Qualcomm Wi-Fi endpoint
+ * (exynos_pcie_rc_irq_handler()): mask every vector and restore the masks,
+ * which makes a new edge out of whatever is pending.
+ *
+ * Only the first group of 32 vectors is looked at; the driver leaves the
+ * core at its default of 32.
+ */
+static void gs201_pcie_handle_msi(struct gs201_pcie *gp)
+{
+	struct dw_pcie *pci = &gp->pci;
+	struct dw_pcie_rp *pp = &pci->pp;
+	unsigned int tries = GS201_MSI_REPLAY_MAX;
+
+	do {
+		generic_handle_domain_irq(gp->intx_domain, GS201_MSI_HWIRQ);
+		if (!(dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS) &
+		      ~READ_ONCE(pp->irq_mask[0])))
+			return;
+	} while (--tries);
+
+	guard(raw_spinlock)(&pp->lock);
+	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, ~0);
+	dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK, pp->irq_mask[0]);
+}
+
 static void gs201_pcie_irq_handler(struct irq_desc *desc)
 {
 	struct gs201_pcie *gp = irq_desc_get_handler_data(desc);
@@ -1106,6 +1379,7 @@ static void gs201_pcie_irq_handler(struct irq_desc *desc)
 	int bit;
 
 	chained_irq_enter(chip, desc);
+	atomic_inc(&gp->irq_count);
 
 	/* The status bits are write-one-to-clear events */
 	irq0 = gs201_elbi_readl(gp, GS201_ELBI_IRQ0);
@@ -1128,6 +1402,11 @@ static void gs201_pcie_irq_handler(struct irq_desc *desc)
 
 	for_each_set_bit(bit, &intx, PCI_NUM_INTX)
 		generic_handle_domain_irq(gp->intx_domain, bit);
+
+	if (gp->msi_virq && (irq2 & GS201_ELBI_IRQ2_MSI_RISING)) {
+		atomic_inc(&gp->msi_count);
+		gs201_pcie_handle_msi(gp);
+	}
 
 	chained_irq_exit(chip, desc);
 }
@@ -1153,12 +1432,22 @@ static int gs201_pcie_init_irq(struct gs201_pcie *gp,
 				     "missing legacy-interrupt-controller\n");
 
 	gp->intx_domain = irq_domain_create_linear(of_fwnode_handle(intc),
-						   PCI_NUM_INTX,
+						   PCI_NUM_INTX + 1,
 						   &gs201_pcie_intx_domain_ops,
 						   gp);
 	of_node_put(intc);
 	if (!gp->intx_domain)
 		return -ENOMEM;
+
+	if (gp->data->imsi_rx) {
+		gp->msi_virq = irq_create_mapping(gp->intx_domain,
+						  GS201_MSI_HWIRQ);
+		if (!gp->msi_virq) {
+			irq_domain_remove(gp->intx_domain);
+			return -ENXIO;
+		}
+		gp->pci.pp.msi_irq[0] = gp->msi_virq;
+	}
 
 	return 0;
 }
@@ -1166,6 +1455,8 @@ static int gs201_pcie_init_irq(struct gs201_pcie *gp,
 static void gs201_pcie_remove_irq(struct gs201_pcie *gp)
 {
 	irq_set_chained_handler_and_data(gp->irq, NULL, NULL);
+	if (gp->msi_virq)
+		irq_dispose_mapping(gp->msi_virq);
 	irq_domain_remove(gp->intx_domain);
 }
 
@@ -1198,6 +1489,19 @@ static int gs201_pcie_get_ia(struct gs201_pcie *gp,
 
 	gp->ia_phys = res->start;
 	gp->pma_phys = pma.start;
+
+	if (gp->data->e2200_link_steps) {
+		struct resource pcs;
+
+		phy_np = of_parse_phandle(dev->of_node, "phys", 0);
+		idx = of_property_match_string(phy_np, "reg-names", "pcs");
+		ret = idx < 0 ? idx : of_address_to_resource(phy_np, idx, &pcs);
+		of_node_put(phy_np);
+		if (ret)
+			return dev_err_probe(dev, ret, "no PCS address for I/A\n");
+
+		gp->pcs_phys = pcs.start;
+	}
 
 	return 0;
 }
@@ -1233,6 +1537,42 @@ static int gs201_pcie_get_cmu(struct gs201_pcie *gp)
 	gp->cmu = devm_ioremap(dev, res.start, resource_size(&res));
 	if (!gp->cmu)
 		return -ENOMEM;
+
+	return 0;
+}
+
+/*
+ * The controller and its PHY are in a power domain that no driver here
+ * switches, and an access to either while the domain is off stops the SoC.
+ * The domain's status is in the PMU, which is always on. The controller's
+ * pins are in a GPIO block of the same domain, so the device tree keeps the
+ * driver core from configuring them before probe (an empty "init" pin state)
+ * and they are configured here, once the domain is known to be on.
+ */
+static int gs201_pcie_check_domain(struct gs201_pcie *gp)
+{
+	struct device *dev = gp->pci.dev;
+	unsigned int val;
+	int ret;
+
+	if (!gp->data->pmu_domain_check)
+		return 0;
+
+	ret = regmap_read(gp->pmu, GS201_E2200_PMU_HSI1_STATUS, &val);
+	if (ret)
+		return dev_err_probe(dev, ret, "PMU read failed\n");
+
+	if (!(val & GS201_E2200_PMU_HSI1_ON))
+		return dev_err_probe(dev, -ENODEV,
+				     "the HSI1 power domain is off (PMU %#x = %#x): not touching the controller\n",
+				     GS201_E2200_PMU_HSI1_STATUS, val);
+
+	dev_info(dev, "HSI1 power domain on (PMU %#x = %#x)\n",
+		 GS201_E2200_PMU_HSI1_STATUS, val);
+
+	ret = pinctrl_select_default_state(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to configure the pins\n");
 
 	return 0;
 }
@@ -1285,7 +1625,8 @@ static int gs201_pcie_probe(struct platform_device *pdev)
 	pci = &gp->pci;
 	pci->dev = dev;
 	pci->ops = &gs201_pcie_dw_ops;
-	pci->pp.ops = &gs201_pcie_host_ops;
+	pci->pp.ops = gp->data->imsi_rx ? &gs201_pcie_imsi_rx_host_ops :
+					  &gs201_pcie_host_ops;
 
 	dev_info(dev, "stage 0/%u: %s (stop_after=%u, trace=%d, use_ia=%d, cmu_acg_off=%d)\n",
 		 GS201_STAGE_LINK, gs201_stage_names[GS201_STAGE_NONE],
@@ -1305,6 +1646,19 @@ static int gs201_pcie_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = gs201_pcie_get_cmu(gp);
+	if (ret)
+		return ret;
+
+	if (gp->data->pmu_domain_check || gp->data->e2200_link_steps) {
+		gp->pmu = syscon_regmap_lookup_by_phandle(np,
+							  "samsung,pmu-syscon");
+		if (IS_ERR(gp->pmu))
+			return dev_err_probe(dev, PTR_ERR(gp->pmu),
+					     "failed to get the PMU regmap\n");
+	}
+
+	/* Before the first access to anything in the controller's domain */
+	ret = gs201_pcie_check_domain(gp);
 	if (ret)
 		return ret;
 
@@ -1373,6 +1727,88 @@ static int gs201_pcie_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * Bring-up: the state of the interrupt and DMA paths, read only. Chained
+ * interrupts are not counted in /proc/interrupts, so the two counters here
+ * are the only sign that the shared line or the MSI summary ever fired.
+ * The root port's status, secondary status and error registers show whether
+ * a request of the device was refused on its way to memory.
+ */
+static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct gs201_pcie *gp = dev_get_drvdata(dev);
+	struct dw_pcie *pci = &gp->pci;
+	struct dw_pcie_rp *pp = &pci->pp;
+	void __iomem *ib;
+	int len = 0;
+	u16 aer;
+
+	if (!gp->elbi_live)
+		return sysfs_emit(buf, "controller is down\n");
+
+	len += sysfs_emit_at(buf, len, "shared irq %d, MSI summary %d\n",
+			     atomic_read(&gp->irq_count),
+			     atomic_read(&gp->msi_count));
+	len += sysfs_emit_at(buf, len,
+			     "ELBI IRQ0 %#x IRQ1 %#x IRQ2 %#x, enables %#x %#x %#x\n",
+			     gs201_elbi_readl(gp, GS201_ELBI_IRQ0),
+			     gs201_elbi_readl(gp, GS201_ELBI_IRQ1),
+			     gs201_elbi_readl(gp, GS201_ELBI_IRQ2),
+			     gs201_elbi_readl(gp, GS201_ELBI_IRQ0_EN),
+			     gs201_elbi_readl(gp, GS201_ELBI_IRQ1_EN),
+			     gs201_elbi_readl(gp, GS201_ELBI_IRQ2_EN));
+	len += sysfs_emit_at(buf, len,
+			     "MSI address %#x %#x (driver: %pad), enable %#x mask %#x status %#x\n",
+			     dw_pcie_readl_dbi(pci, PCIE_MSI_ADDR_HI),
+			     dw_pcie_readl_dbi(pci, PCIE_MSI_ADDR_LO),
+			     &pp->msi_data,
+			     dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_ENABLE),
+			     dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_MASK),
+			     dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS));
+	len += sysfs_emit_at(buf, len,
+			     "LTSSM %#x, root port command %#x status %#x secondary status %#x\n",
+			     gs201_elbi_readl(gp, GS201_ELBI_LTSSM_STATE),
+			     dw_pcie_readw_dbi(pci, PCI_COMMAND),
+			     dw_pcie_readw_dbi(pci, PCI_STATUS),
+			     dw_pcie_readw_dbi(pci, PCI_SEC_STATUS));
+
+	aer = dw_pcie_find_ext_capability(pci, PCI_EXT_CAP_ID_ERR);
+	if (aer)
+		len += sysfs_emit_at(buf, len,
+				     "AER uncorrectable %#x correctable %#x root %#x\n",
+				     dw_pcie_readl_dbi(pci, aer + PCI_ERR_UNCOR_STATUS),
+				     dw_pcie_readl_dbi(pci, aer + PCI_ERR_COR_STATUS),
+				     dw_pcie_readl_dbi(pci, aer + PCI_ERR_ROOT_STATUS));
+
+	if (pci->atu_base && pci->num_ib_windows) {
+		ib = pci->atu_base +
+		     PCIE_ATU_UNROLL_BASE(PCIE_ATU_REGION_DIR_IB, 0);
+		len += sysfs_emit_at(buf, len,
+				     "inbound window 0 of %u: ctrl %#x %#x, base %#x %#x, limit %#x, target %#x %#x\n",
+				     pci->num_ib_windows,
+				     readl(ib + PCIE_ATU_UNR_REGION_CTRL1),
+				     readl(ib + PCIE_ATU_UNR_REGION_CTRL2),
+				     readl(ib + PCIE_ATU_UNR_UPPER_BASE),
+				     readl(ib + PCIE_ATU_UNR_LOWER_BASE),
+				     readl(ib + PCIE_ATU_UNR_LOWER_LIMIT),
+				     readl(ib + PCIE_ATU_UNR_UPPER_TARGET),
+				     readl(ib + PCIE_ATU_UNR_LOWER_TARGET));
+	} else {
+		len += sysfs_emit_at(buf, len, "no inbound window (%u)\n",
+				     pci->num_ib_windows);
+	}
+
+	return len;
+}
+static DEVICE_ATTR_RO(state);
+
+static struct attribute *gs201_pcie_attrs[] = {
+	&dev_attr_state.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(gs201_pcie);
+
 static void gs201_pcie_remove(struct platform_device *pdev)
 {
 	struct gs201_pcie *gp = platform_get_drvdata(pdev);
@@ -1405,11 +1841,32 @@ static const struct gs201_pcie_soc_data zumapro_pcie_data = {
 	.pwr_reset_before_phy_off = true,
 };
 
+/*
+ * Exynos 2200 (s5e9925), channel 0, with a Qualcomm Wi-Fi endpoint. The
+ * power-off is the vendor's exynos_pcie_rc_poweroff(), which has zumapro's
+ * shape. The vendor driver touches no clock (its clock code is compiled
+ * out) and no supply, and polls 12000 x 10 us for L0.
+ */
+static const struct gs201_pcie_soc_data exynos2200_pcie_data = {
+	.ctrl_reset_before_phy = true,
+	.pwr_reset_before_phy_off = true,
+	.skip_cmu = true,
+	.imsi_rx = true,
+	.phy_cal_split = true,
+	.e2200_link_steps = true,
+	.pmu_domain_check = true,
+	.link_timeout_us = 120000,
+	.aux_clk_freq = GS201_DBI_AUX_CLK_FREQ_E2200,
+	.cpl_timeout = 0x2,
+	.device_id = GS201_PCIE_DEVICE_ID_E2200,
+};
+
 static const struct of_device_id gs201_pcie_of_match[] = {
 	{ .compatible = "google,gs101-pcie", .data = &gs101_pcie_data },
 	{ .compatible = "google,gs201-pcie", .data = &gs201_pcie_data },
 	{ .compatible = "google,zumapro-pcie", .data = &zumapro_pcie_data },
 	{ .compatible = "google,zuma-pcie", .data = &zuma_pcie_data },
+	{ .compatible = "samsung,exynos2200-pcie", .data = &exynos2200_pcie_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, gs201_pcie_of_match);
@@ -1420,6 +1877,7 @@ static struct platform_driver gs201_pcie_driver = {
 	.driver = {
 		.name		= "gs201-pcie",
 		.of_match_table	= gs201_pcie_of_match,
+		.dev_groups	= gs201_pcie_groups,
 	},
 };
 module_platform_driver(gs201_pcie_driver);
