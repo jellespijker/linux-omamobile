@@ -171,4 +171,78 @@
  */
 #define CSIS_SYSREG_PHY_RESET		0x500
 
+/*
+ * --- Exynos 2200 (CSIS v8.0) ---
+ *
+ * The link has gs201's layout (vendor GPL csi/is-hw-csi-v8_0.h csi_regs[]
+ * and csi_fields[]); the bits that differ in use are below. The CSIS WDMA
+ * is the stock "camif-wdma" (base0.dts camif_wdma0_0..4): per context a
+ * 0x100 window per virtual channel (csi_dmax_chx_regs[], gs201's
+ * CSIS_WDMA_CH() layout) and a control window at +0x400
+ * (csi_dmax_regs[]); the DMA common block is "camif-wdma-module"
+ * (csi_dma_cmn_regs[]). The link is routed to a context by a mux word in
+ * SYSREG_CSIS instead of gs201's SC_CON/EBUF_IN registers.
+ */
+
+/*
+ * CMN_CTRL bits 15:12 are DESKEW_LEVEL (vendor table reset 2; it reads 5
+ * after the soft reset on the Exynos 2200), never written by the vendor
+ */
+#define CSIS_V8_CMN_CTRL_DESKEW_LEVEL	GENMASK(15, 12)
+#define CSIS_V8_CMN_CTRL_DESCRAMBLE	BIT(3)		/* csi_fields[] DESCRAMBLE_EN */
+
+/* v8 per-VC error sources (csi_regs[] of is-hw-csi-v8_0.h); MSK at -4 */
+#define CSIS_V8_ERR_LOST_FS		0x614
+#define CSIS_V8_ERR_LOST_FE		0x61c
+#define CSIS_V8_ERR_VRESOL		0x624
+#define CSIS_V8_ERR_HRESOL		0x62c
+#define CSIS_V8_INTERLEAVE_VC_ONLY	2	/* exynos_is_dt.h CSI_MODE_VC_ONLY */
+#define CSIS_V8_UPD_SDW_ALL		U32_MAX	/* csi_hw_enable() */
+#define CSIS_V8_PHY_CMN_ENABLE_CLK	BIT(0)
+#define CSIS_V8_PHY_CMN_ENABLE_DAT	GENMASK(4, 1)
+
+/* DMA common block (csi_dma_cmn_regs[], csi_dma_cmn_fields[]) */
+#define CSIS_V8_DMA_CMN_CTRL_SW_RESET	BIT(0)
+#define CSIS_V8_DMA_CMN_CTRL_IP_PROCESSING BIT(1)
+#define CSIS_V8_DMA_CMN_CFG_CSIS(ctx)	(0x2c + 4 * (ctx))
+#define CSIS_V8_DMA_CMN_CFG_VOTF_EN(ch)	BIT(12 + (ch))	/* VOTF_EN_CH0-3 */
+#define CSIS_V8_DMA_CMN_CFG_BUSINFO	GENMASK(25, 16)
+#define CSIS_V8_DMA_CMN_FRO_CSIS_MODE	0x60
+#define CSIS_V8_DMA_CMN_FRO_CSIS_SEL	GENMASK(9, 8)
+#define CSIS_V8_DMA_CMN_FRO_CSIS_EN	BIT(0)
+#define CSIS_V8_DMA_CMN_QURGENT_DMA	BIT(0)
+#define CSIS_V8_DMA_CMN_OVERFLOW_INT_EN	0xa8
+#define CSIS_V8_DMA_CMN_OVERFLOW_INT_VAL 0xfff	/* csi_hw_dma_common_reset() */
+#define CSIS_V8_DMA_CMN_DEBUG_ON	0x3	/* DMA_CAPTURE_ONCE | DMA_DEBUG_ENABLE */
+/* per link, channel 0 (DEBUG_INFO_CSIS<n>_CH0_VCNT/HDCNT) */
+#define CSIS_V8_DMA_CMN_DBG_VCNT(link)	(0x104 + 0x20 * (link))
+#define CSIS_V8_DMA_CMN_DBG_HDCNT(link)	(0x114 + 0x20 * (link))
+
+/* WDMA context, channel window (csi_dmax_chx_fields[]) */
+#define CSIS_V8_WDMA_CTRL_UPDT_PTR_EN	BIT(1)
+#define CSIS_V8_WDMA_CTRL_FRAMEPTR	GENMASK(6, 2)
+#define CSIS_V8_WDMA_FMT_DIM_1D		BIT(6)
+#define CSIS_V8_WDMA_FMT_U8BIT_PACK	0x0	/* CSIS_DMA_FMT_U8BIT_PACK */
+#define CSIS_V8_WDMA_FMT_U10BIT_PACK	0x4	/* CSIS_DMA_FMT_U10BIT_PACK */
+/*
+ * CSIS_DMA_FMT_ANDROID10: the MIPI RAW10 byte layout (four high bytes, then
+ * one byte of the four pixels' low bits), V4L2's Sxxxx10P. U10BIT_PACK is a
+ * plain little-endian bit stream instead (pixel n at bits 10n..10n+9).
+ */
+#define CSIS_V8_WDMA_FMT_ANDROID10	0x7
+#define CSIS_V8_WDMA_RESOL_V		GENMASK(31, 16)
+#define CSIS_V8_WDMA_RESOL_H		GENMASK(15, 0)
+#define CSIS_V8_WDMA_FRO_FRM		0x0b8
+
+/* WDMA context, control window at +0x400 (csi_dmax_regs[]) */
+#define CSIS_V8_WDMA_CMN_CTRL		0x414	/* bit 0: DMA_ABORT_REQ */
+#define CSIS_V8_WDMA_FRO_NUM_CH0	GENMASK(3, 0)	/* of FRO_INT_FRAME_NUM */
+#define CSIS_V8_WDMA_INT_ABORT_DONE	BIT(13)	/* CSIS_INT_DMA_ABORT_DONE */
+/* CSIS_DMA_IRQ_MASK: FS, FE, FIFO full, abort done, last data/addr, overlap */
+#define CSIS_V8_WDMA_INT_MASK		0x00f0fff0
+
+/* SYSREG_CSIS: WDMA context n's input mux (stock camif-wdma "mux") */
+#define CSIS_V8_SYSREG_WDMA_MUX(ctx)	((ctx) < 4 ? 0x520 + 4 * (ctx) : 0x490)
+#define CSIS_V8_SYSREG_WDMA_MUX_NONE	U32_MAX	/* is_camif_wdma_init() */
+
 #endif /* GS201_CSIS_REGS_H */
